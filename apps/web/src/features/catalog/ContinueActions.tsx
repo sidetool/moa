@@ -1,14 +1,15 @@
-import { EyeOff, Info, MoreHorizontal } from 'lucide-react';
+import { EyeOff, Info, MoreHorizontal, Trash2 } from 'lucide-react';
 import { useEffect, useId, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import type { MediaCard } from '@moa/shared';
-import { Button } from '../../components/ui';
+import { Button, ConfirmDialog } from '../../components/ui';
 import { keepTabInDialog } from '../../lib/dialog-focus';
 import { ApiError } from '../../lib/api';
 
-export type HideContinue = (card: MediaCard) => Promise<void>;
+export type ContinueOperation = 'hide' | 'delete-history';
+export type ContinueAction = (card: MediaCard, operation: ContinueOperation) => Promise<void>;
 
-export function ContinueActions({ card, onHide }: { card: MediaCard; onHide: HideContinue }) {
+export function ContinueActions({ card, onAction }: { card: MediaCard; onAction: ContinueAction }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const opener = useRef<HTMLButtonElement>(null);
   const saving = useRef(false);
@@ -17,6 +18,7 @@ export function ContinueActions({ card, onHide }: { card: MediaCard; onHide: Hid
   const open = selected !== null;
   const [pending, setPending] = useState(false);
   const [error, setError] = useState('');
+  const [confirmDelete, setConfirmDelete] = useState(false);
   const titleId = useId();
 
   useEffect(() => {
@@ -34,7 +36,7 @@ export function ContinueActions({ card, onHide }: { card: MediaCard; onHide: Hid
     setSelected(null);
   };
 
-  const hide = async () => {
+  const apply = async (operation: ContinueOperation) => {
     if (!selected || saving.current) return;
     const element = dialog.current!, cardNode = opener.current?.closest('.card');
     const row = cardNode?.closest('.row');
@@ -49,7 +51,7 @@ export function ContinueActions({ card, onHide }: { card: MediaCard; onHide: Hid
     setPending(true);
     setError('');
     try {
-      await onHide(selected);
+      await onAction(selected, operation);
       if (dismissed.current) return;
       element.close();
       setSelected(null);
@@ -63,7 +65,7 @@ export function ContinueActions({ card, onHide }: { card: MediaCard; onHide: Hid
     } catch (cause) {
       setError(cause instanceof ApiError && cause.code === 'continue-group-changed'
         ? '작품 묶음이 바뀌었어요. 카드를 다시 선택해 주세요.'
-        : '숨기지 못했어요. 다시 시도해 주세요.');
+        : operation === 'hide' ? '숨기지 못했어요. 다시 시도해 주세요.' : '시청 기록을 삭제하지 못했어요. 다시 시도해 주세요.');
     } finally {
       saving.current = false;
       setPending(false);
@@ -72,7 +74,7 @@ export function ContinueActions({ card, onHide }: { card: MediaCard; onHide: Hid
 
   return <>
     <button ref={opener} type="button" className="icon-btn" data-remote-secondary aria-label={`${card.title} 더 보기`} title="더 보기" aria-haspopup="dialog"
-      onClick={() => { dismissed.current = false; setError(''); setSelected(card); }}><MoreHorizontal size={18} /></button>
+      onClick={() => { dismissed.current = false; setError(''); setConfirmDelete(false); setSelected(card); }}><MoreHorizontal size={18} /></button>
     {selected && <dialog ref={dialog} className="confirm-dialog continue-actions-dialog" aria-modal="true" aria-labelledby={titleId}
       onKeyDown={keepTabInDialog} onCancel={close}
       onClick={event => {
@@ -83,10 +85,16 @@ export function ContinueActions({ card, onHide }: { card: MediaCard; onHide: Hid
       <header className="sheet-head"><h2 id={titleId}>{selected.title}</h2></header>
       <div className="confirm-dialog-body continue-actions">
         <Link className="btn btn-secondary btn-m" to={`/title/${encodeURIComponent(selected.id)}`} onClick={close}><Info size={18} /><span>상세 정보</span></Link>
-        <Button icon={<EyeOff size={18} />} aria-disabled={pending} aria-busy={pending} onClick={() => void hide()}>홈 이어보기에서 숨기기</Button>
-        {error && <p className="settings-error" role="alert">{error}</p>}
+        <Button icon={<EyeOff size={18} />} aria-disabled={pending} aria-busy={pending} onClick={() => void apply('hide')}>홈 이어보기에서 숨기기</Button>
+        <Button icon={<Trash2 size={18} />} aria-disabled={pending} onClick={() => { if (!saving.current) { setError(''); setConfirmDelete(true); } }}>시청 기록 삭제</Button>
+        {!confirmDelete && error && <p className="settings-error" role="alert">{error}</p>}
       </div>
       <footer className="sheet-foot"><Button onClick={close}>닫기</Button></footer>
     </dialog>}
+    {selected && confirmDelete && <ConfirmDialog title="시청 기록을 삭제할까요?" confirmLabel="삭제" busy={pending}
+      onClose={() => { setConfirmDelete(false); setError(''); }} onConfirm={() => void apply('delete-history')}>
+      <p>‘{selected.title}’{selected.groupId ? '에서 현재 이어보는 판본의' : '의'} 모든 회차 기록과 이어보기 위치를 삭제해요.</p>
+      {error && <p className="settings-error" role="alert">{error}</p>}
+    </ConfirmDialog>}
   </>;
 }

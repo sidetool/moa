@@ -57,6 +57,7 @@ test('Continue visibility survives reload, follows the selected editions, and on
     assert.equal(grouped.id, 'a');
     assert.equal(grouped.resumeMediaId, 'b');
     const old = await play('b1');
+    assert.equal(old.supportsResumeScenes, true);
     assert.equal(old.continueVisibility, undefined);
     const history = await get('/api/history?groupHistory=false'), watchlist = await get('/api/watchlist'), detail = await get('/api/media/b');
     assert.equal(detail.playTarget.episodeId, 'b2');

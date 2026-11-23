@@ -2,7 +2,8 @@ import { mergePlaybackMarkers } from '../player/playback/skip-markers';
 import { nextUpTiming } from '../player/playback/next-up';
 import { Anime4kStatusNote, type Anime4kFailure, type Anime4kStatus } from '../player/playback/Anime4kStatusNote';
 import { attachAnime4k } from '../player/playback/anime4k';
-import { sampleResumeSeconds, resumeSceneEnabled, storeResumeScene } from '../player/playback/resume-scene';
+import { notifyContinueChanges } from '../api/hide-continue';
+import { sampleResumeSeconds, resumeSceneEnabled, sceneSessionState } from '../player/playback/resume-scene';
 import { PlayerNotice, type PlayerNoticeValue } from '../player/playback/PlayerNotice';
 import { SeekPreview } from '../player/playback/SeekPreview';
 import { useSeekFrames } from '../player/playback/seek-frames';
@@ -29,7 +30,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, typ
 import { createPortal } from "react-dom";
 import { Link, useLocation, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { useQueryClient } from "@tanstack/react-query";
-import type { EpisodeProgress, MediaCard, Page, OnlineSubtitleQuery, OnlineSubtitleSearch, PlaybackSession, Settings as ProfileSettings, SubtitleTrack } from "@moa/shared";
+import type { MediaCard, Page, OnlineSubtitleQuery, OnlineSubtitleSearch, PlaybackSession, Settings as ProfileSettings, SubtitleTrack } from "@moa/shared";
 import { keyboardShortcutKey, playerShortcutLabel, type PlayerShortcutAction } from '@moa/shared';
 import { keys, useMe, useMedia, useSettings, useSaveSettings } from "../api/queries";
 import { useEpisodeDownload } from "../api/downloads";
@@ -43,7 +44,7 @@ import { trackName } from "../player/subtitles/track-name";
 import { Stepper } from "../player/Stepper";
 import { Artwork } from "../components/Artwork";
 import { Button, ProgressBar, Spinner } from "../components/ui";
-import { api, ApiError, currentProfileId } from "../lib/api";
+import { api, ApiError, currentProfileId, postProgress } from "../lib/api";
 
 const KIDS_RESTRICTED = "어린이 프로필에서는 볼 수 없는 작품이에요";
 import { clock, cx, episodeTitle } from "../lib/format";
@@ -342,19 +343,19 @@ function WatchPlayer({ episodeId, speed, onSpeed, fullscreenHost, pip: documentP
   const sampler = useRef<{ sessionId: string; owner: string; frames: ReturnType<typeof sampleResumeSeconds> } | null>(null);
   const saveProgress = useCallback((keepalive = false, v = video.current) => {
     const position = castProgress.current?.position ?? v?.currentTime, duration = castProgress.current?.duration ?? v?.duration;
-    if (viewingProfile !== currentProfileId() || !session || session.live || position === undefined || !Number.isFinite(duration) || !duration || position < 1) return;
+    const sceneSession = sceneSessionState();
+    if (viewingProfile !== currentProfileId() || sceneSession === 'ended' || !session || session.live || position === undefined || !Number.isFinite(duration) || !duration || position < 1) return;
     lastSaved.current = position;
     const owner = accountId.current;
-    // The attach cleanup and its acknowledgement can run after a profile setting changes or the player unmounts.
-    const scenesEnabled = () => resumeSceneEnabled(client.getQueryData<ProfileSettings>(keys.settings(viewingProfile)));
+    // The attach cleanup can run after a profile setting changes or the player unmounts.
+    const scenesEnabled = resumeSceneEnabled(client.getQueryData<ProfileSettings>(keys.settings(viewingProfile)));
     const source = sampler.current;
-    const scene = source && source.sessionId === session.sessionId && source.owner === owner && viewingProfile && v && scenesEnabled()
-      && !castProgress.current && (keepalive || v.paused) && position < duration * .9 && duration - position >= 120
+    const scene = source && source.sessionId === session.sessionId && source.owner === owner && viewingProfile && v && scenesEnabled
+      && sceneSession === 'current' && !castProgress.current && position < duration * .9 && duration - position >= 120
       ? source.frames.sceneFor(position) : undefined;
-    void api<EpisodeProgress>("/progress", { method: "POST", body: { episodeId: session.episodeId, continueVisibility: session.continueVisibility, position, duration }, keepalive }).then(saved => {
-      if (owner && viewingProfile && scene && scenesEnabled() && !saved?.completed && saved?.updatedAt && viewingProfile === currentProfileId() && owner === accountId.current) {
-        storeResumeScene(owner, viewingProfile, session.mediaId, session.episodeId, saved.updatedAt, saved.position, scene);
-      }
+    const notifyHome = keepalive || v?.paused;
+    void postProgress({ episodeId: session.episodeId, continueVisibility: session.continueVisibility, position, duration, scene }, keepalive).then(() => {
+      if (notifyHome && viewingProfile && viewingProfile === currentProfileId() && sceneSessionState() === 'current') notifyContinueChanges(viewingProfile, 'progress');
       // Periodic saves mark caches stale; final saves also refresh screens already mounted after exit.
       void client.invalidateQueries({ queryKey: ["home"], refetchType: keepalive ? "active" : "none" });
       void client.invalidateQueries({ queryKey: ["recommendations"], refetchType: "none" });
@@ -419,7 +420,7 @@ function WatchPlayer({ episodeId, speed, onSpeed, fullscreenHost, pip: documentP
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [session]);
 
-  const sampleScenes = resumeSceneEnabled(settings);
+  const sampleScenes = session?.supportsResumeScenes === true && resumeSceneEnabled(settings);
   useEffect(() => {
     const v = video.current;
     if (!sampleScenes || !v || !session || session.live || casting || airplayMedia || !account?.id || !viewingProfile || viewingProfile !== currentProfileId()) return;

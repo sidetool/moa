@@ -3,6 +3,7 @@ import { DetailPolicy } from './detail-policy.js';
 import { KidsPolicy } from '../profiles/kids.js';
 import { Store } from '../db.js';
 import { ApiFailure, normalize } from '../util.js';
+import { continueScenes } from '../profiles/resume-scenes.js';
 import { continueTarget, playTarget, summary } from '../profiles/progress.js';
 import { videoStream, type Probe } from '../playback/probe.js';
 import { overlayCard, overlayDetail } from '../metadata/tmdb.js';
@@ -94,7 +95,7 @@ export class Catalog {
     const ongoing = groupContinue ? groupContinue(recent, [...resumeRows.values()]) : recent.filter(card => card.resume);
     const local = selectedRows.filter(row => { const provider = JSON.parse(row.metadata).provider; return !provider || provider.kind === 'local'; }).map(card);
     const rows: Row[] = [
-      { id: 'continue', title: '이어보기', kind: 'continue', layout: 'landscape', items: ongoing.slice(0, 30), more: { path: '/history' } },
+      { id: 'continue', title: '이어보기', kind: 'continue', layout: 'landscape', items: continueScenes(this.db, profile, ongoing.slice(0, 30)), more: { path: '/history' } },
       { id: 'watchlist', title: '볼 목록', kind: 'watchlist', layout: 'poster', items: watchlist.slice(0, 30), more: { path: '/my-list' } },
       { id: 'recent', title: '최근 추가', kind: 'recent', layout: 'poster', items: local.slice(0, 30), more: { path: '/local' } },
     ];

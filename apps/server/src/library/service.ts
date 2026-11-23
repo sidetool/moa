@@ -140,7 +140,10 @@ export class Library {
       this.db.run('INSERT INTO media VALUES(?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET title=excluded.title,metadata=excluded.metadata', mediaId, folder.id, title, type, JSON.stringify(meta), this.db.get('SELECT added_at FROM media WHERE id=?', mediaId)?.added_at || now());
       this.db.run('INSERT INTO episodes VALUES(?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET duration=excluded.duration,thumb=excluded.thumb,title=excluded.title', episodeId, mediaId, season, number, type === 'movie' ? title : `${number}화`, technical.duration, thumb || null);
       this.db.run('INSERT INTO files VALUES(?,?,?,?,?,?,?) ON CONFLICT(episode_id) DO UPDATE SET path=excluded.path,size=excluded.size,mtime=excluded.mtime,fingerprint=excluded.fingerprint,probe=excluded.probe,subtitles=excluded.subtitles', episodeId, file, info.size, info.mtimeMs, fingerprint, JSON.stringify(technical), JSON.stringify(subtitles));
-      if (!unchanged) this.db.run('DELETE FROM episode_skip_markers WHERE episode_id=?', episodeId);
+      if (!unchanged) {
+        this.db.run('DELETE FROM episode_skip_markers WHERE episode_id=?', episodeId);
+        this.db.run('DELETE FROM resume_scenes WHERE episode_id=?', episodeId);
+      }
     });
   }
 }

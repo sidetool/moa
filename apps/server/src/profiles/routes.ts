@@ -1,8 +1,7 @@
-import type { PlaybackSession, Profile } from '@moa/shared';
+import type { ProgressUpdate, Profile } from '@moa/shared';
 import type { FastifyInstance } from 'fastify';
 import { randomUUID } from 'node:crypto';
 import type { Catalog } from '../catalog/service.js';
-import { episodeProgress } from '../catalog/service.js';
 import type { TitleGroups } from '../catalog/title-groups.js';
 import type { Config } from '../config.js';
 import type { Store } from '../db.js';
@@ -16,6 +15,7 @@ import { ApiFailure, now } from '../util.js';
 import type { ProfilePins } from './pin.js';
 import { hashPin } from './pin.js';
 import { completion } from './progress.js';
+import { readResumeScene, renewResumeScene, reserveResumeScene, resumeJpeg, validateResumeScene } from './resume-scenes.js';
 import { WatchlistRefresh } from './watchlist-refresh.js';
 import { watchlistUpdates } from './watchlist-updates.js';
 import type { Recommendations } from './recommendations.js';
@@ -129,22 +129,41 @@ export function registerProfileRoutes(app: FastifyInstance, { db, cfg, pins, onl
   app.delete('/api/history/:episodeId', { schema: { params: idParams('episodeId') } }, async (req, reply) => {
     db.run('DELETE FROM progress WHERE profile_id=? AND episode_id=?', profile(req), params(req).episodeId); return reply.code(204).send();
   });
-  app.post('/api/progress', { schema: { body: object({ episodeId: string, position: { type: 'number', minimum: 0 }, duration: { type: 'number', exclusiveMinimum: 0 },
-    continueVisibility: object({ token: string, startPosition: { type: 'number', minimum: 0 } }, ['token','startPosition']) }, ['episodeId', 'position', 'duration']) } }, async req => {
-    const body = req.body as { episodeId: string; position: number; duration: number } & Pick<PlaybackSession, 'continueVisibility'>;
+  app.get('/api/resume-scenes/:id', { schema: { params: idParams() } }, async (req, reply) => {
+    reply.header('Cache-Control', 'private, no-store').header('X-Content-Type-Options', 'nosniff');
+    const scene = readResumeScene(db, profile(req), params(req).id);
+    if (!scene) throw new ApiFailure(404, 'scene-not-found');
+    catalog.kids.assert(scene.media_id, profile(req));
+    sources.assertDetailAvailable(scene.media_id);
+    return reply.type('image/jpeg').send(Buffer.from(scene.jpeg));
+  });
+  app.post('/api/progress', { bodyLimit: 64 * 1024, schema: { body: object({ episodeId: string, position: { type: 'number', minimum: 0 }, duration: { type: 'number', exclusiveMinimum: 0 },
+    scene: {}, continueVisibility: object({ token: string, startPosition: { type: 'number', minimum: 0 } }, ['token','startPosition']) }, ['episodeId', 'position', 'duration']) } }, async req => {
+    const body = req.body as ProgressUpdate;
     const episode = db.get('SELECT media_id FROM episodes WHERE id=?', body.episodeId);
     if (!episode) throw new ApiFailure(404, 'episode-not-found');
     const remote = sources.remoteEpisode(body.episodeId, true);
     if (remote && sources.row(remote.source_id).live) throw new ApiFailure(400, 'live-progress-unavailable');
     const position = Math.min(body.position, body.duration);
+    const viewer = profile(req), completed = completion(position, body.duration), updatedAt = now();
+    let sceneId: string | undefined, bytes: Buffer | undefined;
     db.transaction(() => {
-      db.run('INSERT OR REPLACE INTO progress VALUES(?,?,?,?,?,?)', profile(req), body.episodeId, position, body.duration, Number(completion(position, body.duration)), now());
+      const enabled = !completed && position >= 1 && db.settings(viewer).showResumeScene;
+      bytes = enabled ? resumeJpeg(body.scene, position) : undefined;
+      if (enabled && (body.scene === undefined || bytes) &&
+        renewResumeScene(db, viewer, episode.media_id, body.episodeId, Math.floor(position), body.duration, updatedAt, bytes)) {
+        db.run('UPDATE progress SET position=?,updated_at=? WHERE profile_id=? AND episode_id=?', position, updatedAt, viewer, body.episodeId);
+      } else {
+        db.run('INSERT OR REPLACE INTO progress VALUES(?,?,?,?,?,?)', viewer, body.episodeId, position, body.duration, Number(completed), updatedAt);
+        if (bytes) sceneId = reserveResumeScene(db, viewer, episode.media_id, body.episodeId, updatedAt, position);
+      }
       const visibility = body.continueVisibility;
       if (visibility && position >= 1 && Math.abs(position - visibility.startPosition) >= 1) {
         db.run('DELETE FROM hidden_continue WHERE profile_id=? AND media_id=? AND token=?', profile(req), episode.media_id, visibility.token);
       }
     });
-    return episodeProgress(db.get('SELECT * FROM progress WHERE profile_id=? AND episode_id=?', profile(req), body.episodeId)!);
+    if (sceneId && bytes) await validateResumeScene(db, sceneId, bytes);
+    return { position, duration: body.duration, completed, updatedAt };
   });
   return watchlistRefresh;
 }

@@ -9,6 +9,7 @@ import { useSources } from "./SourcesPage";
 import { keys, useHistory, useMe, useProfiles, useSearch, useSettings, useWatchlist } from "../api/queries";
 import { PosterCard } from "../components/Cards";
 import { Avatar } from "../features/layout/AppShell";
+import { notifyContinueChanges } from '../api/hide-continue';
 import { clearResumeScenes } from '../player/playback/resume-scene';
 import { logout } from "./AccountsPage";
 import { Artwork } from "../components/Artwork";
@@ -124,7 +125,10 @@ export function HistoryPage() {
     try {
       const grouped = entry.groupedCount !== undefined;
       await api(grouped ? `/history/media/${encodeURIComponent(entry.media.id)}` : `/history/${encodeURIComponent(entry.episode.id)}`, { method: "DELETE" });
-      if (profile) clearResumeScenes(profile, grouped ? { mediaId: entry.media.id } : { episodeId: entry.episode.id });
+      if (profile) {
+        clearResumeScenes(profile, grouped ? { mediaId: entry.media.id } : { episodeId: entry.episode.id });
+        notifyContinueChanges(profile, 'history');
+      }
       if (opener && document.activeElement === opener) {
         const row = opener.closest("li");
         const neighbor = row?.nextElementSibling ?? row?.previousElementSibling;

@@ -24,7 +24,10 @@ export function registerCatalogRoutes(app: FastifyInstance, { db, catalog, group
     assertProfileMedia(id, req);
     sources.assertDetailAvailable(id);
   };
-  app.get('/api/home', { schema: { querystring: object({ type: typeQuery, providers: { type: 'string', maxLength: 4096 }, continueScope: { type: 'string', enum: ['tab', 'all'], default: 'tab' }, watchlistScope: { type: 'string', enum: ['tab', 'all'], default: 'tab' }, titleGrouping: { type: 'string', enum: ['true', 'false'], default: 'true' } }) } }, async req => { const homeForProfile = () => catalog.home(profile(req), query(req).type, query(req).providers?.split(',').filter(Boolean), query(req).continueScope, query(req).watchlistScope, query(req).titleGrouping === 'false' ? undefined : (recent, candidates) => groups.continueWatching(recent, candidates, profile(req))); let home=homeForProfile();
+  app.get('/api/home', { schema: { querystring: object({ type: typeQuery, providers: { type: 'string', maxLength: 4096 }, continueScope: { type: 'string', enum: ['tab', 'all'], default: 'tab' }, watchlistScope: { type: 'string', enum: ['tab', 'all'], default: 'tab' }, titleGrouping: { type: 'string', enum: ['true', 'false'], default: 'true' } }) } }, async (req, reply) => {
+    reply.header('Cache-Control', 'private, no-store');
+    const homeForProfile = () => catalog.home(profile(req), query(req).type, query(req).providers?.split(',').filter(Boolean), query(req).continueScope, query(req).watchlistScope, query(req).titleGrouping === 'false' ? undefined : (recent, candidates) => groups.continueWatching(recent, candidates, profile(req)));
+    let home=homeForProfile();
     const visible = [...new Set([...home.hero,...home.rows.flatMap(row=>row.items)].map(card=>card.id))];
     if (tmdb.enabled && visible.length) {
       const cold = visible.every(id => !db.get('SELECT 1 FROM tmdb_links WHERE media_id=?',id));

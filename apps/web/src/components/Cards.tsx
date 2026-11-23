@@ -1,11 +1,11 @@
-import { useId, useSyncExternalStore } from "react";
-import { ContinueActions, type HideContinue } from "../features/catalog/ContinueActions";
+import { useEffect, useId, useRef, useState, useSyncExternalStore, type RefObject } from "react";
+import { ContinueActions, type ContinueAction } from "../features/catalog/ContinueActions";
 import { Info, Play } from "lucide-react";
 import { Link, useNavigate } from "react-router-dom";
 import type { MediaCard } from "@moa/shared";
 import { Artwork } from "./Artwork";
-import { currentProfileId } from "../lib/api";
-import { readResumeScene, subscribeResumeScenes } from "../player/playback/resume-scene";
+import { currentProfileId, fetchResumeScene } from "../lib/api";
+import { sceneSessionState, subscribeResumeScenes } from "../player/playback/resume-scene";
 import { ProgressBar, Skeleton } from "./ui";
 import { TYPE_LABEL, cx } from "../lib/format";
 import { foreignLang, resumeTarget, seasonInfo } from "../features/catalog/card-meta";
@@ -52,18 +52,49 @@ export function RankCard({ card, rank, eager }: { card: MediaCard; rank: number;
   );
 }
 
+function ResumeArtwork({ path, profile, card, anchor, eager }: { path: string; profile: string; card: MediaCard; anchor: RefObject<HTMLAnchorElement | null>; eager?: boolean }) {
+  const [image, setImage] = useState<string | null>();
+  useEffect(() => {
+    const controller = new AbortController();
+    let objectUrl: string | undefined;
+    const load = async () => {
+      try {
+        const blob = await fetchResumeScene(path, profile, controller.signal);
+        if (controller.signal.aborted || sceneSessionState() !== 'current' || currentProfileId() !== profile) return;
+        objectUrl = URL.createObjectURL(blob);
+        setImage(objectUrl);
+      } catch { if (!controller.signal.aborted) setImage(null); }
+    };
+    // Scene reads need the profile header. Match native image laziness on clipped cards in long rows.
+    const observer = typeof IntersectionObserver === "function" && anchor.current ? new IntersectionObserver(entries => {
+      if (entries.some(entry => entry.isIntersecting)) { observer?.disconnect(); void load(); }
+    }) : undefined;
+    if (observer && anchor.current) observer.observe(anchor.current);
+    else void load();
+    return () => {
+      observer?.disconnect();
+      controller.abort();
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+    };
+  }, [path, profile, anchor]);
+  return <Artwork src={image ?? undefined} fallbackSrc={image === undefined ? undefined : [card.backdrop, card.poster]} title={card.title} ratio="landscape" width={640} eager={eager} />;
+}
+
 /** 16:9 card for "continue watching": one tap resumes, or starts the next episode after a finished one. */
-export function LandscapeCard({ card, eager, resumeAccountId, showResumeScene = true, onHideContinue }: { card: MediaCard; onHideContinue?: HideContinue; eager?: boolean; resumeAccountId?: string; showResumeScene?: boolean }) {
-  const profile = currentProfileId();
-  const scene = useSyncExternalStore(subscribeResumeScenes, () => showResumeScene ? readResumeScene(resumeAccountId, profile, card.resume) : undefined);
-  const thumb = showResumeScene && card.resume?.kind === "resume" ? card.resume.thumb : undefined;
+export function LandscapeCard({ card, eager, resumeAccountId, showResumeScene = true, onContinueAction }: { card: MediaCard; onContinueAction?: ContinueAction; eager?: boolean; resumeAccountId?: string; showResumeScene?: boolean }) {
+  const target = card.resume;
+  const scene = showResumeScene && target?.kind === "resume" && target.updatedAt && target.position >= 1 ? target.sceneUrl : undefined;
+  const profile = useSyncExternalStore(subscribeResumeScenes, () => scene && resumeAccountId && sceneSessionState() === 'current' ? currentProfileId() : null);
+  const anchor = useRef<HTMLAnchorElement>(null);
   const navigate = useNavigate();
   const resume = resumeTarget(card);
   const action = resume?.kind === "next" ? "다음 회차 보기" : resume ? "이어보기" : "";
   return (
     <div className={cx("card landscape-card", card.badge === "LIVE" && "live-card")}>
-      <Link to={resume?.path ?? `/title/${encodeURIComponent(card.id)}`} className="card-frame" aria-label={[card.title, resume?.label, action].filter(Boolean).join(" · ")}>
-        <Artwork src={scene} fallbackSrc={[thumb, card.backdrop, card.poster]} labelFallback={showResumeScene || !card.backdrop} title={card.title} ratio="landscape" width={640} eager={eager} />
+      <Link ref={anchor} to={resume?.path ?? `/title/${encodeURIComponent(card.id)}`} className="card-frame" aria-label={[card.title, resume?.label, action].filter(Boolean).join(" · ")}>
+        {scene && profile && resumeAccountId
+          ? <ResumeArtwork key={JSON.stringify([resumeAccountId, profile, target?.episodeId, target?.updatedAt, target?.position, scene])} path={scene} profile={profile} card={card} anchor={anchor} eager={eager} />
+          : <Artwork src={card.backdrop} fallbackSrc={card.poster} labelFallback={showResumeScene || !card.backdrop} title={card.title} ratio="landscape" width={640} eager={eager} />}
         {card.badge === "LIVE" && <span className="card-badge">LIVE</span>}
         <span className="card-play" aria-hidden="true"><Play size={22} fill="currentColor" /></span>
         {/* The server sends progress only for real unfinished viewing, never for an unseen next episode. */}
@@ -74,7 +105,7 @@ export function LandscapeCard({ card, eager, resumeAccountId, showResumeScene = 
           <span className="card-title">{card.title}</span>
           {resume && <span className="card-sub">{resume.label}</span>}
         </div>
-        {onHideContinue ? <ContinueActions card={card} onHide={onHideContinue} /> : <button className="icon-btn icon-btn-s" data-remote-secondary aria-label={`${card.title} 상세 정보`} title="상세 정보" onClick={() => navigate(`/title/${encodeURIComponent(card.id)}`)}>
+        {onContinueAction ? <ContinueActions card={card} onAction={onContinueAction} /> : <button className="icon-btn icon-btn-s" data-remote-secondary aria-label={`${card.title} 상세 정보`} title="상세 정보" onClick={() => navigate(`/title/${encodeURIComponent(card.id)}`)}>
           <Info size={18} />
         </button>}
       </div>

@@ -55,6 +55,10 @@ export function registerSettingsRoutes(app: FastifyInstance, { db }: {
     const tabs = (req.body as Partial<Settings>).navigation;
     validateNavigation(tabs);
     const updated: Settings = { ...db.settings(profile(req)), ...req.body as Partial<Settings> };
-    db.run('INSERT OR REPLACE INTO settings VALUES(?,?)', profile(req), JSON.stringify(updated)); return updated;
+    db.transaction(() => {
+      db.run('INSERT OR REPLACE INTO settings VALUES(?,?)', profile(req), JSON.stringify(updated));
+      if (!updated.showResumeScene) db.run('DELETE FROM resume_scenes WHERE profile_id=?', profile(req));
+    });
+    return updated;
   });
 }

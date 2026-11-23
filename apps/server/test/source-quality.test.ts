@@ -48,6 +48,7 @@ test('remote playback applies profile quality, exposes explicit heights and hono
     for (const id of ['a', 'b']) db.run('INSERT INTO profiles(id,name,color,kids,created_at) VALUES(?,?,?,0,?)', id, id, 'blue', '2026');
     db.run('INSERT INTO settings VALUES(?,?)', 'a', JSON.stringify({ preferredQuality: '720' }));
     const fixed = await remote.create('a', 'e', 123);
+    assert.equal(fixed.supportsResumeScenes, true);
     assert.equal(fixed.streamId, '2');
     assert.equal(fixed.startPosition, 123);
     assert.deepEqual(fixed.streams?.map(stream => stream.height), [undefined, 1080, 720, 720, 360]);

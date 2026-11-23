@@ -22,6 +22,10 @@ export function ConfirmDialog({ title, children, confirmLabel = "확인", busy =
     onClick={event => { const rect = event.currentTarget.getBoundingClientRect(); if (!busy && event.target === event.currentTarget && (event.clientX < rect.left || event.clientX > rect.right || event.clientY < rect.top || event.clientY > rect.bottom)) onClose(); }}>
     <header className="sheet-head"><h2 id={`${id}-title`}>{title}</h2></header>
     <div className="confirm-dialog-body" id={`${id}-body`}>{children}</div>
-    <footer className="sheet-foot"><Button type="button" autoFocus disabled={busy} onClick={onClose}>{onConfirm ? "취소" : "닫기"}</Button>{onConfirm && <Button type="button" variant="primary" disabled={busy || confirmDisabled} onClick={onConfirm}>{busy ? "처리 중…" : confirmLabel}</Button>}</footer>
+    <footer className="sheet-foot">
+      <Button type="button" autoFocus disabled={busy} onClick={onClose}>{onConfirm ? "취소" : "닫기"}</Button>
+      {onConfirm && <Button type="button" variant="primary" disabled={confirmDisabled} aria-disabled={busy || confirmDisabled} aria-busy={busy}
+        onClick={() => { if (!busy) onConfirm(); }}>{busy ? "처리 중…" : confirmLabel}</Button>}
+    </footer>
   </dialog>;
 }

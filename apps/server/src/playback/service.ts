@@ -101,7 +101,7 @@ export class Playback {
     const next = episode.type === 'movie' ? undefined : episodes.find(e => episodeOrder(e, { season: episode.season, number: episode.number, id: episodeId }) > 0);
     const audioTracks: AudioTrack[] = audioStreams.map(a => ({ id: String(a.index), label: a.tags?.title || `${a.tags?.language || '오디오'} · ${a.codec_name} ${a.channels || 0}ch`, lang: a.tags?.language, default: a.index === audio?.index }));
     const markers = await this.enrichment?.markers(episodeId);
-    const response: PlaybackSession = { ...(saved ? {saved:true} : {}), sessionId, episodeId, mediaId: episode.media_id, mediaTitle: this.db.displayTitle(episode.media_id, episode.media_title, episode.season), mediaType: playbackMediaType(this.db, episode.media_id, episode.type),
+    const response: PlaybackSession = { supportsResumeScenes: true, ...(saved ? {saved:true} : {}), sessionId, episodeId, mediaId: episode.media_id, mediaTitle: this.db.displayTitle(episode.media_id, episode.media_title, episode.season), mediaType: playbackMediaType(this.db, episode.media_id, episode.type),
       ...(episode.type !== 'movie' ? { episodeTitle: episode.title, episodeLabel: `S${episode.season}:E${episode.number}` } : {}),
       previewSheet: { ...PREVIEW_SHEET, url: `${base}/preview-sheet` },
       mode, url: mode === 'direct' ? `${base}/original` : `${base}/index.m3u8`, mime: mode === 'direct' ? path.extname(file).toLowerCase() === '.webm' ? 'video/webm' : 'video/mp4' : 'application/vnd.apple.mpegurl', duration: probe.duration, startPosition: position, subtitles, audioTracks,

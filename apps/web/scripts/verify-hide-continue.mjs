@@ -14,7 +14,7 @@ try {
   for (const remote of [true, false]) {
     const context = await browser.newContext({ viewport: remote ? { width: 1280, height: 800 } : { width: 360, height: 780 }, hasTouch: !remote, isMobile: !remote });
     context.setDefaultTimeout(8000);
-    const errors = [], hides = [];
+    const errors = [], hides = [], deletes = [];
     const cards = [card('a', '첫 작품'), card('b', '둘째 작품')], hidden = new Set();
     const page = await context.newPage();
     page.setDefaultTimeout(8000);
@@ -68,6 +68,15 @@ try {
           await delayedHide.reply.promise;
         }
         return json({ mediaIds: [id, 'watched-' + id] });
+      }
+      if (path.startsWith('/api/history/media/')) {
+        assert.equal(req.method(), 'DELETE');
+        assert.equal(req.headers()['x-moa-profile'], 'viewer');
+        deletes.push(decodeURIComponent(path.split('/').pop()));
+        assert.equal(deletes.at(-1), 'watched-c', 'delete the watched edition, not the display representative');
+        if (deletes.length === 1) return route.fulfill({ status: 503, json: { error: 'history-unavailable' } });
+        hidden.add('c');
+        return route.fulfill({ status: 204 });
       }
       if (path === '/api/recommendations') return json({ status: 'disabled' });
       return json([]);
@@ -179,9 +188,29 @@ try {
       assert.equal(await resumed.count(), 1);
     }
     assert.deepEqual(hides, remote ? ['a', 'a', 'b', 'a'] : ['a', 'a', 'b']);
+    // Deleting history is a separate, confirmed action; hide must never delete any record.
+    assert.deepEqual(deletes, []);
+    cards.push(card('c', '삭제 시험 작품'));
+    await page.reload();
+    await more('삭제 시험 작품').click();
+    const remove = dialog.getByRole('button', { name: '시청 기록 삭제' });
+    await remove.click();
+    const confirm = page.getByRole('alertdialog');
+    await confirm.getByRole('button', { name: '취소' }).click();
+    assert.deepEqual(deletes, []);
+    assert.ok(await remove.evaluate(el => document.activeElement === el));
+    await remove.click();
+    await confirm.getByRole('button', { name: '삭제', exact: true }).click();
+    await confirm.getByRole('alert').waitFor();
+    assert.equal(await confirm.evaluate(el => el.matches(':modal')), true);
+    if (remote) await page.keyboard.press('Enter');
+    else await confirm.getByRole('button', { name: '삭제', exact: true }).tap();
+    await confirm.waitFor({ state: 'hidden' });
+    await more('삭제 시험 작품').waitFor({ state: 'hidden' });
+    assert.deepEqual(deletes, ['watched-c', 'watched-c']);
     assert.deepEqual(errors, []);
     await context.close();
     if (remote) console.log('PASS cross-tab hide, pending reads, inactive tabs, profile isolation, delayed notification and delayed hide reply');
-    console.log('PASS', remote ? 'remote' : 'touch', 'Continue hide, retry, neighboring focus, empty row and reload');
+    console.log('PASS', remote ? 'remote' : 'touch', 'Continue hide and confirmed history deletion, retry, neighboring focus, empty row and reload');
   }
 } finally { await browser.close(); }

@@ -146,6 +146,8 @@ try {
     await resumeArt.getByText('1화 11분부터 재생', { exact: true }).waitFor();
     await resumeArt.getByRole('button', { name: /영사실의 밤.*더 보기/ }).click();
     const actions = page.getByRole('dialog', { name: /영사실의 밤/ });
+    await actions.getByRole('button', { name: '시청 기록 삭제' }).click();
+    await page.getByRole('alertdialog').getByRole('button', { name: '취소' }).click();
     await actions.getByRole('button', { name: '홈 이어보기에서 숨기기' }).click();
     await resumeArt.getByRole('link', { name: /영사실의 밤/ }).waitFor({ state: 'detached' });
     assert.equal(await resumeArt.getByRole('link', { name: /화면 테스트 영상/ }).count(), 1);

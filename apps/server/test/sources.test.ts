@@ -75,6 +75,7 @@ test('HLS proxy rewrites nested URI, keeps headers and Range, hides URLs, handle
   const app = Fastify(); app.get('/api/playback/:id/remote/:asset',async (req,reply) => { req.moaProfile = req.headers['x-moa-profile'] as string; const p=req.params as any; return remote.proxy(req,reply,p.id,p.asset); });
   try {
     const s = await remote.create('profile','e',200);
+    assert.equal(s.supportsResumeScenes, false);
     assert.equal(s.live,true); assert.equal(s.startPosition,0); assert.equal(s.next,null);
     const master = await app.inject(s.url); assert.equal(master.statusCode,200); assert.ok(!master.body.includes('https://media.test'));
     const childUrl=master.body.split('\n').find(l=>l.startsWith('/api/'))!;
