@@ -64,6 +64,18 @@ html[data-tv] .password-toggle:focus { outline-offset: calc(-1 * var(--focus-tv-
 .dropdown-option > .option-check { flex: none; display: grid; place-items: center; width: var(--checkbox-size); height: var(--checkbox-size); border: var(--border-width) solid var(--hairline-strong); border-radius: var(--space-1); }
 .dropdown-option > .option-check.is-checked { border-color: var(--accent); background: var(--accent); color: var(--accent-ink); }
 
+/* ActionMenu: the "…" menu under a card or row button. Same surface as the dropdown list. */
+.action-menu { position: fixed; inset: auto; z-index: var(--layer-menu); margin: 0; min-width: var(--menu-width); max-width: min(var(--menu-max-width), calc(100% - var(--space-6))); padding: var(--menu-inset); border: var(--border-width) solid var(--hairline-strong); border-radius: var(--radius-m); background: var(--surface-2); color: var(--text); box-shadow: var(--shadow-pop); overflow-y: auto; overscroll-behavior: contain; animation: fade var(--motion-normal) var(--ease); }
+.action-menu-item { display: flex; align-items: center; gap: var(--option-padding); width: 100%; min-height: var(--control-height); padding: var(--option-padding-block) var(--option-padding); border-radius: var(--radius-s); color: var(--text-2); font-size: var(--font-control); line-height: var(--line-control); font-weight: var(--weight-label); text-align: start; }
+.action-menu-item > svg, .action-menu-item > .spinner { flex: none; color: var(--text-3); }
+.action-menu-item > span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.action-menu-item:hover:not([aria-disabled="true"]), .action-menu-item:focus-visible { background: var(--surface-3); color: var(--text); }
+.action-menu-item:hover > svg, .action-menu-item:focus-visible > svg { color: var(--text); }
+.action-menu-item[aria-disabled="true"] { opacity: var(--disabled-opacity); cursor: progress; }
+.action-menu-item.is-danger, .action-menu-item.is-danger > svg { color: var(--danger); }
+.action-menu-label { margin: var(--space-1) 0 0; padding: var(--space-2) var(--option-padding) var(--space-1); border-top: var(--border-width) solid var(--hairline); color: var(--text-3); font-size: var(--font-small); font-weight: var(--weight-label); }
+.action-menu-note { padding: var(--space-1) var(--option-padding) var(--space-2); color: var(--danger); font-size: var(--font-small); line-height: var(--line-body); }
+
 .segmented, .seg { position: relative; isolation: isolate; display: inline-grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); max-width: 100%; padding: var(--switch-inset); border-radius: var(--space-2); background: var(--surface-2); }
 .segmented::before, .seg::before { content: ""; position: absolute; z-index: -1; inset-block: var(--switch-inset); inset-inline-start: var(--switch-inset); width: calc((100% - 2 * var(--switch-inset)) / var(--segments)); border-radius: var(--radius-s); background: var(--primary-bg); opacity: 0; transform: translateX(calc(var(--selected) * 100%)); transition: transform var(--motion-slow) var(--ease), width var(--motion-slow) var(--ease), opacity var(--motion-fast); }
 .segmented:dir(rtl)::before { transform: translateX(calc(var(--selected) * -100%)); }

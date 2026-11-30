@@ -1,51 +1,38 @@
 import { Check, CheckCheck, ListChecks, MoreHorizontal, Undo2 } from 'lucide-react';
-import { useEffect, useId, useRef, useState, type ReactNode, type RefObject } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { useIsMutating } from '@tanstack/react-query';
 import type { Episode, WatchStatusUpdate } from '@moa/shared';
 import { useWatchStatus } from '../../api/watch-status';
-import { Button } from '../../components/ui';
-import { keepTabInDialog } from '../../lib/dialog-focus';
-import { remoteKey } from '../../lib/remote';
+import { ActionMenu, ActionMenuItem, ActionMenuLabel, ActionMenuNote } from '../../components/ui';
+import { currentProfileId } from '../../lib/api';
 
 type Action = { key: string; label: string; icon: ReactNode; update: WatchStatusUpdate };
+type Props = { mediaId: string; episode: Episode; season: number; seasonLabel: string; seasonEpisodes: Episode[] };
 
 /**
  * Per-episode "더 보기": mark this episode, everything up to it, or the whole season as watched or not.
  * Choices follow the current state, so a partly watched season offers both directions explicitly.
- * Closed rows render only the trigger; the season is read when a menu opens.
+ * Closed rows render only the button; the season is read when its menu opens.
  */
-export function EpisodeActions(props: { mediaId: string; episode: Episode; season: number; seasonLabel: string; seasonEpisodes: Episode[] }) {
-  const opener = useRef<HTMLButtonElement>(null);
+export function EpisodeActions(props: Props) {
   const [open, setOpen] = useState(false);
-  // A plain stop, not data-remote-secondary: episode rows are not cards, so the remote reaches it with Right.
   const title = props.episode.name ? `${props.episode.number}화 · ${props.episode.name}` : `${props.episode.number}화`;
-  return <>
-    <button ref={opener} type="button" className="icon-btn icon-btn-s episode-more" aria-haspopup="dialog"
-      aria-label={`${title} 더 보기`} title="더 보기" onClick={() => setOpen(true)}><MoreHorizontal size={20} /></button>
-    {open && <EpisodeActionsDialog {...props} title={title} opener={opener} onClose={() => setOpen(false)} />}
-  </>;
+  // A plain stop, not data-remote-secondary: episode rows are not cards, so the remote reaches it with Right.
+  return <ActionMenu label={`${title} 더 보기`} menuLabel={title} open={open} className="icon-btn-s episode-more" icon={<MoreHorizontal size={20} />}
+    onOpen={() => setOpen(true)} onClose={() => setOpen(false)}>
+    {open && <EpisodeMenuItems {...props} onDone={() => setOpen(false)} />}
+  </ActionMenu>;
 }
 
-function EpisodeActionsDialog({ mediaId, episode, season, seasonLabel, seasonEpisodes, title, opener, onClose }: {
-  mediaId: string; episode: Episode; season: number; seasonLabel: string; seasonEpisodes: Episode[];
-  title: string; opener: RefObject<HTMLButtonElement | null>; onClose: () => void;
-}) {
+function EpisodeMenuItems({ mediaId, episode, season, seasonLabel, seasonEpisodes, onDone }: Props & { onDone: () => void }) {
   const status = useWatchStatus(mediaId);
-  const dialog = useRef<HTMLDialogElement>(null);
-  const saving = useRef(false);
   const [running, setRunning] = useState<string | null>(null);
   const [error, setError] = useState('');
-  const titleId = useId();
-
-  useEffect(() => {
-    const element = dialog.current!, trigger = opener.current;
-    element.showModal();
-    return () => {
-      element.close();
-      if (trigger?.isConnected) trigger.focus({ preventScroll: true });
-    };
-  }, [opener]);
-
-  const close = () => { if (!saving.current) onClose(); };
+  // A change started in an earlier opening may still be on its way; wait for it instead of sending another,
+  // and never let its reply close this opening.
+  const earlier = useIsMutating({ mutationKey: ['watch-status', currentProfileId(), mediaId] }) > 0 && running === null;
+  const mounted = useRef(true);
+  useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
 
   // The season arrives in its real order, so "여기까지" holds however the list is sorted on screen.
   const throughHere = seasonEpisodes.slice(0, seasonEpisodes.findIndex(item => item.id === episode.id) + 1);
@@ -62,43 +49,25 @@ function EpisodeActionsDialog({ mediaId, episode, season, seasonLabel, seasonEpi
   }
 
   const run = async (action: Action) => {
-    if (saving.current) return;
-    saving.current = true;
+    if (running || earlier) return;
     setRunning(action.key);
     setError('');
     try {
       await status.mutateAsync(action.update);
-      saving.current = false;
-      onClose();
+      if (mounted.current) onDone();
     } catch (cause) {
-      if (!(cause instanceof DOMException && cause.name === 'AbortError')) setError('시청 표시를 바꾸지 못했어요. 다시 시도해 주세요.');
+      if (mounted.current && !(cause instanceof DOMException && cause.name === 'AbortError')) setError('시청 표시를 바꾸지 못했어요. 다시 시도해 주세요.');
     } finally {
-      saving.current = false;
-      setRunning(null);
+      if (mounted.current) setRunning(null);
     }
   };
+  const item = (action: Action) => <ActionMenuItem key={action.key} icon={action.icon} busy={running === action.key} disabled={running !== null || earlier}
+    onSelect={() => void run(action)}>{action.label}</ActionMenuItem>;
 
-  const button = (action: Action) => <Button key={action.key} icon={action.icon} aria-disabled={running !== null || undefined} aria-busy={running === action.key || undefined}
-    onClick={() => void run(action)}>{action.label}</Button>;
-
-  return <dialog ref={dialog} className="confirm-dialog continue-actions-dialog" aria-modal="true" aria-labelledby={titleId}
-    onCancel={event => { event.preventDefault(); close(); }}
-    onKeyDown={event => {
-      keepTabInDialog(event);
-      if (remoteKey(event.nativeEvent) === 'Back') { event.preventDefault(); event.stopPropagation(); close(); }
-    }}
-    onClick={event => {
-      if (event.target !== event.currentTarget) return;
-      const box = event.currentTarget.getBoundingClientRect();
-      if (event.clientX < box.left || event.clientX > box.right || event.clientY < box.top || event.clientY > box.bottom) close();
-    }}>
-    <header className="sheet-head"><h2 id={titleId}>{title}</h2></header>
-    <div className="confirm-dialog-body continue-actions">
-      {actions.map(button)}
-      {seasonActions.length > 0 && <p className="episode-actions-label">{seasonLabel}</p>}
-      {seasonActions.map(button)}
-      {error && <p className="settings-error" role="alert">{error}</p>}
-    </div>
-    <footer className="sheet-foot"><Button aria-disabled={running !== null || undefined} onClick={close}>닫기</Button></footer>
-  </dialog>;
+  return <>
+    {actions.map(item)}
+    {seasonActions.length > 0 && <ActionMenuLabel>{seasonLabel}</ActionMenuLabel>}
+    {seasonActions.map(item)}
+    {error && <ActionMenuNote>{error}</ActionMenuNote>}
+  </>;
 }

@@ -38,7 +38,9 @@ function items(root: ParentNode): HTMLElement[] {
   return [...root.querySelectorAll<HTMLElement>(selector)].filter(el => visible(el) && (el.tabIndex >= 0 || el.hasAttribute('data-remote')) && !el.closest('[data-remote-skip]'));
 }
 function scope(): HTMLElement {
-  return [...document.querySelectorAll<HTMLElement>(modalSelector)].filter(visible).at(-1) || document.querySelector<HTMLElement>('.player') || document.body;
+  // An open modal dialog is the top layer wherever it sits in the DOM (e.g. a confirmation over a menu portaled to <body>).
+  const dialog = [...document.querySelectorAll<HTMLElement>('dialog[open][aria-modal="true"]')].filter(visible).at(-1);
+  return dialog || [...document.querySelectorAll<HTMLElement>(modalSelector)].filter(visible).at(-1) || document.querySelector<HTMLElement>('.player') || document.body;
 }
 function focus(el?: HTMLElement) {
   if (!el) return;
