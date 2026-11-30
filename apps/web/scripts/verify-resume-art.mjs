@@ -53,8 +53,28 @@ try {
     };
     const draw = CanvasRenderingContext2D.prototype.drawImage;
     CanvasRenderingContext2D.prototype.drawImage = function(source, ...args) {
-      if (source instanceof HTMLVideoElement && source.classList.contains('player-video')) window.capturedPositions.push(source.currentTime);
-      return draw.call(this, source, ...args);
+      const result = draw.call(this, source, ...args);
+      // The player scales its snapshots. The verifier's two-argument pixel probes are independent.
+      if (source instanceof HTMLVideoElement && source.classList.contains('player-video') && args.length === 4) window.capturedPositions.push(source.currentTime);
+      return result;
+    };
+    // The fixture supplies a preview sheet, so only the resume sampler draws the video inside frame callbacks.
+    window.sampledSeconds = new WeakMap();
+    const pending = new WeakMap();
+    const requestFrame = HTMLVideoElement.prototype.requestVideoFrameCallback;
+    HTMLVideoElement.prototype.requestVideoFrameCallback = function(callback) {
+      return requestFrame.call(this, (now, frame) => {
+        const before = window.capturedPositions.length;
+        callback(now, frame);
+        const prior = pending.get(callback);
+        pending.delete(callback);
+        const dropped = this.getVideoPlaybackQuality().droppedVideoFrames;
+        if (!this.seeking && prior && frame.presentedFrames === prior.presented + 1 && dropped === prior.dropped && frame.mediaTime > prior.second)
+          window.sampledSeconds.set(this, prior.second);
+        if (window.capturedPositions.length === before) return;
+        if (Number.isInteger(frame.mediaTime)) window.sampledSeconds.set(this, frame.mediaTime);
+        else pending.set(callback, { presented: frame.presentedFrames, second: Math.ceil(frame.mediaTime), dropped });
+      });
     };
   });
   const page = await context.newPage();
@@ -172,31 +192,42 @@ try {
   // In-page Back during active playback and after a manual pause both preserve a real decoded frame.
   let lastVisibility;
   const opened = () => page.waitForResponse(r => new URL(r.url()).pathname === '/api/playback' && r.request().method() === 'POST');
-  // A newly opened/replaced stream can start after its fractional-second boundary.
-  const playAcrossSecond = async () => {
+  const backButton = page.getByRole('button', { name: '뒤로', exact: true });
+  const sampledAction = async action => {
     await page.bringToFront();
-    // The playback clock can cross the boundary before the browser presents that frame.
-    await page.locator('.player-video').evaluate(video => new Promise((resolve, reject) => {
-      const boundary = Math.floor(video.currentTime) + 1;
-      const timeout = setTimeout(() => {
-        video.cancelVideoFrameCallback(callback);
-        reject(new Error('No presented frame after the next whole second'));
-      }, 10000);
-      const presented = (_now, frame) => {
-        if (video.seeking || frame.mediaTime < boundary + .25) {
-          callback = video.requestVideoFrameCallback(presented);
-          return;
+    return backButton.evaluate((button, action) => new Promise((resolve, reject) => {
+      const video = document.querySelector('.player-video');
+      const first = Math.floor(video.currentTime) + 1;
+      const deadline = performance.now() + 15_000;
+      function check() {
+        const position = video.currentTime, second = Math.floor(position);
+        // Presentation can lead the playback clock. Act inside this render task when both agree.
+        if (!video.paused && !video.seeking && second >= first && second === window.sampledSeconds.get(video) && position - second < .65) {
+          if (action === 'pause') video.pause();
+          else button.click();
+          return resolve(second);
         }
-        clearTimeout(timeout);
-        resolve();
-      };
-      let callback = video.requestVideoFrameCallback(presented);
-    }));
+        if (performance.now() >= deadline) return reject(new Error(`No sampled boundary for ${action} at ${position} (sample ${window.sampledSeconds.get(video)})`));
+        requestAnimationFrame(check);
+      }
+      check();
+    }), action);
   };
   for (const mode of ['playing', 'paused', 'resumed']) {
+    const inspectResume = mode === 'resumed' && !process.env.MOA_TEST_VIDEO;
+    if (inspectResume) await page.evaluate(() => {
+      // Hold the player's own fragment seek at the first play event so a slow test driver cannot miss the opening frame.
+      document.addEventListener('play', event => {
+        event.target.pause();
+        window.heldResumeVideo = event.target;
+      }, { capture: true, once: true });
+    });
     const opening = opened();
     await page.locator('.landscape-card .card-frame').click();
-    await page.waitForFunction(() => { const v = document.querySelector('.player-video'); return v && !v.paused && !v.seeking && v.readyState >= 2 && v.currentTime > 26; });
+    await page.waitForFunction(hold => {
+      const v = document.querySelector('.player-video');
+      return v && v.paused === hold && (!hold || window.heldResumeVideo === v) && !v.seeking && v.readyState >= 2 && v.currentTime > 26;
+    }, inspectResume);
     const initialVisibility = (await (await opening).json()).continueVisibility;
     assert.notEqual(initialVisibility.token, lastVisibility, 'entering playback again receives a new visibility generation');
     lastVisibility = initialVisibility.token;
@@ -213,7 +244,7 @@ try {
       assert.notEqual(switched.startPosition, initialVisibility.startPosition);
       await page.waitForFunction(start => { const v = document.querySelector('.player-video'); return v && !v.paused && !v.seeking && v.currentTime >= start; }, switched.startPosition);
     }
-    if (mode === 'playing' || (mode === 'paused' && process.env.MOA_TEST_VIDEO)) await playAcrossSecond();
+    if (mode === 'paused' && process.env.MOA_TEST_VIDEO) await sampledAction('pause');
     if (mode === 'paused' && !process.env.MOA_TEST_VIDEO) {
       // Decode both sides of the cut while paused, even if rendering skipped a frame during playback.
       const [atResume, atPause] = await page.locator('.player-video').evaluate(async video => {
@@ -233,29 +264,27 @@ try {
       assert.ok(atResume[0] > 200 && atResume[2] < 50, 'expected the red frame at the 30-second resume target');
       assert.ok(atPause[2] > 200 && atPause[0] < 50, 'expected the blue frame at the 30.75-second pause');
     }
-    if (mode === 'resumed' && !process.env.MOA_TEST_VIDEO) {
+    if (inspectResume) {
       assert.equal(new URL(page.url()).searchParams.get('t'), '30');
       assert.equal(initialVisibility.startPosition, 30);
-      const [red, , blue] = await page.locator('.player-video').evaluate(video => {
+      const { position, pixel: [red, , blue] } = await page.locator('.player-video').evaluate(video => {
         const canvas = document.createElement('canvas'), context = canvas.getContext('2d');
         context.drawImage(video, 0, 0);
-        return [...context.getImageData(1, 1, 1, 1).data];
+        return { position: video.currentTime, pixel: [...context.getImageData(1, 1, 1, 1).data] };
       });
+      assert.equal(Math.floor(position), 30, 'the decoded opening frame belongs to the requested resume second');
       assert.ok(red > 200 && blue < 50, 'resumed playback opens on the same red frame as the card');
     }
-    if (mode !== 'playing') {
-      await page.locator('.player-video').evaluate(video => video.pause());
-    }
-    if (mode === 'resumed') {
-      await page.locator('.player-video').evaluate(video => video.play());
-      await playAcrossSecond();
-    }
+    if (mode === 'resumed') await page.locator('.player-video').evaluate(video => video.play());
     const finalSave = page.waitForResponse(response => isExitSave(response.request()));
-    await page.getByRole('button', { name: '뒤로', exact: true }).click({ force: true });
+    const expectedSecond = mode === 'paused' ? undefined : await sampledAction('back');
+    if (mode === 'paused') await backButton.click({ force: true });
     const response = await finalSave;
     assert.deepEqual(response.request().postDataJSON().continueVisibility, initialVisibility, 'the current viewing keeps its original hide generation and start position');
     const uploaded = response.request().postDataJSON().scene;
-    assert.equal(uploaded?.second, Math.floor((await response.json()).position));
+    const savedSecond = Math.floor((await response.json()).position);
+    if (expectedSecond !== undefined) assert.equal(savedSecond, expectedSecond, mode + ' Back must save the observed boundary');
+    assert.equal(uploaded?.second, savedSecond, mode + ' Back must upload the saved frame');
     await waitForScene(page, uploaded.image);
     assert.equal(await page.locator('video').count(), 0);
     if (mode === 'paused' && !process.env.MOA_TEST_VIDEO) {
@@ -363,9 +392,8 @@ try {
   assert.equal(await page.evaluate(key => localStorage.getItem(key), sceneKey(jumped)), null);
   await page.locator('.landscape-card .card-frame').click();
   await playerReady();
-  await playAcrossSecond();
   heldSave = { committed: Promise.withResolvers(), ack: Promise.withResolvers() };
-  await back();
+  await sampledAction('back');
   await heldSave.committed.promise;
   assert.ok(await page.evaluate(() => window.capturedPositions.length > 0));
   const lateKey = sceneKey(progress);
@@ -465,9 +493,8 @@ try {
   await passiveHome.locator('.landscape-card .card-frame').waitFor();
   await frame.click();
   await playerReady();
-  await playAcrossSecond();
   const enabledExit = page.waitForResponse(r => isExitSave(r.request()));
-  await back();
+  await sampledAction('back');
   const enabledResponse = await enabledExit;
   await waitForScene(page, enabledResponse.request().postDataJSON().scene.image);
   await waitForScene(passiveHome, enabledResponse.request().postDataJSON().scene.image);
@@ -492,9 +519,8 @@ try {
     await page.reload();
     await frame.click();
     await playerReady();
-    await playAcrossSecond();
     const exit = page.waitForResponse(r => isExitSave(r.request()));
-    await back();
+    await sampledAction('back');
     const response = await exit;
     await waitForScene(page, response.request().postDataJSON().scene.image);
     // Exercise migration cleanup for images retained by a previous app version.
@@ -503,9 +529,8 @@ try {
   const holdExit = async () => {
     await frame.click();
     await playerReady();
-    await playAcrossSecond();
     heldSave = { committed: Promise.withResolvers(), ack: Promise.withResolvers() };
-    await back();
+    await sampledAction('back');
     await heldSave.committed.promise;
     await image.waitFor();
   };
@@ -639,7 +664,9 @@ try {
   supportsResumeScenes = false;
   await frame.click();
   await playerReady();
-  await playAcrossSecond();
+  await page.bringToFront();
+  const legacyStart = await page.locator('.player-video').evaluate(v => v.currentTime);
+  await page.waitForFunction(start => document.querySelector('.player-video').currentTime >= start + 1, legacyStart);
   const legacyExit = page.waitForResponse(r => isExitSave(r.request()));
   await back();
   const legacyResponse = await legacyExit;
