@@ -215,25 +215,23 @@ try {
     }
     if (mode === 'playing' || (mode === 'paused' && process.env.MOA_TEST_VIDEO)) await playAcrossSecond();
     if (mode === 'paused' && !process.env.MOA_TEST_VIDEO) {
-      // Cross 30 naturally, then pin a deterministic save after the mid-second cut.
-      await page.locator('.player-video').evaluate(async video => {
-        video.currentTime = 29.75;
-        await new Promise(resolve => video.addEventListener('seeked', resolve, { once: true }));
-        await new Promise(resolve => {
-          function frame(_now, { mediaTime }) {
-            if (mediaTime >= 30.5) resolve();
-            else video.requestVideoFrameCallback(frame);
-          }
-          video.requestVideoFrameCallback(frame);
-        });
+      // Decode both sides of the cut while paused, even if rendering skipped a frame during playback.
+      const [atResume, atPause] = await page.locator('.player-video').evaluate(async video => {
         video.pause();
-        video.currentTime = 30.75;
-        await new Promise(resolve => video.addEventListener('seeked', resolve, { once: true }));
         const canvas = document.createElement('canvas'), context = canvas.getContext('2d');
-        context.drawImage(video, 0, 0);
-        const [red, , blue] = context.getImageData(1, 1, 1, 1).data;
-        if (blue < 200 || red > 50) throw new Error('Expected the blue frame at 30.75');
+        const pixelAt = async position => {
+          const decoded = new Promise(resolve => video.addEventListener('seeked', resolve, { once: true }));
+          video.currentTime = position;
+          await decoded;
+          context.drawImage(video, 0, 0);
+          return [...context.getImageData(1, 1, 1, 1).data];
+        };
+        const resumePixel = await pixelAt(30);
+        const pausedPixel = await pixelAt(30.75);
+        return [resumePixel, pausedPixel];
       });
+      assert.ok(atResume[0] > 200 && atResume[2] < 50, 'expected the red frame at the 30-second resume target');
+      assert.ok(atPause[2] > 200 && atPause[0] < 50, 'expected the blue frame at the 30.75-second pause');
     }
     if (mode === 'resumed' && !process.env.MOA_TEST_VIDEO) {
       assert.equal(new URL(page.url()).searchParams.get('t'), '30');
