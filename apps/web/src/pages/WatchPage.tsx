@@ -433,7 +433,8 @@ function WatchPlayer({ episodeId, speed, onSpeed, fullscreenHost, pip: documentP
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [session]);
 
-  const sampleScenes = session?.supportsResumeScenes === true && resumeSceneEnabled(settings);
+  const scenesEnabled = resumeSceneEnabled(settings);
+  const sampleScenes = scenesEnabled && session?.supportsResumeScenes === true;
   useEffect(() => {
     const v = video.current;
     if (!sampleScenes || !v || !session || session.live || casting || airplayMedia || !account?.id || !viewingProfile || viewingProfile !== currentProfileId()) return;
@@ -1423,7 +1424,7 @@ function WatchPlayer({ episodeId, speed, onSpeed, fullscreenHost, pip: documentP
   const bar = useRef<HTMLDivElement>(null);
   const [hover, setHover] = useState<number | null>(null);
   const [previewInterest, setPreviewInterest] = useState<string>();
-  const sampleSeekFrames = Boolean(settings && !casting && !airplayMedia && (sampleScenes || previewInterest === session?.sessionId));
+  const sampleSeekFrames = Boolean(settings && !casting && !airplayMedia && (scenesEnabled || previewInterest === session?.sessionId));
   const seekFrames = useSeekFrames(session, video, sampleSeekFrames);
   const [foreground, setForeground] = useState(true);
   useEffect(() => {
