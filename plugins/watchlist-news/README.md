@@ -13,6 +13,8 @@ MOA `0.1.2-beta.3` 이상의 `moa.watchlist.news`와 `watchlist.read`·`schedule
 
 ## 권한과 설치
 
+기본 제공 버전에서는 **설정 → 플러그인**에서 켜면 사용할 수 있습니다.
+
 `watchlist.read`·`schedule.read`는 조회, `app.navigate`는 상세 이동, `ui`는 패널 높이 조절에 사용합니다. 외부 연결 권한은 없으며 새 권한은 관리자가 승인합니다. [플러그인 안내](../../docs/PLUGINS.md)를 참고해 주세요.
 
 저장소 루트에서 실행합니다. 브라우저 검사에는 `MOA_PLAYWRIGHT_PATH`·`MOA_BROWSER_EXECUTABLE`과 합성 응답을 사용합니다.

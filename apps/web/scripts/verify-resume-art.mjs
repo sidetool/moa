@@ -53,8 +53,28 @@ try {
     };
     const draw = CanvasRenderingContext2D.prototype.drawImage;
     CanvasRenderingContext2D.prototype.drawImage = function(source, ...args) {
-      if (source instanceof HTMLVideoElement && source.classList.contains('player-video')) window.capturedPositions.push(source.currentTime);
-      return draw.call(this, source, ...args);
+      const result = draw.call(this, source, ...args);
+      // The player scales its snapshots. The verifier's two-argument pixel probes are independent.
+      if (source instanceof HTMLVideoElement && source.classList.contains('player-video') && args.length === 4) window.capturedPositions.push(source.currentTime);
+      return result;
+    };
+    // The fixture supplies a preview sheet, so only the resume sampler draws the video inside frame callbacks.
+    window.sampledSeconds = new WeakMap();
+    const pending = new WeakMap();
+    const requestFrame = HTMLVideoElement.prototype.requestVideoFrameCallback;
+    HTMLVideoElement.prototype.requestVideoFrameCallback = function(callback) {
+      return requestFrame.call(this, (now, frame) => {
+        const before = window.capturedPositions.length;
+        callback(now, frame);
+        const prior = pending.get(callback);
+        pending.delete(callback);
+        const dropped = this.getVideoPlaybackQuality().droppedVideoFrames;
+        if (!this.seeking && prior && frame.presentedFrames === prior.presented + 1 && dropped === prior.dropped && frame.mediaTime > prior.second)
+          window.sampledSeconds.set(this, prior.second);
+        if (window.capturedPositions.length === before) return;
+        if (Number.isInteger(frame.mediaTime)) window.sampledSeconds.set(this, frame.mediaTime);
+        else pending.set(callback, { presented: frame.presentedFrames, second: Math.ceil(frame.mediaTime), dropped });
+      });
     };
   });
   const page = await context.newPage();
@@ -69,8 +89,9 @@ try {
   card.backdrop = backdrop;
   const settings = { autoplayNext: false, autoFetchSubtitles: false, recommendationsEnabled: false };
   let account = 'local', count = 0, mediaRequests = 0, revision = 0, kind = 'resume', thumb = episodeThumb;
-  let heldSave, heldSettings;
-  let checkVisibility = true;
+  let heldSave, heldSettings, serverScene, sceneReadFailure = false;
+  let sceneReads = 0;
+  let checkVisibility = true, supportsResumeScenes = true;
   const isExitSave = request => request.headers()['x-test-exit-save'] === '1';
   let progress = { position: 28, duration: 210, completed: false, updatedAt: '2026-10-01T00:00:00.000Z' };
   await context.route('**/fixture/video.mp4', route => {
@@ -79,20 +100,37 @@ try {
     const start = Number(range?.[1] || 0), end = Math.min(bytes.length - 1, range?.[2] ? Number(range[2]) : bytes.length - 1);
     return route.fulfill({ status: range ? 206 : 200, contentType: 'video/mp4', body: bytes.subarray(start, end + 1), headers: { 'accept-ranges': 'bytes', ...(range && { 'content-range': `bytes ${start}-${end}/${bytes.length}` }) } });
   });
-  await context.route(url => url.pathname.startsWith('/api/'), async route => {
+  const apiRoute = async route => {
     const url = new URL(route.request().url()).pathname;
-    if (url === '/api/home') return route.fulfill({ json: { hero: [], rows: [{ id: 'continue', kind: 'continue', title: '이어보기', layout: 'landscape', items: [{ ...card, resume: { episodeId, position: kind === 'resume' ? progress.position : 0, label: '이어보기', kind, updatedAt: progress.updatedAt, thumb }, ...(kind === 'resume' && { progress: { episodeId, ratio: progress.position / progress.duration, label: '1화' } }) }] }] } });
+    const profile = route.request().headers()['x-moa-profile'];
+    const currentScene = kind === 'resume' && settings.showResumeScene !== false && serverScene?.profile === profile && serverScene?.account === account
+      && serverScene.updatedAt === progress.updatedAt && serverScene.second === Math.floor(progress.position) ? serverScene : undefined;
+    if (url.startsWith('/api/resume-scenes/')) {
+      sceneReads++;
+      assert.equal(profile, 'viewer');
+      if (sceneReadFailure || currentScene?.url !== url) return route.fulfill({ status: 404 });
+      return route.fulfill({ contentType: 'image/jpeg', body: Buffer.from(currentScene.image.split(',')[1], 'base64') });
+    }
+    if (url === '/api/home') return route.fulfill({ json: { hero: [], rows: [{ id: 'continue', kind: 'continue', title: '이어보기', layout: 'landscape', items: [{ ...card, resume: { episodeId, position: kind === 'resume' ? progress.position : 0, label: '이어보기', kind, updatedAt: progress.updatedAt, thumb, sceneUrl: currentScene?.url }, ...(kind === 'resume' && { progress: { episodeId, ratio: progress.position / progress.duration, label: '1화' } }) }] }] } });
     if (url === '/api/playback' && route.request().method() === 'POST') {
       count++;
       const request = route.request().postDataJSON();
       const startPosition = (request.startPosition ?? progress.position) + (checkVisibility && request.audioTrackId ? 4 : 0);
-      return route.fulfill({ json: { sessionId: 'session-' + count, episodeId, mediaId, mediaTitle: card.title, mediaType: 'series', mode: 'direct', mime: 'video/mp4', url: '/fixture/video.mp4', previewSheet: { url: '/fixture/sheet', interval: 8, columns: 5, rows: 5, width: 160, height: 90 }, duration: 210, startPosition, subtitles: [],
+      return route.fulfill({ json: { sessionId: 'session-' + count, ...(supportsResumeScenes && { supportsResumeScenes }), episodeId, mediaId, mediaTitle: card.title, mediaType: 'series', mode: 'direct', mime: 'video/mp4', url: '/fixture/video.mp4', previewSheet: { url: '/fixture/sheet', interval: 8, columns: 5, rows: 5, width: 160, height: 90 }, duration: 210, startPosition, subtitles: [],
         ...(checkVisibility && { continueVisibility: { token: 'hide-' + count, startPosition } }),
         audioTracks: checkVisibility ? [{ id: 'a', label: '기본 음성', default: true }, { id: 'b', label: '다른 음성' }] : [] } });
     }
     if (url === '/api/progress') {
-      const { duration, position } = route.request().postDataJSON();
+      const { duration, position, scene } = route.request().postDataJSON();
+      if (scene) {
+        assert.ok(supportsResumeScenes, 'legacy progress schemas reject unknown fields');
+        assert.equal(scene.second, Math.floor(position));
+        assert.ok(scene.image.startsWith('data:image/jpeg;base64,') && scene.image.length <= 32 * 1024);
+        if (isExitSave(route.request())) assert.ok(route.request().postDataBuffer().length < 64 * 1024);
+      }
+      const image = scene?.image ?? (currentScene?.second === Math.floor(position) && duration === progress.duration ? currentScene.image : undefined);
       progress = { duration, position, completed: false, updatedAt: new Date(Date.UTC(2026, 10, 1) + ++revision).toISOString() };
+      serverScene = image && settings.showResumeScene !== false ? { image, second: Math.floor(position), updatedAt: progress.updatedAt, url: '/api/resume-scenes/' + crypto.randomUUID(), account, profile } : undefined;
       // Another Home read can observe the committed revision before this HTTP acknowledgement arrives.
       const saved = { ...progress };
       if (heldSave && isExitSave(route.request())) {
@@ -106,7 +144,10 @@ try {
     if (url === '/api/me') return route.fulfill({ json: { id: account, role: 'admin', permissions: [] } });
     if (url === '/api/profiles') return route.fulfill({ json: [{ id: 'viewer', name: '테스트' }] });
     if (url === '/api/settings') {
-      if (route.request().method() === 'PATCH') Object.assign(settings, route.request().postDataJSON());
+      if (route.request().method() === 'PATCH') {
+        Object.assign(settings, route.request().postDataJSON());
+        if (settings.showResumeScene === false) serverScene = undefined;
+      }
       else if (heldSettings) await heldSettings.promise;
       return route.fulfill({ json: settings });
     }
@@ -116,13 +157,29 @@ try {
     if (url === '/api/translation/config') return route.fulfill({ json: { enabled: false } });
     if (/\/preview$/.test(url)) errors.push('Unexpected scrub preview on Home');
     return route.fulfill({ status: 204 });
-  });
+  };
+  await context.route(url => url.pathname.startsWith('/api/'), apiRoute);
 
   await page.goto(base);
   const image = page.locator('.landscape-card img');
   const waitForArt = src => page.waitForFunction(url => document.querySelector('.landscape-card img')?.getAttribute('src') === url, src);
   await image.waitFor({ timeout: 12_000 }).catch(async err => { throw new Error([err.message, errors.join(' '), diagnostics.slice(0, 12).join(' '), (await page.locator('body').innerText()).slice(0, 800)].join('\n')); });
-  await waitForArt(episodeThumb);
+  await waitForArt(backdrop);
+  const waitForScene = async (tab, expected) => {
+    assert.ok(expected?.startsWith('data:image/jpeg;base64,'), 'the server has the exact JPEG');
+    await tab.waitForFunction(async data => {
+      const img = document.querySelector('.landscape-card img');
+      if (!img?.src.startsWith('blob:') || !img.complete || !img.naturalWidth) return false;
+      const blob = await fetch(img.src).then(response => response.blob()).catch(() => null);
+      if (!blob) return false;
+      const encoded = await new Promise(resolve => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(reader.result);
+        reader.readAsDataURL(blob);
+      });
+      return encoded === data;
+    }, expected);
+  };
   // Pre-upgrade captures used the paused fractional instant even with an identical history revision.
   const legacy = 'moa.resumeScene:' + JSON.stringify([progress.updatedAt, account, 'viewer', episodeId, progress.position]);
   await page.evaluate(({ key, mediaId }) => {
@@ -130,21 +187,47 @@ try {
     localStorage.setItem(key, JSON.stringify({ mediaId, image }));
   }, { key: legacy, mediaId });
   await page.reload();
-  await waitForArt(episodeThumb);
-  assert.equal(count + mediaRequests, 0);
+  await waitForArt(backdrop);
+  assert.equal(count + mediaRequests + sceneReads, 0);
   // In-page Back during active playback and after a manual pause both preserve a real decoded frame.
   let lastVisibility;
   const opened = () => page.waitForResponse(r => new URL(r.url()).pathname === '/api/playback' && r.request().method() === 'POST');
-  // A newly opened/replaced stream can start after its fractional-second boundary.
-  const playAcrossSecond = async () => {
+  const backButton = page.getByRole('button', { name: '뒤로', exact: true });
+  const sampledAction = async action => {
     await page.bringToFront();
-    const boundary = await page.locator('.player-video').evaluate(video => Math.floor(video.currentTime) + 1);
-    await page.waitForFunction(second => document.querySelector('.player-video').currentTime >= second + .15, boundary);
+    return backButton.evaluate((button, action) => new Promise((resolve, reject) => {
+      const video = document.querySelector('.player-video');
+      const first = Math.floor(video.currentTime) + 1;
+      const deadline = performance.now() + 15_000;
+      function check() {
+        const position = video.currentTime, second = Math.floor(position);
+        // Presentation can lead the playback clock. Act inside this render task when both agree.
+        if (!video.paused && !video.seeking && second >= first && second === window.sampledSeconds.get(video) && position - second < .65) {
+          if (action === 'pause') video.pause();
+          else button.click();
+          return resolve(second);
+        }
+        if (performance.now() >= deadline) return reject(new Error(`No sampled boundary for ${action} at ${position} (sample ${window.sampledSeconds.get(video)})`));
+        requestAnimationFrame(check);
+      }
+      check();
+    }), action);
   };
   for (const mode of ['playing', 'paused', 'resumed']) {
+    const inspectResume = mode === 'resumed' && !process.env.MOA_TEST_VIDEO;
+    if (inspectResume) await page.evaluate(() => {
+      // Hold the player's own fragment seek at the first play event so a slow test driver cannot miss the opening frame.
+      document.addEventListener('play', event => {
+        event.target.pause();
+        window.heldResumeVideo = event.target;
+      }, { capture: true, once: true });
+    });
     const opening = opened();
     await page.locator('.landscape-card .card-frame').click();
-    await page.waitForFunction(() => { const v = document.querySelector('.player-video'); return v && !v.paused && !v.seeking && v.readyState >= 2 && v.currentTime > 26; });
+    await page.waitForFunction(hold => {
+      const v = document.querySelector('.player-video');
+      return v && v.paused === hold && (!hold || window.heldResumeVideo === v) && !v.seeking && v.readyState >= 2 && v.currentTime > 26;
+    }, inspectResume);
     const initialVisibility = (await (await opening).json()).continueVisibility;
     assert.notEqual(initialVisibility.token, lastVisibility, 'entering playback again receives a new visibility generation');
     lastVisibility = initialVisibility.token;
@@ -161,62 +244,48 @@ try {
       assert.notEqual(switched.startPosition, initialVisibility.startPosition);
       await page.waitForFunction(start => { const v = document.querySelector('.player-video'); return v && !v.paused && !v.seeking && v.currentTime >= start; }, switched.startPosition);
     }
-    if (mode === 'playing') await playAcrossSecond();
+    if (mode === 'paused' && process.env.MOA_TEST_VIDEO) await sampledAction('pause');
     if (mode === 'paused' && !process.env.MOA_TEST_VIDEO) {
-      // Cross 30 naturally, then pin a deterministic save after the mid-second cut.
-      await page.locator('.player-video').evaluate(async video => {
-        video.currentTime = 29.75;
-        await new Promise(resolve => video.addEventListener('seeked', resolve, { once: true }));
-        await new Promise(resolve => {
-          function frame(_now, { mediaTime }) {
-            if (mediaTime >= 30.5) resolve();
-            else video.requestVideoFrameCallback(frame);
-          }
-          video.requestVideoFrameCallback(frame);
-        });
+      // Decode both sides of the cut while paused, even if rendering skipped a frame during playback.
+      const [atResume, atPause] = await page.locator('.player-video').evaluate(async video => {
         video.pause();
-        video.currentTime = 30.75;
-        await new Promise(resolve => video.addEventListener('seeked', resolve, { once: true }));
         const canvas = document.createElement('canvas'), context = canvas.getContext('2d');
-        context.drawImage(video, 0, 0);
-        const [red, , blue] = context.getImageData(1, 1, 1, 1).data;
-        if (blue < 200 || red > 50) throw new Error('Expected the blue frame at 30.75');
+        const pixelAt = async position => {
+          const decoded = new Promise(resolve => video.addEventListener('seeked', resolve, { once: true }));
+          video.currentTime = position;
+          await decoded;
+          context.drawImage(video, 0, 0);
+          return [...context.getImageData(1, 1, 1, 1).data];
+        };
+        const resumePixel = await pixelAt(30);
+        const pausedPixel = await pixelAt(30.75);
+        return [resumePixel, pausedPixel];
       });
+      assert.ok(atResume[0] > 200 && atResume[2] < 50, 'expected the red frame at the 30-second resume target');
+      assert.ok(atPause[2] > 200 && atPause[0] < 50, 'expected the blue frame at the 30.75-second pause');
     }
-    if (mode === 'resumed' && !process.env.MOA_TEST_VIDEO) {
+    if (inspectResume) {
       assert.equal(new URL(page.url()).searchParams.get('t'), '30');
       assert.equal(initialVisibility.startPosition, 30);
-      const [red, , blue] = await page.locator('.player-video').evaluate(video => {
+      const { position, pixel: [red, , blue] } = await page.locator('.player-video').evaluate(video => {
         const canvas = document.createElement('canvas'), context = canvas.getContext('2d');
         context.drawImage(video, 0, 0);
-        return [...context.getImageData(1, 1, 1, 1).data];
+        return { position: video.currentTime, pixel: [...context.getImageData(1, 1, 1, 1).data] };
       });
+      assert.equal(Math.floor(position), 30, 'the decoded opening frame belongs to the requested resume second');
       assert.ok(red > 200 && blue < 50, 'resumed playback opens on the same red frame as the card');
     }
-    let pausedAt;
-    if (mode !== 'playing') {
-      pausedAt = await page.locator('.player-video').evaluate(video => { video.pause(); return video.currentTime; });
-    }
-    if (mode === 'resumed') {
-      await page.locator('.player-video').evaluate(video => video.play());
-      await page.waitForFunction(at => document.querySelector('.player-video').currentTime >= Math.floor(at) + 1.3, pausedAt);
-    }
+    if (mode === 'resumed') await page.locator('.player-video').evaluate(video => video.play());
     const finalSave = page.waitForResponse(response => isExitSave(response.request()));
-    await page.getByRole('button', { name: '뒤로', exact: true }).click({ force: true });
+    const expectedSecond = mode === 'paused' ? undefined : await sampledAction('back');
+    if (mode === 'paused') await backButton.click({ force: true });
     const response = await finalSave;
     assert.deepEqual(response.request().postDataJSON().continueVisibility, initialVisibility, 'the current viewing keeps its original hide generation and start position');
-    const confirmed = await response.json();
-    await page.waitForFunction(({ episodeId, confirmed }) => {
-      const key = 'moa.resumeScene:' + JSON.stringify([confirmed.updatedAt, 'local', 'viewer', episodeId, confirmed.position]);
-      const scene = JSON.parse(localStorage.getItem(key) || '{}').image;
-      return scene && document.querySelector('.landscape-card img')?.src === scene;
-    }, { episodeId, confirmed }, { timeout: 8000 }).catch(async error => {
-      const view = await page.evaluate(() => ({
-        at: location.pathname, captured: window.capturedPositions, images: Object.keys(localStorage).filter(key => key.startsWith('moa.resumeScene:')),
-        shown: document.querySelector('.landscape-card img')?.src.slice(0, 30)
-      }));
-      throw new Error(`${mode}: ${JSON.stringify({ progress, view, errors })} (${error.message})`);
-    });
+    const uploaded = response.request().postDataJSON().scene;
+    const savedSecond = Math.floor((await response.json()).position);
+    if (expectedSecond !== undefined) assert.equal(savedSecond, expectedSecond, mode + ' Back must save the observed boundary');
+    assert.equal(uploaded?.second, savedSecond, mode + ' Back must upload the saved frame');
+    await waitForScene(page, uploaded.image);
     assert.equal(await page.locator('video').count(), 0);
     if (mode === 'paused' && !process.env.MOA_TEST_VIDEO) {
       assert.equal(progress.position, 30.75, 'progress preserves fractional precision');
@@ -232,7 +301,46 @@ try {
   }
   checkVisibility = false;
   await page.reload();
-  await page.waitForFunction(() => document.querySelector('.landscape-card img')?.src.startsWith('data:image/jpeg;'));
+  await waitForScene(page, serverScene.image);
+  // Device B has its own origin storage, no player, and no previously decoded media.
+  const deviceB = await browser.newContext();
+  await deviceB.addInitScript(() => localStorage.setItem('moa.profile', 'viewer'));
+  await deviceB.route(url => url.pathname.startsWith('/api/'), apiRoute);
+  const unexpectedMedia = [];
+  deviceB.on('request', request => {
+    if (request.resourceType() === 'media' || request.url().includes('/api/playback')) unexpectedMedia.push(request.url());
+  });
+  const otherHome = await deviceB.newPage();
+  const coldRequests = mediaRequests;
+  await otherHome.goto(base);
+  await waitForScene(otherHome, serverScene.image);
+  assert.equal(await otherHome.locator('video').count(), 0);
+  assert.equal(await otherHome.evaluate(() => Object.keys(localStorage).some(key => key.startsWith('moa.resumeScene:'))), false);
+  assert.equal(coldRequests, mediaRequests);
+  // Refocusing a fresh Home must revalidate even inside the normal query-cache freshness window.
+  const savedProgress = progress;
+  progress = { ...progress, updatedAt: '2026-11-02T00:00:00.000Z', position: 8 };
+  await otherHome.evaluate(() => {
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
+    document.dispatchEvent(new Event('visibilitychange', { bubbles: true }));
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
+    document.dispatchEvent(new Event('visibilitychange', { bubbles: true }));
+  });
+  await otherHome.waitForFunction(url => document.querySelector('.landscape-card img')?.getAttribute('src') === url
+    && document.querySelector('.landscape-card .card-frame')?.href.endsWith('?t=8&resume=1'), backdrop);
+  progress = savedProgress;
+  account = 'other';
+  await otherHome.reload();
+  await otherHome.waitForFunction(url => document.querySelector('.landscape-card img')?.getAttribute('src') === url, backdrop);
+  account = 'local';
+  sceneReadFailure = true;
+  const missingScene = otherHome.waitForResponse(response => response.url().includes('/api/resume-scenes/') && response.status() === 404);
+  await otherHome.reload();
+  await missingScene;
+  await otherHome.waitForFunction(url => document.querySelector('.landscape-card img')?.getAttribute('src') === url, backdrop);
+  sceneReadFailure = false;
+  assert.deepEqual(unexpectedMedia, []);
+  await deviceB.close();
   const settingsTab = await context.newPage();
   await settingsTab.goto(base + '/settings#tabs');
   const toggle = settingsTab.getByRole('switch', { name: '이어보기에 마지막 장면 표시', exact: true });
@@ -244,16 +352,12 @@ try {
     assert.equal(settings.showResumeScene, value);
   };
   await setShowResumeScene(false);
-  await waitForArt(backdrop); // An existing frame is hidden as soon as another tab saves the preference.
+  await waitForArt(backdrop); // Disable purges the server frame and hides already-mounted artwork.
   const requests = mediaRequests;
   await setShowResumeScene(true);
-  account = 'other';
-  await page.reload();
-  await waitForArt(episodeThumb);
-  account = 'local';
   progress = { ...progress, position: 8, updatedAt: '2026-11-02T00:00:00.000Z' };
   await page.reload();
-  await waitForArt(episodeThumb);
+  await waitForArt(backdrop);
   kind = 'next'; thumb = '/unseen-episode.png';
   await page.reload();
   await waitForArt(backdrop);
@@ -263,7 +367,7 @@ try {
   // Disable in a second tab after the player captured a frame and left, before its progress response arrives.
   kind = 'resume'; thumb = episodeThumb;
   await page.reload();
-  await waitForArt(episodeThumb);
+  await waitForArt(backdrop);
   const playerReady = (tab = page) => tab.waitForFunction(() => {
     const v = document.querySelector('.player-video');
     return v && !v.paused && !v.seeking && v.readyState >= 2 && v.currentTime > 1;
@@ -280,15 +384,16 @@ try {
   });
   const jumpedExit = page.waitForResponse(r => isExitSave(r.request()));
   await back();
-  const jumped = await (await jumpedExit).json();
+  const jumpedResponse = await jumpedExit;
+  assert.equal(jumpedResponse.request().postDataJSON().scene, undefined);
+  const jumped = await jumpedResponse.json();
   assert.equal(jumped.position, 14.75);
-  await waitForArt(episodeThumb);
+  await waitForArt(backdrop);
   assert.equal(await page.evaluate(key => localStorage.getItem(key), sceneKey(jumped)), null);
   await page.locator('.landscape-card .card-frame').click();
   await playerReady();
-  await playAcrossSecond();
   heldSave = { committed: Promise.withResolvers(), ack: Promise.withResolvers() };
-  await back();
+  await sampledAction('back');
   await heldSave.committed.promise;
   assert.ok(await page.evaluate(() => window.capturedPositions.length > 0));
   const lateKey = sceneKey(progress);
@@ -318,7 +423,9 @@ try {
   await playerReady();
   const disabledExit = page.waitForResponse(r => isExitSave(r.request()));
   await back();
-  const disabledProgress = await (await disabledExit).json();
+  const disabledResponse = await disabledExit;
+  assert.equal(disabledResponse.request().postDataJSON().scene, undefined);
+  const disabledProgress = await disabledResponse.json();
   await waitForArt(backdrop);
   assert.deepEqual(await page.evaluate(() => window.capturedPositions), []);
   assert.equal(await page.evaluate(key => localStorage.getItem(key), sceneKey(disabledProgress)), null);
@@ -338,7 +445,7 @@ try {
   await page.reload();
   await waitForArt(backdrop);
   await setShowResumeScene(true);
-  await waitForArt(episodeThumb);
+  await waitForArt(backdrop);
   // A new player's first settings read was already on the wire when another tab disabled scenes.
   const coldTab = await context.newPage();
   const requested = Promise.withResolvers(), release = Promise.withResolvers();
@@ -377,20 +484,21 @@ try {
   await coldTab.close();
   await waitForArt(backdrop);
   await setShowResumeScene(true);
-  await waitForArt(episodeThumb);
+  await waitForArt(backdrop);
   await settingsTab.close();
 
-  // Re-enabling restores real, newly saved scene artwork.
+  // A second already-open Home learns about the player's confirmed save through the storage event.
+  const passiveHome = await context.newPage();
+  await passiveHome.goto(base);
+  await passiveHome.locator('.landscape-card .card-frame').waitFor();
   await frame.click();
   await playerReady();
-  await playAcrossSecond();
   const enabledExit = page.waitForResponse(r => isExitSave(r.request()));
-  await back();
-  const enabledProgress = await (await enabledExit).json();
-  await page.waitForFunction(key => {
-    const saved = JSON.parse(localStorage.getItem(key) || '{}');
-    return saved.image && document.querySelector('.landscape-card img')?.src === saved.image;
-  }, sceneKey(enabledProgress));
+  await sampledAction('back');
+  const enabledResponse = await enabledExit;
+  await waitForScene(page, enabledResponse.request().postDataJSON().scene.image);
+  await waitForScene(passiveHome, enabledResponse.request().postDataJSON().scene.image);
+  await passiveHome.close();
 
   const authTab = await context.newPage();
   const scenes = () => authTab.evaluate(() => Object.keys(localStorage).filter(key => key.startsWith('moa.resumeScene:')).length);
@@ -411,27 +519,18 @@ try {
     await page.reload();
     await frame.click();
     await playerReady();
-    await playAcrossSecond();
     const exit = page.waitForResponse(r => isExitSave(r.request()));
-    await back();
-    const saved = await (await exit).json();
-    await page.waitForFunction(key => {
-      const image = JSON.parse(localStorage.getItem(key) || '{}').image;
-      return image && document.querySelector('.landscape-card img')?.src === image;
-    }, sceneKey(saved), { timeout: 8000 }).catch(async error => {
-      const state = await page.evaluate(() => ({
-        captured: window.capturedPositions, shown: document.querySelector('.landscape-card img')?.src.slice(0, 48),
-        keys: Object.keys(localStorage).filter(key => key.startsWith('moa.resumeScene:'))
-      }));
-      throw new Error(`Home scene for ${sceneKey(saved)}: ${JSON.stringify(state)} (${error.message})`);
-    });
+    await sampledAction('back');
+    const response = await exit;
+    await waitForScene(page, response.request().postDataJSON().scene.image);
+    // Exercise migration cleanup for images retained by a previous app version.
+    await page.evaluate(key => localStorage.setItem(key, '{"image":"legacy"}'), legacy);
   };
   const holdExit = async () => {
     await frame.click();
     await playerReady();
-    await playAcrossSecond();
     heldSave = { committed: Promise.withResolvers(), ack: Promise.withResolvers() };
-    await back();
+    await sampledAction('back');
     await heldSave.committed.promise;
     await image.waitFor();
   };
@@ -493,7 +592,7 @@ try {
   await login();
   await releaseExit();
   assert.equal(await authTab.evaluate(() => localStorage.getItem('test.unrelated')), 'keep');
-  await waitForArt(episodeThumb);
+  await waitForArt(backdrop);
 
   // Both protected settings queries discover the same revocation. Keep a second
   // tab's actual 401s pending until a new login has saved fresh artwork.
@@ -536,7 +635,7 @@ try {
   authTab.off('request', countLogin);
   await authTab.unroute(protectedSettings);
   assert.equal(await scenes(), 0);
-  await waitForArt(episodeThumb);
+  await waitForArt(backdrop);
 
   await authTab.goto(base + '/__moa/login');
   await login();
@@ -561,8 +660,22 @@ try {
   assert.equal(await scenes(), 0);
   assert.equal(await authTab.evaluate(() => document.cookie.includes('moa_scene_reset=')), false);
   assert.equal(await authTab.evaluate(() => localStorage.getItem('moa.profile')), 'viewer');
+  // Old servers reject extra POST fields. A playback response without the capability keeps plain progress working.
+  supportsResumeScenes = false;
+  await frame.click();
+  await playerReady();
+  await page.bringToFront();
+  const legacyStart = await page.locator('.player-video').evaluate(v => v.currentTime);
+  await page.waitForFunction(start => document.querySelector('.player-video').currentTime >= start + 1, legacyStart);
+  const legacyExit = page.waitForResponse(r => isExitSave(r.request()));
+  await back();
+  const legacyResponse = await legacyExit;
+  assert.ok(legacyResponse.ok());
+  assert.ok(legacyResponse.request().postDataJSON().position >= 1);
+  assert.equal(legacyResponse.request().postDataJSON().scene, undefined);
+  assert.deepEqual(await page.evaluate(() => window.capturedPositions), []);
   assert.deepEqual(errors, []);
-  console.log('Resume artwork verified for active Back, paused Back, integer resume artwork across a mid-second cut, exact fractional progress, reload, account isolation, rewind and unseen next episode, disabling and re-enabling in another tab, pending and stale settings, progress with capture disabled, native and current-device logout, revocation failure/retry, other devices, remote revocation, reauthentication and delayed progress after logout.');
+  console.log('Resume artwork verified for active Back, paused Back, integer resume artwork across a mid-second cut, exact fractional progress, a fresh second device, already-open tabs, refocus, a rejected scene URL, legacy progress writes, reload, account isolation, rewind and unseen next episode, disabling and re-enabling in another tab, pending and stale settings, progress with capture disabled, native and current-device logout, revocation failure/retry, other devices, remote revocation, reauthentication and delayed progress after logout.');
 } finally {
   await browser.close();
   if (gateway.listening) await new Promise(resolve => gateway.close(resolve));

@@ -3,13 +3,15 @@ import type {PluginBoxOffice} from './boxoffice.js';
 import type {PluginSchedule} from './schedule.js';
 import { WatchlistReader } from '../profiles/watchlist.js';
 import type { PluginReviews } from './reviews.js';
+import type { ProfilePins } from '../profiles/pin.js';
 import { HistoryReader } from '../profiles/history.js';
 import type { PluginPeople } from './people.js';
 import type { PluginDiscovery } from './discovery.js';
 import { compatibilityHttp, publicUrl } from '../sources/extensions/index.js';
 import { safeZipPath } from '../subtitles/korean/index.js';
-import { PLUGIN_API_VERSION, type WebsitePlugin, type WebsitePluginPackage, type WebsitePluginRuntime } from '@moa/shared';
+import { PLUGIN_API_VERSION, type ReviewProvider, type WebsitePlugin, type WebsitePluginPackage, type WebsitePluginRuntime } from '@moa/shared';
 import type { FastifyInstance } from 'fastify';
+import { bundledPluginPackages } from './bundled.js';
 import yauzl, { type Entry, type ZipFile } from 'yauzl';
 import type { Store } from '../db.js';
 import { ApiFailure, hash } from '../util.js';
@@ -65,6 +67,7 @@ function pluginUrl(value: unknown): string {
 type PluginFile = { name: string; content: string };
 const packageFile = /(?:^|\/)(?:manifest\.json|plugin\.js|index\.html)$|\.moa-plugin\.json$/i;
 const packageLimit = 4 * 1024 * 1024;
+const pluginLimit = 32;
 
 export async function unpackPlugin(value: unknown): Promise<WebsitePluginPackage> {
   try {
@@ -158,8 +161,20 @@ export async function fetchPluginPackage(raw: unknown, signal: AbortSignal, requ
   }
 }
 
-export function registerWebsitePlugins(app: FastifyInstance, db: Store, discovery?: PluginDiscovery, people?: PluginPeople, schedule?:PluginSchedule, news?:PluginNews, boxoffice?:PluginBoxOffice, reviews?:PluginReviews, request = compatibilityHttp, imageCache?: ImageCache) {
+export function registerWebsitePlugins(app: FastifyInstance, db: Store, discovery?: PluginDiscovery, people?: PluginPeople, schedule?:PluginSchedule, news?:PluginNews, boxoffice?:PluginBoxOffice, reviewRuntime?: { reviews: PluginReviews; pins: ProfilePins }, request = compatibilityHttp, imageCache?: ImageCache) {
   db.db.exec('CREATE TABLE IF NOT EXISTS website_plugins(id TEXT PRIMARY KEY,package TEXT NOT NULL,enabled INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS website_plugin_data(plugin_id TEXT REFERENCES website_plugins(id) ON DELETE CASCADE,profile_id TEXT REFERENCES profiles(id) ON DELETE CASCADE,value TEXT NOT NULL,PRIMARY KEY(plugin_id,profile_id))');
+  db.transaction(() => {
+    const key = 'website-plugin-starter-pack-v1';
+    if (db.get('SELECT 1 FROM admin_settings WHERE key=?', key)) return;
+    let slots = pluginLimit - db.get('SELECT count(*) AS n FROM website_plugins')!.n;
+    for (const source of bundledPluginPackages()) {
+      if (slots <= 0) break;
+      const plugin = pluginPackage(source);
+      const inserted = db.run('INSERT INTO website_plugins(id,package,enabled) VALUES(?,?,0) ON CONFLICT(id) DO NOTHING', plugin.id, JSON.stringify(plugin));
+      slots -= Number(inserted.changes);
+    }
+    db.run('INSERT INTO admin_settings(key,value) VALUES(?,?)', key, 'true');
+  });
   const metadata = (row: Record<string, any>): WebsitePlugin => {
     const { html, script, ...p } = JSON.parse(row.package) as WebsitePluginPackage;
     const storage = db.get('SELECT count(*) AS profiles,coalesce(sum(length(CAST(value AS BLOB))),0) AS bytes FROM website_plugin_data WHERE plugin_id=?', p.id)!;
@@ -175,7 +190,7 @@ export function registerWebsitePlugins(app: FastifyInstance, db: Store, discover
   const watchlist = new WatchlistReader(db);
   const pending = new Map<string, number>(), abort = new AbortController();
   let activeRequests = 0;
-  app.addHook('onClose', async () => {abort.abort();schedule?.close();boxoffice?.close();reviews?.close();});
+  app.addHook('onClose', async () => {abort.abort();schedule?.close();boxoffice?.close();reviewRuntime?.reviews.close();});
   app.get('/api/plugins', async () => db.all('SELECT * FROM website_plugins ORDER BY id').map(metadata));
   app.get('/api/plugin-runtime', async (): Promise<WebsitePluginRuntime[]> => db.all('SELECT * FROM website_plugins WHERE enabled=1 ORDER BY id').map(metadata).filter(p => p.compatibility!.supported).map(({ id, name, revision, kind, placements, permissions, actions, hooks, enabled }) => ({ id, name, revision, kind, placements, permissions, actions, hooks, enabled })));
   app.get('/api/plugins/:id', async req => { const row = get((req.params as { id: string }).id); return { ...JSON.parse(row.package), revision: hash(row.package) }; });
@@ -199,7 +214,7 @@ export function registerWebsitePlugins(app: FastifyInstance, db: Store, discover
   });
   app.post('/api/admin/plugins', { bodyLimit: 256 * 1024 }, async req => {
     const p = pluginPackage(req.body);
-    if (!db.get('SELECT 1 FROM website_plugins WHERE id=?', p.id) && db.get('SELECT count(*) AS n FROM website_plugins')!.n >= 32) throw new ApiFailure(409, 'plugin-limit');
+    if (!db.get('SELECT 1 FROM website_plugins WHERE id=?', p.id) && db.get('SELECT count(*) AS n FROM website_plugins')!.n >= pluginLimit) throw new ApiFailure(409, 'plugin-limit');
     db.run('INSERT INTO website_plugins VALUES(?,?,1) ON CONFLICT(id) DO UPDATE SET package=excluded.package', p.id, JSON.stringify(p));
     return metadata(get(p.id, false));
   });
@@ -228,11 +243,27 @@ export function registerWebsitePlugins(app: FastifyInstance, db: Store, discover
     });
 
     app.post(`${base}/:id/reviews`, {bodyLimit:4096}, async (req,reply) => {
-      const body=req.body as any,id=(req.params as {id:string}).id;
-      if(!body||Object.keys(body).some(k=>!['revision','mediaId','provider','selection'].includes(k))||typeof body.revision!=='string'||typeof body.mediaId!=='string'||!body.mediaId||body.mediaId.length>256||!['tmdb','anilist'].includes(body.provider)||body.selection!==undefined&&(typeof body.selection!=='string'||!/^[1-9][0-9]{0,8}$/.test(body.selection)||body.provider!=='anilist'))throw new ApiFailure(400,'invalid-review-request');
-      const check=()=>{const row=get(id),p=JSON.parse(row.package) as WebsitePluginPackage;if(body.revision!==hash(row.package))throw new ApiFailure(409,'plugin-updated');if(!p.permissions.includes('reviews.read'))throw new ApiFailure(403,'plugin-permission-denied');};
-      check();if(!reviews)throw new ApiFailure(503,'reviews-unavailable');
-      const result=await reviews.list(req.moaProfile!,body.mediaId,body.provider,body.selection);check();
+      const body = req.body as {revision: string; mediaId: string; provider: ReviewProvider; selection?: string; translate?: boolean};
+      const id = (req.params as {id: string}).id;
+      if (!body || typeof body !== 'object' || Array.isArray(body) ||
+          Object.keys(body).some(key => !['revision','mediaId','provider','selection','translate'].includes(key)) ||
+          typeof body.revision !== 'string' || typeof body.mediaId !== 'string' || !body.mediaId || body.mediaId.length > 256 ||
+          !['tmdb','anilist'].includes(body.provider) || (body.translate !== undefined && typeof body.translate !== 'boolean') ||
+          (body.selection !== undefined && (typeof body.selection !== 'string' || !/^[1-9][0-9]{0,8}$/.test(body.selection) || body.provider !== 'anilist'))) {
+        throw new ApiFailure(400,'invalid-review-request');
+      }
+      if (!reviewRuntime) throw new ApiFailure(503,'reviews-unavailable');
+      const { reviews, pins } = reviewRuntime;
+      const check = () => {
+        const row = get(id), p = JSON.parse(row.package) as WebsitePluginPackage;
+        if (body.revision !== hash(row.package)) throw new ApiFailure(409,'plugin-updated');
+        if (!p.permissions.includes('reviews.read')) throw new ApiFailure(403,'plugin-permission-denied');
+        pins.assertOwner(req.moaProfile!, req);
+      };
+      check();
+      const translate = body.translate === true && req.moaAccount.permissions.includes('subtitles.translate');
+      const result = await reviews.list(req.moaProfile!, body.mediaId, body.provider, body.selection, translate ? check : undefined);
+      check();
       return reply.header('Cache-Control','private, no-store').send(result);
     });
 

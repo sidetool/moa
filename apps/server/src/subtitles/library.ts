@@ -10,6 +10,10 @@ import type { TitleGroups } from '../catalog/title-groups.js';
 
 interface Upload { id: string; episode_id: string; profile_id: string; filename: string; format: 'ass' | 'vtt'; content: string }
 
+function uploadPreference(choice: SubtitlePreference) {
+  return choice.source === 'upload' || choice.source === undefined && choice.id.startsWith('upload-');
+}
+
 export class SubtitleLibrary {
   constructor(private db: Store, private catalog: Catalog, private translations: Translations, private online: OnlineSubtitles, private groups: TitleGroups) {
     db.db.exec(`CREATE TABLE IF NOT EXISTS uploaded_subtitles(
@@ -63,7 +67,7 @@ export class SubtitleLibrary {
       if (profiles.has(row.profile_id)) continue;
       profiles.add(row.profile_id);
       const choice = JSON.parse(row.choice) as SubtitlePreference | null;
-      if (!choice || !episodeIds.includes(choice.episodeId) || ['upload', 'translation', 'online'].includes(choice.source ?? '') && !available.has(choice.id)) continue;
+      if (!choice || !episodeIds.includes(choice.episodeId) || (uploadPreference(choice) || ['translation', 'online'].includes(choice.source ?? '')) && !available.has(choice.id)) continue;
       const key = JSON.stringify([choice.source, ['upload', 'translation', 'online'].includes(choice.source ?? '') ? choice.id : [choice.label, choice.lang], choice.format]);
       const vote = votes.get(key);
       if (vote) vote.count++; else votes.set(key, { choice, count: 1 });
@@ -83,8 +87,11 @@ export class SubtitleLibrary {
     const { episodeIds } = this.related(episodeId, profileId);
     if (choice) {
       let origin = choice.episodeId;
-      if (choice.source === 'upload') origin = this.db.get('SELECT episode_id FROM uploaded_subtitles WHERE id=? AND profile_id=?', choice.id.replace(/^upload-/, ''), profileId)?.episode_id;
-      else if (choice.source === 'online') origin = this.db.get('SELECT episode_id FROM online_subtitles WHERE id=?', choice.id)?.episode_id;
+      if (uploadPreference(choice)) {
+        const id = choice.id.replace(/^upload-/, '');
+        origin = this.db.get('SELECT episode_id FROM uploaded_subtitles WHERE id=? AND profile_id=?', id, profileId)?.episode_id;
+        choice = { ...choice, source: 'upload', id: `upload-${id}` };
+      } else if (choice.source === 'online') origin = this.db.get('SELECT episode_id FROM online_subtitles WHERE id=?', choice.id)?.episode_id;
       else if (choice.source === 'translation') {
         const key = choice.id.replace(/^translation-/, '');
         origin = this.db.get(`SELECT episode_id FROM translated_subtitles WHERE cache_key=? AND episode_id IN (${episodeIds.map(() => '?').join(',')}) LIMIT 1`, key, ...episodeIds)?.episode_id ?? this.translations.trackEpisode(key, profileId);
@@ -176,10 +183,30 @@ export class SubtitleLibrary {
     return row;
   }
 
+  removeOwnUpload(episodeId: string, profileId: string, trackId: string) {
+    const { episodeIds } = this.related(episodeId, profileId);
+    const id = trackId.slice('upload-'.length);
+    const row = trackId.startsWith('upload-') && this.db.get('SELECT episode_id FROM uploaded_subtitles WHERE id=? AND profile_id=?', id, profileId);
+    if (!row || !episodeIds.includes(row.episode_id)) throw new ApiFailure(404, 'subtitle-not-found');
+    this.episode(row.episode_id, profileId);
+    this.removeUpload(id, profileId);
+  }
+
+  private removeUpload(id: string, owner?: string) {
+    this.db.transaction(() => {
+      const deleted = this.db.get('DELETE FROM uploaded_subtitles WHERE id=? AND (? IS NULL OR profile_id=?) RETURNING profile_id', id, owner ?? null, owner ?? null);
+      if (!deleted) throw new ApiFailure(404, 'subtitle-not-found');
+      // A grouped edition can remember the upload under a different episode.
+      this.db.run(`DELETE FROM subtitle_preferences WHERE profile_id=? AND (
+        (json_extract(choice,'$.source')='upload' AND json_extract(choice,'$.id') IN (?,?))
+        OR (json_extract(choice,'$.source') IS NULL AND json_extract(choice,'$.id')=?))`, deleted.profile_id, id, `upload-${id}`, `upload-${id}`);
+    });
+  }
+
   remove(source: SavedSubtitle['source'], id: string) {
+    if (source === 'upload') return this.removeUpload(id);
     this.content(source, id);
     if (source === 'translation') this.translations.removeSaved(id);
-    else if (source === 'online') this.online.remove(this.db.get('SELECT episode_id FROM online_subtitles WHERE id=?', id)!.episode_id, id);
-    else this.db.run('DELETE FROM uploaded_subtitles WHERE id=?', id);
+    else this.online.remove(this.db.get('SELECT episode_id FROM online_subtitles WHERE id=?', id)!.episode_id, id);
   }
 }

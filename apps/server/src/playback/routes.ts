@@ -1,3 +1,4 @@
+import { watchRevision } from '../profiles/watch-status.js';
 import type { ClientCapabilities } from '@moa/shared';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import type { Catalog } from '../catalog/service.js';
@@ -38,6 +39,7 @@ export function registerPlaybackRoutes(app: FastifyInstance, { db, catalog, sour
     const episode = db.get('SELECT media_id FROM episodes WHERE id=?', body.episodeId);
     if (episode) catalog.kids.assert(episode.media_id, profile(req));
     // Capture before opening a slow source. A hide while this request is in flight wins.
+    const revision = watchRevision(db, profile(req), body.episodeId);
     const hidden = episode && db.get('SELECT token FROM hidden_continue WHERE profile_id=? AND media_id=?', profile(req), episode.media_id);
     const openSource=()=>sources.remoteEpisode(body.episodeId)
       ? remotePlayback.create(profile(req), body.episodeId, body.startPosition, body.streamId)
@@ -49,7 +51,11 @@ export function registerPlaybackRoutes(app: FastifyInstance, { db, catalog, sour
     });
     const saved = subtitleLibrary.tracks(body.episodeId, profile(req));
     result.subtitles.push(...saved.filter(track => !result.subtitles.some(existing => existing.id === track.id)));
-    return hidden ? { ...result, continueVisibility: { token: hidden.token, startPosition: result.startPosition } } : result;
+    // Pre-revision clients already echo continueVisibility unchanged, including on their final save.
+    // With no matching hide, using the revision as the token leaves later hide actions intact.
+    const token = hidden?.token ?? revision;
+    return { ...result, ...(revision && { watchRevision: revision }),
+      ...(token && { continueVisibility: { token, startPosition: result.startPosition, ...(revision && { watchRevision: revision }) } }) };
   });
   app.post('/api/playback/:sessionId/heartbeat', { schema: { params: idParams('sessionId') } }, async (req, reply) => {
     remotePlayback.heartbeat(params(req).sessionId, profile(req));

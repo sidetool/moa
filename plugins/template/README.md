@@ -4,6 +4,8 @@ MOA 안에서 실행하는 JavaScript 예제입니다. 기본 예제는 프로�
 
 ## 만들기와 설치
 
+공식 기본 플러그인은 **설정 → 플러그인**에서 원하는 항목만 켜서 사용합니다. 이 개발용 북마크 예제는 별도로 설치합니다.
+
 관리자 계정의 **설정 → 플러그인**에서 폴더 전체 또는 ZIP을 선택하고 권한을 확인해 설치합니다. 기본 예제는 **재생 설정 → 플러그인 → 북마크 저장·이어 보기**에서 사용합니다. 북마크는 브라우저와 서버를 다시 시작해도 유지됩니다.
 
 Node.js 22.15 이상에서 템플릿 폴더를 기준으로 실행합니다.
@@ -78,7 +80,7 @@ node build.mjs examples/subtitle-helper
 | 개봉·방영 일정 | `discovery.schedule` | [`../release-calendar`](../release-calendar/README.md) |
 | 찜한 작품 소식 | `watchlist.news` | [`../watchlist-news`](../watchlist-news/README.md) |
 | 국내 극장 박스오피스 | `discovery.boxOffice` | [`../korean-boxoffice`](../korean-boxoffice/README.md) |
-| 기존 상세 UI의 리뷰 | `reviews.list`, `title.reviews` | [`../title-reviews`](../title-reviews/README.md) |
+| 작품 상세의 리뷰와 선택적 한국어 번역 | `reviews.list`, `title.reviews` | [`../title-reviews`](../title-reviews/README.md) |
 
 현재 상세 작품의 정보는 `moa.metadata.details()`, 프로필의 기록·찜은 `moa.history.list()`·`moa.watchlist.list()`로 읽습니다. 입력·응답·필요 권한·버전은 [API 문서](../../docs/PLUGINS.md)를 확인해 주세요. 모든 권한을 기본 manifest에 추가하지 말고 사용하는 기능만 선언합니다.
 

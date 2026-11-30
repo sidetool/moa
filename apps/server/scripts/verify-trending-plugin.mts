@@ -1,12 +1,11 @@
 // Synthetic loopback app + real discovery API/SDK; poster request bytes stubbed, no external requests.
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
-import { mkdtemp, mkdir, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, mkdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { buildApp } from '../src/app.js';
-import { unpackPlugin } from '../src/plugins/service.js';
 const root=fileURLToPath(new URL('../../../',import.meta.url));
 const require=createRequire(new URL('../../web/package.json',import.meta.url));
 const {createServer}=await import(require.resolve('vite'));
@@ -22,10 +21,9 @@ const env=await buildApp({dataDir:dir,mediaRoot:dir,webDir:path.join(dir,'web'),
 }}});
 let vite:any,browser:any;
 try{
-  const manifest=await readFile(path.join(root,'plugins/trending-titles/manifest.json'),'utf8');
-  const script=await readFile(path.join(root,'plugins/trending-titles/plugin.js'),'utf8');
-  const pkg=await unpackPlugin({files:[{name:'manifest.json',content:manifest},{name:'plugin.js',content:script}]});
-  const installed=await env.app.inject({method:'POST',url:'/api/admin/plugins',payload:pkg});assert.equal(installed.statusCode,200,installed.body);
+  const enabled = await env.app.inject({ method: 'PATCH', url: '/api/admin/plugins/trending-titles', payload: { enabled: true } });
+  assert.equal(enabled.statusCode, 200, enabled.body);
+  const pkg = enabled.json();
   const p=(await env.app.inject({method:'POST',url:'/api/profiles',payload:{name:'검증 프로필'}})).json();
   await env.app.listen({host:'127.0.0.1',port:0});
   process.env.MOA_API=`http://127.0.0.1:${(env.app.server.address() as any).port}`;
@@ -44,7 +42,7 @@ try{
     if(u.pathname===`/api/plugin-runtime/${pkg.id}/request`){
       const body=route.request().postDataJSON();
       assert.match(body.url,/^https:\/\/image\.tmdb\.org\/t\/p\/w342\/fixture\d+\.jpg$/);
-      assert.equal(body.revision,installed.json().revision);posterRequests++;
+      assert.equal(body.revision,pkg.revision);posterRequests++;
       return route.fulfill({json:{base64:fixturePoster.toString('base64')}});
     }
     if(u.pathname==='/api/admin/updates')return route.fulfill({json:{state:'idle',available:false,supported:false,helperConnected:false}});

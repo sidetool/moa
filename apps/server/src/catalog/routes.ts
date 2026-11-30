@@ -1,3 +1,5 @@
+import type { WatchStatusUpdate } from '@moa/shared';
+import { setWatchStatus } from '../profiles/watch-status.js';
 import { randomUUID } from 'node:crypto';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import type { Store } from '../db.js';
@@ -24,7 +26,10 @@ export function registerCatalogRoutes(app: FastifyInstance, { db, catalog, group
     assertProfileMedia(id, req);
     sources.assertDetailAvailable(id);
   };
-  app.get('/api/home', { schema: { querystring: object({ type: typeQuery, providers: { type: 'string', maxLength: 4096 }, continueScope: { type: 'string', enum: ['tab', 'all'], default: 'tab' }, watchlistScope: { type: 'string', enum: ['tab', 'all'], default: 'tab' }, titleGrouping: { type: 'string', enum: ['true', 'false'], default: 'true' } }) } }, async req => { const homeForProfile = () => catalog.home(profile(req), query(req).type, query(req).providers?.split(',').filter(Boolean), query(req).continueScope, query(req).watchlistScope, query(req).titleGrouping === 'false' ? undefined : (recent, candidates) => groups.continueWatching(recent, candidates, profile(req))); let home=homeForProfile();
+  app.get('/api/home', { schema: { querystring: object({ type: typeQuery, providers: { type: 'string', maxLength: 4096 }, continueScope: { type: 'string', enum: ['tab', 'all'], default: 'tab' }, watchlistScope: { type: 'string', enum: ['tab', 'all'], default: 'tab' }, titleGrouping: { type: 'string', enum: ['true', 'false'], default: 'true' } }) } }, async (req, reply) => {
+    reply.header('Cache-Control', 'private, no-store');
+    const homeForProfile = () => catalog.home(profile(req), query(req).type, query(req).providers?.split(',').filter(Boolean), query(req).continueScope, query(req).watchlistScope, query(req).titleGrouping === 'false' ? undefined : (recent, candidates) => groups.continueWatching(recent, candidates, profile(req)));
+    let home=homeForProfile();
     const visible = [...new Set([...home.hero,...home.rows.flatMap(row=>row.items)].map(card=>card.id))];
     if (tmdb.enabled && visible.length) {
       const cold = visible.every(id => !db.get('SELECT 1 FROM tmdb_links WHERE media_id=?',id));
@@ -80,6 +85,16 @@ export function registerCatalogRoutes(app: FastifyInstance, { db, catalog, group
     await tmdb.ensureDetail(id,5000);
     assertVisible(id,req);
     return { ...catalog.detail(id,viewer), refreshing:sources.detailRefreshing(id) || tmdb.detailRefreshing(id) };
+  });
+  app.put('/api/media/:id/watch-status', { schema: { params: idParams(), body: { oneOf: [
+    object({ scope: { const: 'episode' }, episodeId: string, watched: { enum: [true, false] } }, ['scope', 'episodeId', 'watched']),
+    object({ scope: { const: 'season' }, season: { type: 'integer' }, watched: { const: true }, throughEpisodeId: string }, ['scope', 'season']),
+    object({ scope: { const: 'season' }, season: { type: 'integer' }, watched: { const: false } }, ['scope', 'season', 'watched']),
+  ] } } }, async (req, reply) => {
+    const id = params(req).id;
+    assertVisible(id, req);
+    setWatchStatus(db, profile(req), id, req.body as WatchStatusUpdate);
+    return reply.code(204).send();
   });
   app.post('/api/media/:id/refresh', { schema: { params: idParams() } }, async (req, reply) => {
     const id = params(req).id, viewer = profile(req);

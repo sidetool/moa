@@ -1,12 +1,11 @@
 // Synthetic isolated MOA + real plugin SDK/API; image bytes only are fixtures.
 import assert from 'node:assert/strict';
 import {createRequire} from 'node:module';
-import {mkdtemp,mkdir,readFile,rm} from 'node:fs/promises';
+import {mkdtemp,mkdir,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {buildApp} from '../src/app.js';
-import {unpackPlugin} from '../src/plugins/service.js';
 const root=fileURLToPath(new URL('../../../',import.meta.url));
 const require=createRequire(new URL('../../web/package.json',import.meta.url));
 const {createServer}=await import(require.resolve('vite'));
@@ -16,7 +15,12 @@ const dir=await mkdtemp(path.join(tmpdir(),'moa-people-app-'));
 process.env.MOA_VERSION='0.1.2-beta.1';process.env.VITE_MOCK='0';
 const upstream:string[]=[];
 const env=await buildApp({dataDir:dir,mediaRoot:dir,webDir:path.join(dir,'web'),requireAccount:false},false,{tmdb:{token:'synthetic-provider-token',fetch:async input=>{
-  const u=new URL(String(input));upstream.push(u.pathname);
+  const u=new URL(String(input));
+  if(u.pathname==='/3/tv/1/videos')return Response.json({results:[]}); // Native title trailer lookup.
+  if(u.pathname==='/3/search/multi' && u.searchParams.get('query')==='참여 영화 1'){
+    return Response.json({page:1,results:[],total_pages:0,total_results:0});
+  }
+  upstream.push(u.pathname);
   if(u.pathname==='/3/tv/1/aggregate_credits')return Response.json({
     cast:Array.from({length:18},(_,i)=>({id:i+1,name:`예제 배우 ${i+1}`,adult:false,profile_path:`/person${i+1}.jpg`,roles:[{character:`캐릭터 ${i+1}${i===0?' (voice)':''}`},{character:'특별 출연'}]})),
     crew:[{id:100,name:'예제 감독',jobs:[{job:'Director'},{job:'Writer'}],profile_path:'/person100.jpg'}]
@@ -30,8 +34,9 @@ try {
   env.db.run("INSERT INTO tmdb_links VALUES('demo','tv',1,NULL,'manual',100,?)",Date.now());
   env.db.run("INSERT INTO tmdb_titles VALUES('tv',1,?,?,?)",JSON.stringify({title:'검증용 시리즈',adult:false,certification:'ALL',genreIds:[10751],genres:['가족'],originCountries:['KR']}),JSON.stringify({people:[{name:'예제 배우 1',role:'캐릭터 1',photo:'https://image.tmdb.org/t/p/w185/person1.jpg',identity:{provider:'tmdb',id:'1'}},{name:'이전 캐시 배우',role:'배역'}],similar:[]}),Date.now());
   env.db.run("INSERT INTO tmdb_seasons VALUES(1,1,'[]',?)",Date.now());
-  const pkg=await unpackPlugin({files:[{name:'manifest.json',content:await readFile(path.join(root,'plugins/title-people/manifest.json'),'utf8')},{name:'plugin.js',content:await readFile(path.join(root,'plugins/title-people/plugin.js'),'utf8')}]});
-  const installed=await env.app.inject({method:'POST',url:'/api/admin/plugins',payload:pkg});assert.equal(installed.statusCode,200,installed.body);
+  const enabled = await env.app.inject({ method: 'PATCH', url: '/api/admin/plugins/title-people', payload: { enabled: true } });
+  assert.equal(enabled.statusCode, 200, enabled.body);
+  const pkg = enabled.json();
   const p=(await env.app.inject({method:'POST',url:'/api/profiles',payload:{name:'검증 프로필'}})).json();
   await env.app.listen({host:'127.0.0.1',port:0});process.env.MOA_API=`http://127.0.0.1:${(env.app.server.address() as any).port}`;
   vite=await createServer({root:path.join(root,'apps/web'),logLevel:'error',server:{host:'127.0.0.1',port:0,strictPort:false}});await vite.listen();

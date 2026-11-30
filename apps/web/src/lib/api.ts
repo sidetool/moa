@@ -1,4 +1,4 @@
-import { PROFILE_HEADER } from "@moa/shared";
+import { MAX_RESUME_SCENE_LENGTH, PROFILE_HEADER, type ProgressUpdate } from "@moa/shared";
 import { transformPluginCatalog } from '../features/plugins/plugin-hooks';
 import { clearResumeScenes } from '../player/playback/resume-scene';
 import { deviceId } from './device-id';
@@ -29,6 +29,36 @@ type Json = Record<string, unknown> | unknown[];
 type ApiInit = { method?: string; body?: Json; signal?: AbortSignal; keepalive?: boolean };
 export const api = <T>(path: string, init: ApiInit = {}) => request<T>(`/api${path}`, init, false);
 export const authApi = <T>(path: string, init: ApiInit = {}) => request<T>(`/__moa/api${path}`, init, true);
+
+// Keep progress small enough to survive pagehide even when another player's exit request is in flight.
+let pendingProgressBytes = 0;
+export async function postProgress(update: ProgressUpdate, keepalive: boolean) {
+  const body = { ...update };
+  let bytes = 0;
+  if (keepalive) {
+    bytes = new Blob([JSON.stringify(body)]).size;
+    if (body.scene && pendingProgressBytes + bytes > 48 * 1024) {
+      delete body.scene;
+      bytes = new Blob([JSON.stringify(body)]).size;
+    }
+    pendingProgressBytes += bytes;
+  }
+  try { await api('/progress', { method: 'POST', body, keepalive }); }
+  finally { pendingProgressBytes -= bytes; }
+}
+
+export async function fetchResumeScene(path: string, profile: string, signal: AbortSignal) {
+  if (!/^\/api\/resume-scenes\/[a-zA-Z0-9-]+$/.test(path) || currentProfileId() !== profile) throw new Error('invalid-resume-scene');
+  const response = await fetch(path, {
+    headers: { Accept: 'image/jpeg', [PROFILE_HEADER]: profile, 'X-Moa-Device': deviceId() },
+    credentials: 'same-origin', cache: 'no-store', redirect: 'error', signal,
+  });
+  if (!response.ok) await handleError(response, profile);
+  if (response.headers.get('content-type')?.split(';')[0] !== 'image/jpeg') throw new Error('invalid-resume-scene');
+  const blob = await response.blob();
+  if (!blob.size || blob.size > MAX_RESUME_SCENE_LENGTH) throw new Error('invalid-resume-scene');
+  return blob;
+}
 
 let redirectingToLogin = false;
 function redirectToLogin(next?: string) {
@@ -62,21 +92,24 @@ async function request<T>(path: string, init: ApiInit, auth: boolean): Promise<T
     credentials: "same-origin"
   });
   if (response.status === 204) return undefined as T;
+  if (!response.ok) await handleError(response, profile);
   const data = await response.json().catch(() => ({}));
-  if (!response.ok) {
-    if (response.status === 401 && data?.error === "login-required") {
-      redirectToLogin(location.pathname + location.search + location.hash);
-    }
-    if (response.status === 401 && profile === currentProfileId() && ["profile-required", "profile-locked"].includes(data?.error)) {
-      setCurrentProfileId(null);
-      window.dispatchEvent(new Event("moa:profile-required"));
-    }
-    if (response.status === 403 && data?.error === 'admin-required') {
-      window.dispatchEvent(new Event('moa:admin-required'));
-    }
-    throw new ApiError(response.status, data?.error ?? "http-error", data?.message);
-  }
   return (!auth && currentProfileId() === profile ? await transformPluginCatalog(path, data, profile) : data) as T;
+}
+
+async function handleError(response: Response, profile: string | null): Promise<never> {
+  const data = await response.json().catch(() => ({}));
+  if (response.status === 401 && data?.error === "login-required") {
+    redirectToLogin(location.pathname + location.search + location.hash);
+  }
+  if (response.status === 401 && profile === currentProfileId() && ["profile-required", "profile-locked"].includes(data?.error)) {
+    setCurrentProfileId(null);
+    window.dispatchEvent(new Event("moa:profile-required"));
+  }
+  if (response.status === 403 && data?.error === 'admin-required') {
+    window.dispatchEvent(new Event('moa:admin-required'));
+  }
+  throw new ApiError(response.status, data?.error ?? "http-error", data?.message);
 }
 
 // TMDB serves fixed widths; posters and backdrops have different ladders.

@@ -149,6 +149,62 @@ test('grouped episodes reuse saved tracks and profile subtitle choices across de
   } finally { await server.app.close(); await rm(directory, { recursive: true, force: true }); }
 });
 
+test('a member can delete their upload from a grouped episode and clear its assets, sessions and remembered choices', async () => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'moa-own-upload-'));
+  const { app, db, playback } = await buildApp({ dataDir: directory, mediaRoot: directory }, false, { tmdb: { token: '', key: '' } });
+  try {
+    const account = { 'x-moa-account': 'viewer', 'x-moa-role': 'member', 'x-moa-permissions': 'video.watch,subtitles.add' };
+    const create = await app.inject({ method: 'POST', url: '/api/profiles', headers: account, payload: { name: 'Uploader', pin: '1234' } });
+    const owner = create.json().id;
+    const locked = { ...account, 'x-moa-profile': owner };
+    const headers = { ...locked, cookie: String(create.headers['set-cookie']).split(';')[0] };
+    const sibling = (await app.inject({ method: 'POST', url: '/api/profiles', headers: account, payload: { name: 'Sibling' } })).json().id;
+    const siblingHeaders = { ...account, 'x-moa-profile': sibling };
+    db.run("INSERT INTO media VALUES('a',NULL,'Edition A','anime','{}','2026'),('b',NULL,'Edition B','anime','{}','2026')");
+    db.run("INSERT INTO episodes VALUES('a1','a',1,1,'1',600,NULL),('b1','b',1,1,'1',600,NULL),('a2','a',1,2,'2',600,NULL)");
+    assert.equal((await app.inject({ method: 'PATCH', url: '/api/media/a/group', headers, payload: { action: 'merge', otherId: 'b' } })).statusCode, 200);
+    const content = 'WEBVTT\n\n00:00:00.000 --> 00:00:02.000\nUpload\n';
+    const payload = { episodeId: 'a1', filename: 'own.vtt', data: Buffer.from(content).toString('base64') };
+    const upload = (await app.inject({ method: 'POST', url: '/api/subtitles/import', headers, payload })).json()[0] as SubtitleTrack;
+    const other = (await app.inject({ method: 'POST', url: '/api/subtitles/import', headers: siblingHeaders, payload })).json()[0] as SubtitleTrack;
+    const choice = { source: 'upload', id: upload.id, episodeId: 'a1', format: 'vtt', label: upload.label };
+    const getChoice = (episode: string, h = headers) => app.inject({ url: `/api/episodes/${episode}/subtitles/preference`, headers: h });
+    const putChoice = (episode: string, value: unknown) => app.inject({ method: 'PUT', url: `/api/episodes/${episode}/subtitles/preference`, headers, payload: { choice: value } });
+    assert.equal((await putChoice('b1', choice)).statusCode, 200);
+    // An older client stored the origin episode with a missing source tag.
+    const legacy = { ...choice, source: undefined };
+    db.run("INSERT INTO subtitle_preferences VALUES(?,'a1',?,?)", owner, JSON.stringify(legacy), Date.now());
+    assert.deepEqual((await app.inject({ url: '/api/episodes/a1/subtitles/preference', headers: siblingHeaders })).json(), {});
+    const file = path.join(directory, 'b1.mp4');
+    await writeFile(file, 'video');
+    db.run('INSERT INTO files VALUES(?,?,?,?,?,?,?)', 'b1', file, 5, Date.now(), '', JSON.stringify({ duration: 600, container: 'mp4', streams: [{ index: 0, codec_type: 'video', codec_name: 'h264', width: 1280, height: 720 }] }), '[]');
+    const open = await app.inject({ method: 'POST', url: '/api/playback', headers, payload: { episodeId: 'b1', capabilities: { h264: true, hevc: false, av1: false } } });
+    assert.equal(open.statusCode, 200, open.body);
+    const session = playback.sessions.get(open.json().sessionId)!;
+    assert.ok(session.response.subtitles.some(track => track.id === upload.id));
+    const remove = (episode: string, h: Record<string, string>, trackId = upload.id) => app.inject({ method: 'DELETE', url: `/api/episodes/${episode}/subtitles/uploads/${trackId}`, headers: h });
+    assert.equal((await remove('a1', locked)).json().error, 'profile-locked');
+    assert.equal((await remove('a1', { ...headers, 'x-moa-account': 'foreign' })).json().error, 'profile-required');
+    assert.equal((await remove('a1', { ...headers, 'x-moa-permissions': 'video.watch' })).json().error, 'permission-denied');
+    assert.equal((await remove('a1', siblingHeaders)).statusCode, 404);
+    assert.equal((await remove('a2', headers)).statusCode, 404);
+    for (const id of ['translation-example', 'online-example', 'local-0', 'extension-0', upload.id.slice(7)]) {
+      assert.equal((await remove('a1', headers, id)).statusCode, 404);
+    }
+    assert.equal((await remove('b1', headers)).statusCode, 204);
+    assert.equal((await remove('a1', headers)).statusCode, 404);
+    assert.ok(!session.response.subtitles.some(track => track.id === upload.id));
+    assert.equal((await app.inject({ url: upload.url, headers })).statusCode, 404);
+    assert.equal((await app.inject({ url: other.url, headers: siblingHeaders })).body, content);
+    for (const episode of ['a1', 'b1']) {
+      assert.deepEqual((await app.inject({ url: `/api/episodes/${episode}/subtitles/uploads`, headers })).json(), []);
+      assert.deepEqual((await getChoice(episode)).json(), {});
+    }
+    assert.equal((await putChoice('b1', choice)).statusCode, 404);
+    assert.equal((await putChoice('b1', legacy)).statusCode, 404);
+  } finally { await app.close(); await rm(directory, { recursive: true, force: true }); }
+});
+
 test('legacy choice migration fills missing choices without overwriting another device or grouped episode', async () => {
   const directory = await mkdtemp(path.join(tmpdir(), 'moa-subtitle-migration-'));
   const { app, db } = await buildApp({ dataDir: directory, mediaRoot: directory }, false);

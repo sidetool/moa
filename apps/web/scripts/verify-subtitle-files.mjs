@@ -91,6 +91,24 @@ try {
     finally { localStorage.setItem('moa.profile', 'test'); }
   });
   assert.equal(profileChanged, true);
+  const staleUpload = { id: 'upload-gone', label: 'gone.vtt', source: 'upload', format: 'vtt' };
+  const deleteUrl = '**/api/episodes/e1/subtitles/uploads/upload-gone';
+  for (const [status, code] of [[403, 'permission-denied'], [404, 'episode-not-found'], [404, 'subtitle-not-found']]) {
+    await page.route(deleteUrl, route => route.fulfill({ status, json: { error: code } }));
+    const result = await page.evaluate(async track => {
+      const { deleteUploadedSubtitle } = await import('/src/player/subtitles/subtitle-files.ts');
+      const key = 'moa.subtitleChoice:["test","retry"]';
+      localStorage.setItem(key, JSON.stringify({ ...track, episodeId: 'e1' }));
+      let errorCode;
+      try { await deleteUploadedSubtitle('e1', track); } catch (error) { errorCode = error.code; }
+      const remembered = localStorage.getItem(key) !== null;
+      localStorage.removeItem(key);
+      return { errorCode: errorCode ?? null, remembered };
+    }, staleUpload);
+    const gone = code === 'subtitle-not-found';
+    assert.deepEqual(result, { errorCode: gone ? null : code, remembered: !gone });
+    await page.unroute(deleteUrl);
+  }
   assert.equal(backend.db.get('SELECT count(*) AS n FROM uploaded_subtitles').n, 0);
   await page.waitForFunction(() => document.querySelector('track')?.track.cues?.length);
   assert.deepEqual(await page.locator('track').evaluate(element => ({ line: element.track.cues[0].line, snapToLines: element.track.cues[0].snapToLines })), { line: 'auto', snapToLines: true });

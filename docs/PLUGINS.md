@@ -6,7 +6,9 @@
 
 ## 설치와 관리
 
-관리자는 설정 → 플러그인에서 ZIP, 폴더, manifest·실행 파일을 선택하거나 끌어 놓아 설치합니다. 같은 폴더에 `manifest.json`과 `plugin.js` 또는 `index.html`이 있어야 합니다. GitHub ZIP처럼 바깥 폴더가 있어도 가장 얕은 manifest를 사용합니다. 묶음 `.moa-plugin.json`도 지원합니다. 설치 전에 권한과 외부 접속 출처를 확인하세요.
+이 기능이 포함된 MOA를 처음 실행할 때 **설정 → 플러그인**에 요일별 신작, 요즘 인기 영화·TV, 개봉·방영 일정, 찜한 작품 소식, 출연·제작진을 꺼진 상태로 추가합니다. 이미 설치한 항목은 그대로 유지하며 32개 한도 안에서만 추가합니다. 이후에는 직접 설치한 플러그인과 똑같이 사용·중지·삭제할 수 있습니다. 삭제한 항목은 재시작이나 업데이트로 다시 추가되지 않으며, 다시 쓰려면 ZIP으로 설치합니다. 국내 박스오피스와 리뷰 모아보기는 별도 설치용입니다.
+
+추가 플러그인은 ZIP, 폴더, manifest·실행 파일을 선택하거나 끌어 놓아 설치합니다. 같은 폴더에 `manifest.json`과 `plugin.js` 또는 `index.html`이 있어야 합니다. GitHub ZIP처럼 바깥 폴더가 있어도 가장 얕은 manifest를 사용합니다. 묶음 `.moa-plugin.json`도 지원합니다. 설치 전에 권한과 외부 접속 출처를 확인하세요.
 
 공개 HTTPS ZIP·`.moa-plugin.json` 링크로도 설치할 수 있습니다. 링크를 저장해 업데이트 확인에 사용하며 패키지 ID가 같아야 합니다. 선택 `updateUrl`로 같은 주소를 선언할 수 있습니다. 이동 경로도 공개 HTTPS여야 하며 크기·격리 제한을 유지합니다. 업데이트는 미리 확인한 뒤 설치합니다.
 
@@ -76,7 +78,7 @@ ID는 영문 소문자로 시작하는 2~64자의 소문자·숫자·하이픈�
 | `moa.discovery.trending({kind,window})` | `discovery.read` | 영화·TV의 일간·주간 인기 작품 |
 | `moa.discovery.schedule({kind,date})` | `schedule.read` | 한국 시간 기준 개봉·방영 일정 |
 | `moa.discovery.boxOffice({period})` | `boxoffice.read` | 국내 극장 일간·주간 박스오피스 |
-| `moa.reviews.list(provider?,selection?)` | `reviews.read` | 현재 상세 작품의 리뷰·작품 후보. 공급자 기본값은 `tmdb`입니다. |
+| `moa.reviews.list(provider?, selection?, options?)` | `reviews.read` | 현재 상세 작품의 리뷰·작품 후보. 공급자 기본값은 `tmdb`입니다. |
 | `moa.player.play()` / `pause()` | `player.control` | 재생·일시정지입니다. 브라우저 자동재생 정책으로 재생이 거부될 수 있습니다. |
 | `moa.player.seek(seconds)` | `player.control` | 영상 범위 안에서 이동하며 실시간은 지원하지 않습니다. |
 | `moa.importSubtitles(file)` | `subtitles.import` | 서버 저장 후 true |
@@ -116,7 +118,7 @@ await moa.app.navigate(match.mediaId
   : `/search?q=${encodeURIComponent('작품 제목')}`);
 ```
 
-TMDB 미설정·조회 실패 상태에도 기존 작품이 확인되면 `mediaId`를 반환할 수 있습니다. 어린이 프로필은 `restricted`이며 결과를 제공하지 않습니다. 공개 TMDB 결과만 캐시하고 작품 접근 권한은 매번 확인합니다. 요청 후 플러그인 권한·버전·프로필과 TMDB 설정을 다시 검사합니다.
+TMDB 미설정·조회 실패 상태에도 기존 작품이 확인되면 `mediaId`를 반환할 수 있습니다. 어린이 프로필은 `restricted`이며 결과를 제공하지 않습니다. 편성표는 연결된 작품의 TMDB 시즌 포스터를 재사용할 수 있으며 로컬 파일 경로를 플러그인에 전달하지 않습니다. 공개 TMDB 결과만 캐시하고 작품 접근 권한은 매번 확인합니다. 요청 후 플러그인 권한·버전·프로필과 TMDB 설정을 다시 검사합니다.
 
 `poster`는 TMDB `w342` 이미지 주소입니다. `connect`에 `https://image.tmdb.org`를 선언하고 `moa.fetch()`로 받은 바이트를 Blob URL로 표시합니다. 편성표와 이미지 요청은 동시 요청 한도 안에서 병렬로 처리할 수 있습니다. 같은 작품·이미지의 요청은 재사용하고, 이미지 오류가 작품 선택을 막지 않게 해 주세요. 이미지를 해제할 때 Blob URL도 정리합니다. 전체 요일을 미리 불러오고 작은 화면에서 화살표로 이동하는 예제는 [`anime-schedule`](../plugins/anime-schedule/README.md)을 참고해 주세요.
 
@@ -151,7 +153,7 @@ document.body.innerHTML = '<h2>Weekly picks</h2><p>Choose a title to search MOA.
 moa.on('ready', () => moa.ui.resize(160));
 ```
 
-[요일별 신작 예제](../plugins/anime-schedule/README.md)는 왼쪽에 모은 원형 요일 버튼과 가로 포스터 카드를 표시합니다. 목록 양끝에 붙인 포스터 높이의 화살표 버튼은 안쪽 모서리만 둥글게 표시합니다. 마우스를 목록에 올리거나 키보드로 선택하면 나타나며 터치 화면에서는 항상 표시합니다. 마우스가 목록을 벗어나거나 더 이동할 페이지가 없으면 버튼을 페이드로 숨깁니다. 저장된 작품이 있으면 상세 페이지를 엽니다. 전체 요일의 정보와 이미지를 미리 불러오고 로딩 중에는 스켈레톤을 표시합니다.
+[요일별 신작 예제](../plugins/anime-schedule/README.md)는 왼쪽에 모은 원형 요일 버튼과 가로 포스터 카드를 표시합니다. 목록 양끝에 붙인 포스터 높이의 화살표 버튼은 안쪽 모서리만 둥글게 표시합니다. 마우스를 목록에 올리거나 키보드로 선택하면 나타나며 터치 화면에서는 항상 표시합니다. 마우스가 목록을 벗어나거나 더 이동할 페이지가 없으면 버튼을 페이드로 숨깁니다. 저장된 작품이 있으면 상세 페이지를 엽니다. 선택한 요일의 포스터부터 불러오고 나머지 요일은 뒤에서 준비합니다. 포스터가 없으면 작품 제목을 표시합니다.
 
 ### 작품 표시 바꾸기
 
@@ -442,7 +444,9 @@ ID, 현재 작품, 지원 공급자, 목록 수와 이미지 URL을 검증해 �
 공식 계약: [KOBIS 일별](https://www.kobis.or.kr/kobisopenapi/homepg/apiservice/searchServiceDesc.do?apiSvcId=searchDailyBoxOffice) · [주간](https://www.kobis.or.kr/kobisopenapi/homepg/apiservice/searchServiceDesc.do?apiSvcId=searchWeeklyBoxOffice) · [TMDB TV 상세](https://developer.themoviedb.org/reference/tv-series-details).
 ### 작품 리뷰 (`title.reviews`, 0.1.2-beta.3+)
 
-0.1.2-beta.3 이상의 호스트에서 지원합니다. `reviews.read` 권한과 `title.reviews` hook을 선언한 API 2 플러그인은 `moa.reviews.list(provider, selection?)`를 호출합니다. 현재 provider는 `tmdb`, `anilist`이며 API 이름은 특정 공급자에 묶이지 않습니다. 호스트가 현재 상세 페이지에서 작품을 결정하며 임의 쿼리/URL/키는 받지 않습니다.
+0.1.2-beta.3 이상의 호스트에서 지원합니다. `reviews.read` 권한과 `title.reviews` hook을 선언한 API 2 플러그인은 `moa.reviews.list(provider, selection?, options?)`를 호출합니다. 현재 provider는 `tmdb`, `anilist`이며 API 이름은 특정 공급자에 묶이지 않습니다. 호스트가 현재 상세 페이지에서 작품을 결정하며 임의 쿼리/URL/키는 받지 않습니다.
+
+한국어 번역을 지원하는 호스트에서는 사용자가 펼친 리뷰에 한해 세 번째 인자로 `{translate: true}`를 전달할 수 있습니다. 서버에 설정된 번역기가 활성화되어 있고 계정에 번역 권한이 있을 때 공개 리뷰 발췌를 한국어로 옮깁니다. 한국어 항목은 `language: "ko"`, 번역본은 추가로 `translated: true`를 반환합니다. 번역을 사용할 수 없으면 원문을 반환하며 원문 링크는 유지됩니다. 이 옵션을 생략하는 기존 플러그인은 번역을 요청하지 않습니다.
 
 Hook 입력은 `{mediaId, provider, selection?}`, 응답은 shared의 `ReviewResponse`입니다. `selection`은 AniList 후보 ID 문자열이며 서버가 해당 작품에 대해 반환한 후보에 있어야 합니다. 선택하지 않았거나 후보에 없는 ID면 `select` 상태와 후보 목록이 반환됩니다. 임의 첫 항목을 자동 선택하지 않습니다.
 
@@ -450,9 +454,9 @@ Hook 입력은 `{mediaId, provider, selection?}`, 응답은 shared의 `ReviewRes
 
 AniList 요청 한도는 리뷰와 추천 보강이 공유합니다. 서버 전체 20회/분·동시 4개이며, 429 또는 잔여 한도 0 응답의 대기 시간도 두 기능에 함께 적용합니다. 두 기능의 결과 캐시와 사용자 권한은 별도로 유지합니다.
 
-## 제공 예제
+## 공식 플러그인
 
-예제는 직접 설치해야 하며 ZIP을 복사해도 호스트에 없는 API가 추가되지는 않습니다. 각 manifest의 최소 버전과 권한을 확인하세요.
+모든 공식 플러그인은 ZIP으로도 배포합니다. 각 패키지의 최소 버전과 권한은 manifest에서 확인할 수 있습니다.
 
 | 패키지 | 기능 | 안내 |
 | --- | --- | --- |

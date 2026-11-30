@@ -1,5 +1,6 @@
 import { EpisodeRefreshButton, useEpisodeRefresh } from '../features/title/EpisodeRefresh';
 import { TitleOverview } from '../features/title/TitleOverview';
+import { EpisodeActions } from '../features/title/EpisodeActions';
 import { TitleReviews } from '../features/title/TitleReviews';
 import { TitleSources } from '../features/title/TitleSources';
 import { InlinePlugins } from '../features/plugins/WebsitePlugins';
@@ -29,11 +30,11 @@ type ServerSaves = { entry: (episodeId: string) => DownloadEntry; start: (episod
 const watchPath = (episodeId: string, position?: number) =>
   `/watch/${encodeURIComponent(episodeId)}${position !== undefined ? `?t=${Math.floor(position)}` : ""}`;
 
-function EpisodeItem({ episode, highlight, save, status }: { episode: Episode; highlight?: boolean; save?: React.ReactNode; status?: React.ReactNode }) {
+function EpisodeItem({ episode, highlight, save, status, actions }: { episode: Episode; highlight?: boolean; save?: React.ReactNode; status?: React.ReactNode; actions?: React.ReactNode }) {
   const progress = episode.progress;
   const ratio = progress ? progress.position / Math.max(1, progress.duration) : 0;
   return (
-    <li data-episode={episode.id} className={save ? "has-save" : undefined}>
+    <li data-episode={episode.id} className={cx(Boolean(save || actions) && "has-tail", Boolean(save) && "has-save", Boolean(save && actions) && "has-two")}>
       <Link to={watchPath(episode.id)} className={cx("episode", progress?.completed && "is-watched", highlight && "is-highlight")}>
         <span className="episode-number">{episode.number}</span>
         <span className="episode-thumb">
@@ -51,7 +52,7 @@ function EpisodeItem({ episode, highlight, save, status }: { episode: Episode; h
           {episode.overview && <span className="episode-overview">{episode.overview}</span>}
         </span>
       </Link>
-      {save}
+      {(save || actions) && <span className="episode-tail">{save}{actions}</span>}
     </li>
   );
 }
@@ -81,6 +82,9 @@ function Episodes({ media, saves }: { media: MediaDetail; saves?: ServerSaves })
   const range = Math.min(selectedRange, Math.max(0, rangeCount - 1));
   if (selectedRange !== range) setRange(range);
   const [jump, setJump] = useState("");
+  // A number this list doesn't have stays in the box with a short note, instead of doing nothing.
+  const [missing, setMissing] = useState<string | null>(null);
+  const jumpNote = useId();
   const [highlight, setHighlight] = useState<string | null>(null);
   const [batchResult, setBatchResult] = useState<DownloadBatchResult | null>(null);
   const list = useRef<HTMLOListElement>(null);
@@ -90,7 +94,7 @@ function Episodes({ media, saves }: { media: MediaDetail; saves?: ServerSaves })
   // Switching seasons opens another title; land on its episode list, not the top of the page.
   useEffect(() => { setBatchResult(null); if (switched?.episodes) section.current?.scrollIntoView({ block: "start" }); }, [media.id]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  useEffect(() => { setRange(Math.floor(Math.max(0, episodes.findIndex(episode => episode.id === target)) / RANGE)); setBatchResult(null); }, [seasonNumber]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { setRange(Math.floor(Math.max(0, episodes.findIndex(episode => episode.id === target)) / RANGE)); setBatchResult(null); setMissing(null); }, [seasonNumber]); // eslint-disable-line react-hooks/exhaustive-deps
 
   if (!season && (!canRefresh || media.provider.kind === "local")) return null;
   // Newest-first also flips the ranges: 1–49 · 50–99 becomes 50–99 · 1–49 and starts at the newest.
@@ -100,9 +104,15 @@ function Episodes({ media, saves }: { media: MediaDetail; saves?: ServerSaves })
 
   const goTo = (event: React.FormEvent) => {
     event.preventDefault();
+    if (!jump) return;
     const number = Number(jump);
     const index = episodes.findIndex(episode => episode.number === number);
-    if (index < 0) return;
+    if (index < 0) {
+      const numbers = episodes.map(episode => episode.number);
+      setMissing(`${number}화는 없어요 · ${Math.min(...numbers)}–${Math.max(...numbers)}화`);
+      return;
+    }
+    setMissing(null);
     setRange(Math.floor(index / RANGE));
     setHighlight(episodes[index].id);
     setJump("");
@@ -120,6 +130,8 @@ function Episodes({ media, saves }: { media: MediaDetail; saves?: ServerSaves })
     : media.seasons.length > 1
       ? media.seasons.map(item => ({ key: `n${item.number}`, label: item.title, count: item.episodes.length, current: item.number === season.number }))
       : [{ key: "only", label: seasonInfo(media)?.label ?? season.title, current: true }];
+  // Season-wide marks only touch the season in the picker; name it as the picker does.
+  const seasonScope = `${choices.find(choice => choice.current)?.label || season?.title || "이 시즌"} 전체`;
   const pick = (choice: SeasonChoice & { season?: FranchiseSeason }) => {
     const next = choice.season;
     if (!next) return setSeasonNumber(Number(choice.key.slice(1)));
@@ -134,7 +146,8 @@ function Episodes({ media, saves }: { media: MediaDetail; saves?: ServerSaves })
         <div className="episodes-tools">
           {long && (
             <form className="episode-jump" onSubmit={goTo}>
-              <input inputMode="numeric" pattern="[0-9]*" value={jump} placeholder="회차 번호" aria-label="회차 번호로 이동" onChange={event => setJump(event.target.value.replace(/\D/g, ""))} />
+              <input inputMode="numeric" pattern="[0-9]*" value={jump} placeholder="회차 번호" aria-label="회차 번호로 이동" aria-invalid={missing ? true : undefined} aria-describedby={missing ? jumpNote : undefined}
+                onChange={event => { setJump(event.target.value.replace(/\D/g, "")); setMissing(null); }} />
             </form>
           )}
           <div className="episode-order-actions">
@@ -149,6 +162,7 @@ function Episodes({ media, saves }: { media: MediaDetail; saves?: ServerSaves })
           <SeasonPicker choices={choices} count={episodes.length} onPick={pick} />
         </div>
       </header>
+      {long && missing && <p id={jumpNote} className="episode-jump-note" role="status">{missing}</p>}
       {refresh.error && <p role="alert" className="settings-error">{refresh.error}</p>}
       {!episodes.length && canRefresh && <p className="settings-hint">아직 제공된 회차가 없습니다.</p>}
       {saves && batchResult && <BatchDownloadResultLine result={batchResult} />}
@@ -164,7 +178,9 @@ function Episodes({ media, saves }: { media: MediaDetail; saves?: ServerSaves })
       <ol className="episode-list" ref={list}>
         {shown.map(episode => <EpisodeItem key={episode.id} episode={episode} highlight={episode.id === highlight}
           save={saves && <EpisodeDownloadButton entry={saves.entry(episode.id)} title={episode.name ? `${episode.number}화 ${episode.name}` : episodeTitle(episode.title)} onStart={() => saves.start(episode.id)} />}
-          status={saves && <DownloadStatusLine entry={saves.entry(episode.id)} />} />)}
+          status={saves && <DownloadStatusLine entry={saves.entry(episode.id)} />}
+          actions={season && media.badge !== "LIVE" && <EpisodeActions mediaId={media.id} episode={episode} season={season.number} seasonEpisodes={episodes}
+            seasonLabel={seasonScope} />} />)}
       </ol>
     </section>
   );

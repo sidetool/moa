@@ -31,7 +31,7 @@ export const useHome = (type?: MediaType, providers?: string[], personalScope: "
   const titleGrouping = useTitleGrouping();
   const profile = currentProfileId();
   return useQuery({ ...catalogReadOptions, queryKey: [...keys.home(type), profile, providers, personalScope, titleGrouping],
-    refetchOnWindowFocus: true, queryFn: ({ signal }) => {
+    refetchOnWindowFocus: 'always', queryFn: ({ signal }) => {
       if (currentProfileId() !== profile) throw new DOMException('Profile changed', 'AbortError');
       return api<HomeResponse>(`/home?${new URLSearchParams({ continueScope: personalScope, watchlistScope: personalScope, titleGrouping: String(titleGrouping), ...(type ? { type } : {}), ...(providers ? { providers: providers.join(",") } : {}) })}`, { signal });
     } });
@@ -121,6 +121,7 @@ export function listenForScenePreference(client: QueryClient) {
     if (!client.getQueryData(key)) void client.cancelQueries({ queryKey: key });
     client.setQueryData<Settings>(key, old => old && { ...old, showResumeScene: event.newValue === 'true' });
     void client.invalidateQueries({ queryKey: key });
+    if (event.newValue === 'true') void client.invalidateQueries({ queryKey: ['home'] });
   };
   window.addEventListener('storage', receive);
   return () => window.removeEventListener('storage', receive);
@@ -151,6 +152,7 @@ export function useSaveSettings() {
       if (patch.recommendationsEnabled !== undefined || patch.anilistRecommendationsEnabled !== undefined)
         void client.invalidateQueries({ queryKey: recommendationsKey });
       if (patch.showResumeScene !== undefined && profile) {
+        if (saved.showResumeScene) void client.invalidateQueries({ queryKey: ['home'] });
         try {
           localStorage.setItem(scenePreferenceKey(profile), String(saved.showResumeScene));
           localStorage.removeItem(scenePreferenceKey(profile));

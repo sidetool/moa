@@ -3,6 +3,7 @@ import { DetailPolicy } from './detail-policy.js';
 import { KidsPolicy } from '../profiles/kids.js';
 import { Store } from '../db.js';
 import { ApiFailure, normalize } from '../util.js';
+import { continueScenes } from '../profiles/resume-scenes.js';
 import { continueTarget, playTarget, summary } from '../profiles/progress.js';
 import { videoStream, type Probe } from '../playback/probe.js';
 import { overlayCard, overlayDetail } from '../metadata/tmdb.js';
@@ -94,7 +95,7 @@ export class Catalog {
     const ongoing = groupContinue ? groupContinue(recent, [...resumeRows.values()]) : recent.filter(card => card.resume);
     const local = selectedRows.filter(row => { const provider = JSON.parse(row.metadata).provider; return !provider || provider.kind === 'local'; }).map(card);
     const rows: Row[] = [
-      { id: 'continue', title: '이어보기', kind: 'continue', layout: 'landscape', items: ongoing.slice(0, 30), more: { path: '/history' } },
+      { id: 'continue', title: '이어보기', kind: 'continue', layout: 'landscape', items: continueScenes(this.db, profile, ongoing.slice(0, 30)), more: { path: '/history' } },
       { id: 'watchlist', title: '볼 목록', kind: 'watchlist', layout: 'poster', items: watchlist.slice(0, 30), more: { path: '/my-list' } },
       { id: 'recent', title: '최근 추가', kind: 'recent', layout: 'poster', items: local.slice(0, 30), more: { path: '/local' } },
     ];
@@ -107,7 +108,7 @@ export class Catalog {
   }
   page<T>(items: T[], page: number, size = 40): Page<T> { return { items: items.slice((page - 1) * size, page * size), page, hasNextPage: items.length > page * size, total: items.length }; }
   history(profile: string, page: number, grouped = this.db.settings(profile).groupHistory): Page<HistoryEntry> {
-    const records = this.db.all('SELECT p.*,e.media_id FROM progress p JOIN episodes e ON e.id=p.episode_id WHERE p.profile_id=? ORDER BY p.updated_at DESC,p.episode_id DESC', profile);
+    const records = this.db.all('SELECT p.*,e.media_id FROM progress p JOIN episodes e ON e.id=p.episode_id WHERE p.profile_id=? ORDER BY p.updated_at DESC,e.season DESC,e.number DESC,p.episode_id DESC', profile);
     const visible = new Set(this.kids.filter(records.map(p => ({ id: p.media_id })), profile).map(p => p.id));
     const counts = new Map<string, number>();
     const filtered = records.filter(p => visible.has(p.media_id)).filter(p => {

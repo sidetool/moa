@@ -197,7 +197,7 @@ try {
     const menu = page.getByRole('navigation', { name: '설정 메뉴', exact: true });
     await menu.waitFor();
     assert.equal(await page.locator('.settings-panel > .settings-group').count(), 2);
-    assert.equal(await page.getByRole('combobox', { name: 'defaultSubtitleLang', exact: true }).count(), 0);
+    assert.equal(await page.getByRole('combobox', { name: '기본 자막 언어', exact: true }).count(), 0);
     // Wide screens show a category beside the menu; narrow screens open on the menu alone.
     assert.equal(await title.isVisible(), width >= 900);
     await menu.getByRole('link', { name: '자막', exact: true }).click();
@@ -211,9 +211,9 @@ try {
       await menu.getByRole('link', { name: '자막', exact: true }).click();
       await title.filter({ hasText: '자막' }).waitFor();
     }
-    await page.getByRole('combobox', { name: 'defaultSubtitleLang', exact: true }).waitFor();
+    await page.getByRole('combobox', { name: '기본 자막 언어', exact: true }).waitFor();
     assert.ok(page.url().endsWith('#subtitles'));
-    assert.equal(await page.getByRole('combobox', { name: 'preferredQuality', exact: true }).count(), 0);
+    assert.equal(await page.getByRole('combobox', { name: '기본 화질', exact: true }).count(), 0);
     const background = page.getByRole('radiogroup', { name: '자막 배경' });
     await slide(background, background.getByRole('radio', { name: '진하게', exact: true }));
     await slide(background, background.getByRole('radio', { name: '없음', exact: true }));

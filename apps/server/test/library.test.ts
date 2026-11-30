@@ -33,9 +33,16 @@ test('scanner groups seasons, auto-detects singleton movies, reuses probes and u
     await writeFile(path.join(season, 'tvshow.nfo'), '<tvshow><title>Show</title><genre>Drama</genre><plot>Overview</plot></tvshow>');
     await scan(); assert.equal(await readFile(calls, 'utf8'), firstCalls);
     assert.equal(JSON.parse(db.get('SELECT metadata FROM media WHERE title=?', 'Show')!.metadata).genres[0], 'Drama');
+    const episodeId = db.get('SELECT episode_id FROM files WHERE path=?', videos[0])!.episode_id;
+    db.run('INSERT INTO profiles(id,name,color,kids,created_at) VALUES(?,?,?,?,?)', 'viewer', 'Viewer', 'red', 0, '2026');
+    db.run('INSERT INTO progress VALUES(?,?,?,?,?,?)', 'viewer', episodeId, 100, 1400, 0, '2026');
+    db.run(`INSERT INTO resume_scenes(id,profile_id,episode_id,media_id,updated_at,second,jpeg)
+      SELECT 'scene','viewer',id,media_id,'2026',100,? FROM episodes WHERE id=?`, await readFile(jpeg), episodeId);
     await writeFile(videos[0], 'video changed'); await unlink(videos[1]);
     await scan(); assert.equal((await readFile(calls, 'utf8')).split('\n').filter(Boolean).length, 4);
     assert.equal(db.get('SELECT COUNT(*) AS n FROM episodes')!.n, 2);
+    assert.equal(db.get('SELECT position FROM progress WHERE episode_id=?', episodeId)?.position, 100);
+    assert.equal(db.get('SELECT 1 FROM resume_scenes WHERE episode_id=?', episodeId), undefined);
     await unlink(videos[2]); await scan(); assert.equal(db.get('SELECT COUNT(*) AS n FROM media')!.n, 1);
     assert.equal(library.folders()[0].itemCount, 1);
   } finally { db.close(); await rm(temp, { recursive: true, force: true }); }

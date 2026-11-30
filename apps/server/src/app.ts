@@ -146,7 +146,8 @@ export async function buildApp(overrides: Partial<Config> = {}, logger = true, s
     if (admin && req.moaAccount.role !== 'admin') throw new ApiFailure(403, 'admin-required');
     const permission = req.method !== 'DELETE' && (route.startsWith('/api/playback') || route === '/api/episodes/:id/subtitles/preference') ? 'video.watch'
       : req.method === 'POST' && (route.endsWith('/translate') || route === '/api/translations/:id/priority') ? 'subtitles.translate'
-      : req.method === 'POST' && (route === '/api/subtitles/import' || route === '/api/episodes/:id/subtitles/online') ? 'subtitles.add' : null;
+      : (req.method === 'POST' && (route === '/api/subtitles/import' || route === '/api/episodes/:id/subtitles/online')) ||
+        (req.method === 'DELETE' && route === '/api/episodes/:id/subtitles/uploads/:trackId') ? 'subtitles.add' : null;
     if (permission && !req.moaAccount.permissions.includes(permission)) throw new ApiFailure(403, 'permission-denied');
     const sessionAsset = ['GET','HEAD'].includes(req.method) && /^\/api\/playback\/[^/]+\//.test(url);
     const scoped = !(/^\/api\/(me$|profiles(?:\/|$)|admin\/|images\/)/.test(url)) && !sessionAsset;
@@ -169,7 +170,13 @@ export async function buildApp(overrides: Partial<Config> = {}, logger = true, s
   const discovery = new PluginDiscovery(db, tmdb);
   const shorts = new Shorts(db, tmdb, recommendations, youtube);
   registerShortsRoutes(app, { db, shorts, nativeShorts, sources, pins, translations });
-  registerWebsitePlugins(app, db, discovery, new PluginPeople(db, tmdb, Date.now, { catalog, groups }), new PluginSchedule(db,tmdb,services.schedule),new PluginNews(db,tmdb,services.schedule?.now),new PluginBoxOffice(db,services.boxoffice),new PluginReviews(db,tmdb,{...services.reviews,anilist}),undefined,imageCache);
+  registerWebsitePlugins(app, db, discovery,
+    new PluginPeople(db, tmdb, Date.now, { catalog, groups }),
+    new PluginSchedule(db, tmdb, services.schedule),
+    new PluginNews(db, tmdb, services.schedule?.now),
+    new PluginBoxOffice(db, services.boxoffice),
+    { reviews: new PluginReviews(db, tmdb, { ...services.reviews, anilist, translations }), pins },
+    undefined, imageCache);
   registerUpdates(app, { prepareComponent:()=>{if(downloads.busy)throw new ApiFailure(409,'update-app-busy');return downloads.suspend();}, prepare:()=>downloads.suspend(), resume:()=>downloads.resume(), canResume:()=>!updateMaintenance.paused });
   casting.register(app);
   registerSourceRoutes(app, { db, cfg, sources, online, remotePlayback, playback, tmdb, catalog, pins });
@@ -183,7 +190,7 @@ export async function buildApp(overrides: Partial<Config> = {}, logger = true, s
   registerCatalogRoutes(app, { db, catalog, groups, tmdb, sources, franchises, youtube, pins });
   registerLibraryRoutes(app, { db, cfg, library, playback });
   registerPlaybackRoutes(app, { db, catalog, sources, playback, remotePlayback, downloads, subtitleLibrary, online, translations, casting, enrichment, generalMarkers });
-  registerSubtitleRoutes(app, { subtitleLibrary, online, playback });
+  registerSubtitleRoutes(app, { subtitleLibrary, online, playback, remotePlayback });
   registerDownloadRoutes(app, { downloads });
   let web = false;
   try { await access(path.join(cfg.webDir, 'index.html')); web = true; } catch {}

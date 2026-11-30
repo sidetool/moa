@@ -2,19 +2,22 @@ import { useLayoutEffect, useRef, useState } from 'react';
 import type { SubtitlePreference, SubtitleSelection, SubtitleTrack } from '@moa/shared';
 import { api, currentProfileId } from '../../lib/api';
 
-const choiceKey = (episodeId: string) => `moa.subtitleChoice:${JSON.stringify([currentProfileId(), episodeId])}`;
+const choicePrefix = 'moa.subtitleChoice:';
+const choiceKey = (episodeId: string) => `${choicePrefix}${JSON.stringify([currentProfileId(), episodeId])}`;
+const removalRevisions = new Map<string | null, number>();
 const choices = new Map<string, SubtitlePreference | null>();
 const saves = new Map<string | null, Promise<void>>();
 const revisions = new Map<string, number>();
-export async function loadSubtitlePreference(episodeId: string, signal: AbortSignal, recommend = true) {
+export async function loadSubtitlePreference(episodeId: string, signal: AbortSignal, recommend = true): Promise<SubtitlePreference | null | undefined> {
   const profile = currentProfileId(), key = choiceKey(episodeId);
   await saves.get(profile)?.catch(() => {});
   if (signal.aborted || currentProfileId() !== profile) return undefined;
-  const revision = revisions.get(key);
+  const revision = revisions.get(key), removal = removalRevisions.get(profile);
   try {
     const result = await api<SubtitleSelection>(`/episodes/${encodeURIComponent(episodeId)}/subtitles/preference`, { signal });
     if (signal.aborted || currentProfileId() !== profile) return undefined;
     if (revisions.get(key) !== revision) return subtitlePreference(episodeId);
+    if (removalRevisions.get(profile) !== removal) return loadSubtitlePreference(episodeId, signal, recommend);
     if (!result) return subtitlePreference(episodeId);
     choices.delete(key);
     if (result.choice !== undefined) choices.set(key, result.choice);
@@ -22,6 +25,23 @@ export async function loadSubtitlePreference(episodeId: string, signal: AbortSig
     return result.choice !== undefined ? result.choice : recommend ? result.recommendation : undefined;
   } catch { return signal.aborted || currentProfileId() !== profile ? undefined : subtitlePreference(episodeId); }
 }
+export function forgetUploadedSubtitle(profile: string | null, trackId: string) {
+  removalRevisions.set(profile, (removalRevisions.get(profile) ?? 0) + 1);
+  const prefix = `${choicePrefix}[${JSON.stringify(profile)},`;
+  const matches = (choice?: SubtitlePreference | null) =>
+    (choice?.source === 'upload' || !choice?.source) && choice?.id === trackId
+    || choice?.source === 'upload' && choice.id === trackId.slice('upload-'.length);
+  for (const [key, choice] of choices) {
+    if (key.startsWith(prefix) && matches(choice)) choices.delete(key);
+  }
+  try {
+    for (const key of Object.keys(localStorage)) {
+      if (!key.startsWith(prefix)) continue;
+      try { if (matches(JSON.parse(localStorage.getItem(key) ?? 'null'))) localStorage.removeItem(key); } catch {}
+    }
+  } catch { /* Browser storage can be unavailable. */ }
+}
+
 export function subtitlePreference(episodeId: string): SubtitlePreference | null | undefined {
   const key = choiceKey(episodeId);
   if (choices.has(key)) return choices.get(key);

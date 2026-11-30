@@ -46,9 +46,18 @@ export function lookupTitle(catalog: Catalog, groups: TitleGroups, profile: stri
   const media = resolved.length === 1 ? resolved[0] : undefined;
   let image = media && poster(media.poster);
   if (!image) {
-    const link = media && catalog.db.get("SELECT kind,tmdb_id FROM tmdb_links WHERE media_id=? AND status IN ('auto','manual')", media.id);
-    const choices = link ? matched.filter(item => item.kind === link.kind && item.id === link.tmdb_id) : matched;
-    if (new Set(choices.map(item => `${item.kind}:${item.id}`)).size === 1) image = poster(choices[0].poster);
+    // A local card can prefer its own file. The plugin can display the linked TMDB art.
+    const link = media && catalog.db.get(`SELECT l.kind,l.tmdb_id,l.season,t.card FROM tmdb_links l
+      LEFT JOIN tmdb_titles t ON t.kind=l.kind AND t.tmdb_id=l.tmdb_id
+      WHERE l.media_id=? AND l.status IN ('auto','manual')`, media.id);
+    if (link?.card) {
+      const info = JSON.parse(link.card);
+      image = poster(info.seasons?.[link.season]?.poster) ?? poster(info.poster);
+    }
+    if (!image) {
+      const choices = link ? matched.filter(item => item.kind === link.kind && item.id === link.tmdb_id) : matched;
+      if (new Set(choices.map(item => `${item.kind}:${item.id}`)).size === 1) image = poster(choices[0].poster);
+    }
   }
   return { ...(media ? { mediaId: media.id } : {}), ...(image ? { poster: image } : {}) };
 }

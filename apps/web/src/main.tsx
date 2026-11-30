@@ -14,6 +14,7 @@ import { SettingsPage } from "./pages/AdminPages";
 import { SourceBrowsePage } from "./pages/SourcesPage";
 import { WatchPage } from "./pages/WatchPage";
 import { ShortsPage } from "./pages/ShortsPage";
+import { listenForWatchStatus } from "./api/watch-status";
 import { listenForContinueChanges } from "./api/hide-continue";
 import { listenForScenePreference, useMe } from "./api/queries";
 import { EmptyState } from "./components/ui";
@@ -98,11 +99,12 @@ const router = createBrowserRouter([{ element: <BrowsingLayout />, children: [
   }
 ]}]);
 
+const disposeWatchStatus = listenForWatchStatus(queryClient);
 const disposeContinueChanges = listenForContinueChanges(queryClient);
 const disposeScenePreference = listenForScenePreference(queryClient);
 const disposeRemote = installRemoteNavigation(router);
 const disposeFullscreen = installPlaybackFullscreen(router);
-if (import.meta.hot) import.meta.hot.dispose(() => { disposeRemote(); disposeFullscreen(); disposeScenePreference(); disposeContinueChanges(); });
+if (import.meta.hot) import.meta.hot.dispose(() => { disposeRemote(); disposeFullscreen(); disposeScenePreference(); disposeContinueChanges(); disposeWatchStatus(); });
 
 createRoot(document.getElementById("root")!).render(
   <StrictMode>

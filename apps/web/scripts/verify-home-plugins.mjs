@@ -37,7 +37,8 @@ try {
     let boots = 0, permissions = plugin.permissions, contentError = false, scheduleError = false;
     let activePlugin = plugin, activeScript = script, delayNext = false, lookupError = false, delayLookup = false, legacyLimit = false, busyRequests = 0, oneTitle = false;
     let releaseLookup, releasePoster, posterStarted, delayPoster = false, activeFetches = 0, maxFetches = 0, activePosters = 0, maxPosters = 0, holdPosters = 0;
-    const heldPosters = [];
+    const heldPosters = [], heldSchedules = [];
+    let holdSchedules = 0;
     const requests = [], lookups = [], resources = [];
     const poster = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/p9sAAAAASUVORK5CYII=';
     await context.route(url => url.pathname.startsWith('/api/'), async route => {
@@ -86,6 +87,7 @@ try {
             return await route.fulfill({ json: { base64: url.pathname.endsWith('/broken.png') ? Buffer.from('invalid image').toString('base64') : poster, contentType: 'image/png' } });
           }
           assert.equal(url.origin, 'https://api.anissia.net');
+          if (holdSchedules > 0) { holdSchedules--; await new Promise(resolve => heldSchedules.push(resolve)); }
           if (scheduleError) return await route.fulfill({ status: 502, json: { error: 'plugin-request-failed' } });
           const day = url.pathname.split('/').at(-1);
           assert.match(day, /^[0-6]$/);
@@ -200,7 +202,9 @@ try {
     await artwork.waitFor();
     assert.equal(await artwork.evaluate(img => img.complete && img.naturalWidth > 0), true);
     assert.equal(await schedule.locator('img:not([src^="blob:"]):not([src^="data:"])').count(), 0);
-    await schedule.getByText('<img src=x onerror=alert(1)>', { exact: true }).waitFor();
+    await schedule.locator('.title').filter({ hasText: '<img src=x onerror=alert(1)>' }).waitFor();
+    // Titles without artwork keep a poster-sized text cover instead of an empty "no image" box.
+    await schedule.locator('.anime').filter({ hasText: '<img src=x' }).locator('.fallback').filter({ hasText: '<img src=x onerror=alert(1)>' }).waitFor();
     await schedule.getByText('결방', { exact: true }).waitFor();
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
     assert.equal(await schedule.locator('body').evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
@@ -297,6 +301,23 @@ try {
     assert.equal(await list.evaluate(element => element.scrollLeft), 0, 'weekday changes reset the page');
     await previous.waitFor({ state: 'hidden' });
     assert.equal(await next.isVisible(), true);
+    if (width === 1280) {
+      const start = resources.length;
+      holdSchedules = 3;
+      const reloaded = waitForPosters();
+      await schedule.getByRole('button', { name: '새로고침', exact: true }).click();
+      try {
+        await waitFor(() => heldSchedules.length === 3, 'week preloading has occupied all three slots');
+        await schedule.getByRole('tab', { name: '토', exact: true }).click();
+        heldSchedules.shift()();
+        await waitFor(() => resources.length >= start + 4, 'one slot is free after the weekday changes');
+        assert.ok(resources[start + 3].endsWith('/schedule/6'), 'a newly selected day jumps ahead of queued background weekdays');
+      } finally {
+        for (const release of heldSchedules.splice(0)) release();
+      }
+      await reloaded;
+      await schedule.getByRole('tab', { name: '월', exact: true }).click();
+    }
     holdPosters = 3;
     const pendingNavigationArtwork = waitForPosters();
     await schedule.getByRole('button', { name: '새로고침', exact: true }).click();
@@ -352,7 +373,7 @@ try {
     assert.equal(await schedule.locator('.anime').filter({hasText:'결방 작품'}).locator('.poster').getAttribute('data-loading'), null);
     assert.equal(await schedule.locator('footer').count(), 0);
     await schedule.locator('.anime').filter({hasText:'이미지 오류 작품'}).focus();
-    await schedule.locator('.anime').filter({hasText:'이미지 오류 작품'}).getByText('이미지 없음', {exact:true}).waitFor();
+    await schedule.locator('.anime').filter({hasText:'이미지 오류 작품'}).locator('.fallback').filter({hasText:'이미지 오류 작품'}).waitFor();
     assert.equal(await schedule.locator('#schedule-list').evaluate(element => element.scrollLeft > 0), true);
     await schedule.locator('.anime').filter({hasText:'요일 신작'}).focus();
     const height = await schedule.locator('#schedule').evaluate(element => Math.ceil(element.getBoundingClientRect().height));

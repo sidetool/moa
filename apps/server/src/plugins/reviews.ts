@@ -1,10 +1,10 @@
 import { AniListClient } from '../metadata/anilist-client.js';
-import {load} from 'cheerio';
+import { koreanReviewText, reviewText } from '../metadata/review-text.js';
+import type { Translations } from '../translation/service.js';
 import type {Store} from '../db.js';
 import type {Tmdb} from '../metadata/tmdb.js';
 import type {ReviewResponse,ReviewItem,ReviewProvider,ReviewCandidate} from '@moa/shared';
-export interface ReviewOptions { fetch?:typeof fetch; anilist?:AniListClient }
-export function reviewText(value:unknown,max=600){return typeof value==='string'?load(value.slice(0,40_000)).text().replace(/\s+/g,' ').trim().slice(0,max):'';}
+export interface ReviewOptions { fetch?:typeof fetch; anilist?:AniListClient; translations?: Translations }
 
 /** On-demand, public reviews. No accounts, tracking sync, full-text archive or background crawling. */
 export class PluginReviews {
@@ -12,7 +12,7 @@ export class PluginReviews {
   private active=0;
   private anilist:AniListClient;
   private abort=new AbortController();
-  constructor(private db:Store,private tmdb:Tmdb,options:ReviewOptions={},private now=Date.now){this.anilist=options.anilist??new AniListClient(options.fetch,now);}
+  constructor(private db:Store,private tmdb:Tmdb,private options:ReviewOptions={},private now=Date.now){this.anilist=options.anilist??new AniListClient(options.fetch,now);}
   close(){this.abort.abort();this.cache.clear();}
   private title(id:string){
     const row=this.db.get('SELECT title,type FROM media WHERE id=?',id);
@@ -49,16 +49,47 @@ export class PluginReviews {
   }
   private animeReviews(id:string):Promise<ReviewItem[]>{
     return this.cached(`anilist-reviews:${id}`,async()=>{
-      const data=await this.graphql('query($id:Int!){Media(id:$id,type:ANIME){id isAdult reviews(page:1,perPage:8){nodes{id mediaId summary body(asHtml:false) siteUrl createdAt user{name}}}}}',{id:Number(id)});
+      const data=await this.graphql('query($id:Int!){Media(id:$id,type:ANIME){id isAdult reviews(page:1,perPage:8){nodes{id mediaId summary body(asHtml:true) siteUrl createdAt user{name}}}}}',{id:Number(id)});
       if(data.Media?.id!==Number(id)||data.Media.isAdult!==false||!Array.isArray(data.Media.reviews?.nodes))throw Error('invalid-review-title');
       const seen=new Set<string>();
       return data.Media.reviews.nodes.slice(0,8).flatMap((r:any)=>{
         if(r?.mediaId!==Number(id)||typeof r.siteUrl!=='string'||!/^https:\/\/anilist\.co\/review\/[1-9][0-9]*\/?$/.test(r.siteUrl)||seen.has(r.siteUrl))return [];
-        seen.add(r.siteUrl);return [{url:r.siteUrl,title:reviewText(r.summary,200)||'사용자 리뷰',excerpt:reviewText(r.body),author:reviewText(r.user?.name,100),date:'',kind:'review' as const,language:'unknown' as const}];
+        const summary = reviewText(r.summary, 200), excerpt = reviewText(r.body);
+        if (!summary && !excerpt) return [];
+        const language = koreanReviewText(excerpt || summary) ? 'ko' as const : 'unknown' as const;
+        seen.add(r.siteUrl);return [{url:r.siteUrl,title:summary||'사용자 리뷰',excerpt,author:reviewText(r.user?.name,100),date:'',kind:'review' as const,language}];
       });
     });
   }
-  async list(profile:string,mediaId:string,provider:ReviewProvider,selection?:string):Promise<ReviewResponse>{
+  private async localized(items: ReviewItem[], checkAccess: () => void, budgetMs: number): Promise<ReviewItem[]> {
+    const translations = this.options.translations;
+    if (!translations) return items;
+    const fields = ['title', 'excerpt'] as const;
+    const lines = items.flatMap((item, index) => fields.flatMap((field, offset) => {
+      const text = item[field];
+      return /\p{Letter}/u.test(text) && !koreanReviewText(text) ? [{ id: index * 2 + offset, text }] : [];
+    }));
+    if (!lines.length) return items;
+    const result = await translations.reviewLines(lines, checkAccess, budgetMs);
+    if (!result) return items;
+    return items.map((item, index) => {
+      const localized = { ...item };
+      let translated = false;
+      for (const [offset, field] of fields.entries()) {
+        const value = result[index * 2 + offset];
+        if (!value) continue;
+        const clean = reviewText(value, field === 'title' ? 200 : 600);
+        if (!clean || (!koreanReviewText(clean) && clean !== item[field])) return item;
+        localized[field] = clean;
+        translated ||= clean !== item[field];
+      }
+      if (!translated || !koreanReviewText(localized.excerpt || localized.title)) return item;
+      return { ...localized, language: 'ko', translated: true };
+    });
+  }
+
+  async list(profile:string,mediaId:string,provider:ReviewProvider,selection?:string,checkTranslationAccess?:()=>void):Promise<ReviewResponse>{
+    const started = this.now();
     const empty=(status:ReviewResponse['status']):ReviewResponse=>({mediaId,provider,status,query:'',items:[],candidates:[]});
     if(!this.allowed(profile))return empty('restricted');
     const title=this.title(mediaId);if(!title)return empty('unavailable');
@@ -76,7 +107,18 @@ export class PluginReviews {
         if(!selection||!candidates.some(x=>x.id===selection))return reply('select',[],candidates);
         items=await this.animeReviews(selection);
       }else items=await this.cached(JSON.stringify(['tmdb',linked,this.tmdb.configurationRevision]),()=>this.tmdb.reviewItems(linked!));
-      const status=changed();return status?empty(status):reply('ready',items);
+      const status = changed();
+      if (status) return empty(status);
+      // Reserve time for the plugin and UI within the 20-second hook deadline.
+      const budgetMs = Math.min(16_000, 17_000 - (this.now() - started));
+      if (checkTranslationAccess && budgetMs > 0) {
+        items = await this.localized(items, () => {
+          checkTranslationAccess();
+          if (changed()) throw Error('review-access-changed');
+        }, budgetMs);
+      }
+      const finalStatus = changed();
+      return finalStatus ? empty(finalStatus) : reply('ready', items);
     }catch{return empty(changed()||'unavailable');}
   }
 }
