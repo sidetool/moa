@@ -162,6 +162,18 @@ test('inline Korean reviews use only authorized public fields, deduplicate gener
     assert.deepEqual(restricted.items, []);
     assert.equal((await request(true)).json().status, 'restricted');
     assert.equal(calls, 4);
+
+    env.db.run('UPDATE profiles SET kids=0 WHERE id=?', profile.id);
+    env.translations.configure({model: 'synthetic-model-four'});
+    gate = Promise.withResolvers<void>(); entered = Promise.withResolvers<void>();
+    const locking = request(true);
+    await entered.promise;
+    const protectedProfile = await env.app.inject({method: 'PATCH', url: `/api/profiles/${profile.id}`, headers: member, payload: {pin: '1234'}});
+    assert.equal(protectedProfile.statusCode, 200);
+    gate.resolve();
+    const locked = await locking;
+    assert.equal(locked.statusCode, 401);
+    assert.equal(locked.json().error, 'profile-locked');
   } finally {
     gate.resolve();
     await env.app.close();

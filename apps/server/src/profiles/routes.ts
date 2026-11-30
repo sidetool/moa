@@ -14,7 +14,7 @@ import type { Translations } from '../translation/service.js';
 import { ApiFailure, now } from '../util.js';
 import type { ProfilePins } from './pin.js';
 import { hashPin } from './pin.js';
-import { watchRevision } from './watch-status.js';
+import { deleteHistory, watchRevision } from './watch-status.js';
 import { completion } from './progress.js';
 import { readResumeScene, renewResumeScene, reserveResumeScene, resumeJpeg, validateResumeScene } from './resume-scenes.js';
 import { WatchlistRefresh } from './watchlist-refresh.js';
@@ -124,11 +124,11 @@ export function registerProfileRoutes(app: FastifyInstance, { db, cfg, pins, onl
     return catalog.history(profile(req), page, groupHistory);
   });
   app.delete('/api/history/media/:mediaId', { schema: { params: idParams('mediaId') } }, async (req, reply) => {
-    db.run('DELETE FROM progress WHERE profile_id=? AND episode_id IN (SELECT id FROM episodes WHERE media_id=?)', profile(req), params(req).mediaId);
+    deleteHistory(db, profile(req), 'media', params(req).mediaId);
     return reply.code(204).send();
   });
   app.delete('/api/history/:episodeId', { schema: { params: idParams('episodeId') } }, async (req, reply) => {
-    db.run('DELETE FROM progress WHERE profile_id=? AND episode_id=?', profile(req), params(req).episodeId); return reply.code(204).send();
+    deleteHistory(db, profile(req), 'episode', params(req).episodeId); return reply.code(204).send();
   });
   app.get('/api/resume-scenes/:id', { schema: { params: idParams() } }, async (req, reply) => {
     reply.header('Cache-Control', 'private, no-store').header('X-Content-Type-Options', 'nosniff');
@@ -139,7 +139,7 @@ export function registerProfileRoutes(app: FastifyInstance, { db, cfg, pins, onl
     return reply.type('image/jpeg').send(Buffer.from(scene.jpeg));
   });
   app.post('/api/progress', { bodyLimit: 64 * 1024, schema: { body: object({ episodeId: string, position: { type: 'number', minimum: 0 }, duration: { type: 'number', exclusiveMinimum: 0 },
-    scene: {}, watchRevision: string, continueVisibility: object({ token: string, startPosition: { type: 'number', minimum: 0 } }, ['token','startPosition']) }, ['episodeId', 'position', 'duration']) } }, async req => {
+    scene: {}, watchRevision: string, continueVisibility: object({ token: string, watchRevision: string, startPosition: { type: 'number', minimum: 0 } }, ['token','startPosition']) }, ['episodeId', 'position', 'duration']) } }, async req => {
     const body = req.body as ProgressUpdate;
     const episode = db.get('SELECT media_id FROM episodes WHERE id=?', body.episodeId);
     if (!episode) throw new ApiFailure(404, 'episode-not-found');
@@ -149,7 +149,7 @@ export function registerProfileRoutes(app: FastifyInstance, { db, cfg, pins, onl
     const viewer = profile(req), completed = completion(position, body.duration), updatedAt = now();
     let sceneId: string | undefined, bytes: Buffer | undefined;
     db.transaction(() => {
-      if (body.watchRevision !== watchRevision(db, viewer, body.episodeId)) throw new ApiFailure(409, 'watch-status-changed');
+      if ((body.watchRevision ?? body.continueVisibility?.watchRevision) !== watchRevision(db, viewer, body.episodeId)) throw new ApiFailure(409, 'watch-status-changed');
       const enabled = !completed && position >= 1 && db.settings(viewer).showResumeScene;
       bytes = enabled ? resumeJpeg(body.scene, position) : undefined;
       if (enabled && (body.scene === undefined || bytes) &&

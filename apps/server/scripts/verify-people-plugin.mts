@@ -17,6 +17,9 @@ const upstream:string[]=[];
 const env=await buildApp({dataDir:dir,mediaRoot:dir,webDir:path.join(dir,'web'),requireAccount:false},false,{tmdb:{token:'synthetic-provider-token',fetch:async input=>{
   const u=new URL(String(input));
   if(u.pathname==='/3/tv/1/videos')return Response.json({results:[]}); // Native title trailer lookup.
+  if(u.pathname==='/3/search/multi' && u.searchParams.get('query')==='참여 영화 1'){
+    return Response.json({page:1,results:[],total_pages:0,total_results:0});
+  }
   upstream.push(u.pathname);
   if(u.pathname==='/3/tv/1/aggregate_credits')return Response.json({
     cast:Array.from({length:18},(_,i)=>({id:i+1,name:`예제 배우 ${i+1}`,adult:false,profile_path:`/person${i+1}.jpg`,roles:[{character:`캐릭터 ${i+1}${i===0?' (voice)':''}`},{character:'특별 출연'}]})),

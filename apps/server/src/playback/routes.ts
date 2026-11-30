@@ -51,8 +51,11 @@ export function registerPlaybackRoutes(app: FastifyInstance, { db, catalog, sour
     });
     const saved = subtitleLibrary.tracks(body.episodeId, profile(req));
     result.subtitles.push(...saved.filter(track => !result.subtitles.some(existing => existing.id === track.id)));
+    // Pre-revision clients already echo continueVisibility unchanged, including on their final save.
+    // With no matching hide, using the revision as the token leaves later hide actions intact.
+    const token = hidden?.token ?? revision;
     return { ...result, ...(revision && { watchRevision: revision }),
-      ...(hidden && { continueVisibility: { token: hidden.token, startPosition: result.startPosition } }) };
+      ...(token && { continueVisibility: { token, startPosition: result.startPosition, ...(revision && { watchRevision: revision }) } }) };
   });
   app.post('/api/playback/:sessionId/heartbeat', { schema: { params: idParams('sessionId') } }, async (req, reply) => {
     remotePlayback.heartbeat(params(req).sessionId, profile(req));

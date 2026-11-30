@@ -3,6 +3,7 @@ import type {PluginBoxOffice} from './boxoffice.js';
 import type {PluginSchedule} from './schedule.js';
 import { WatchlistReader } from '../profiles/watchlist.js';
 import type { PluginReviews } from './reviews.js';
+import type { ProfilePins } from '../profiles/pin.js';
 import { HistoryReader } from '../profiles/history.js';
 import type { PluginPeople } from './people.js';
 import type { PluginDiscovery } from './discovery.js';
@@ -160,7 +161,7 @@ export async function fetchPluginPackage(raw: unknown, signal: AbortSignal, requ
   }
 }
 
-export function registerWebsitePlugins(app: FastifyInstance, db: Store, discovery?: PluginDiscovery, people?: PluginPeople, schedule?:PluginSchedule, news?:PluginNews, boxoffice?:PluginBoxOffice, reviews?:PluginReviews, request = compatibilityHttp, imageCache?: ImageCache) {
+export function registerWebsitePlugins(app: FastifyInstance, db: Store, discovery?: PluginDiscovery, people?: PluginPeople, schedule?:PluginSchedule, news?:PluginNews, boxoffice?:PluginBoxOffice, reviewRuntime?: { reviews: PluginReviews; pins: ProfilePins }, request = compatibilityHttp, imageCache?: ImageCache) {
   db.db.exec('CREATE TABLE IF NOT EXISTS website_plugins(id TEXT PRIMARY KEY,package TEXT NOT NULL,enabled INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS website_plugin_data(plugin_id TEXT REFERENCES website_plugins(id) ON DELETE CASCADE,profile_id TEXT REFERENCES profiles(id) ON DELETE CASCADE,value TEXT NOT NULL,PRIMARY KEY(plugin_id,profile_id))');
   db.transaction(() => {
     const key = 'website-plugin-starter-pack-v1';
@@ -189,7 +190,7 @@ export function registerWebsitePlugins(app: FastifyInstance, db: Store, discover
   const watchlist = new WatchlistReader(db);
   const pending = new Map<string, number>(), abort = new AbortController();
   let activeRequests = 0;
-  app.addHook('onClose', async () => {abort.abort();schedule?.close();boxoffice?.close();reviews?.close();});
+  app.addHook('onClose', async () => {abort.abort();schedule?.close();boxoffice?.close();reviewRuntime?.reviews.close();});
   app.get('/api/plugins', async () => db.all('SELECT * FROM website_plugins ORDER BY id').map(metadata));
   app.get('/api/plugin-runtime', async (): Promise<WebsitePluginRuntime[]> => db.all('SELECT * FROM website_plugins WHERE enabled=1 ORDER BY id').map(metadata).filter(p => p.compatibility!.supported).map(({ id, name, revision, kind, placements, permissions, actions, hooks, enabled }) => ({ id, name, revision, kind, placements, permissions, actions, hooks, enabled })));
   app.get('/api/plugins/:id', async req => { const row = get((req.params as { id: string }).id); return { ...JSON.parse(row.package), revision: hash(row.package) }; });
@@ -251,14 +252,15 @@ export function registerWebsitePlugins(app: FastifyInstance, db: Store, discover
           (body.selection !== undefined && (typeof body.selection !== 'string' || !/^[1-9][0-9]{0,8}$/.test(body.selection) || body.provider !== 'anilist'))) {
         throw new ApiFailure(400,'invalid-review-request');
       }
+      if (!reviewRuntime) throw new ApiFailure(503,'reviews-unavailable');
+      const { reviews, pins } = reviewRuntime;
       const check = () => {
         const row = get(id), p = JSON.parse(row.package) as WebsitePluginPackage;
         if (body.revision !== hash(row.package)) throw new ApiFailure(409,'plugin-updated');
         if (!p.permissions.includes('reviews.read')) throw new ApiFailure(403,'plugin-permission-denied');
-        if (!db.get('SELECT 1 FROM profiles WHERE id=? AND account_id=?',req.moaProfile!,req.moaAccount.id)) throw new ApiFailure(401,'profile-required');
+        pins.assertOwner(req.moaProfile!, req);
       };
       check();
-      if (!reviews) throw new ApiFailure(503,'reviews-unavailable');
       const translate = body.translate === true && req.moaAccount.permissions.includes('subtitles.translate');
       const result = await reviews.list(req.moaProfile!, body.mediaId, body.provider, body.selection, translate ? check : undefined);
       check();

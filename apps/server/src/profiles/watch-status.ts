@@ -7,6 +7,18 @@ export function watchRevision(db: Store, profile: string, episode: string): stri
   return db.get('SELECT revision FROM watch_status_revisions WHERE profile_id=? AND episode_id=?', profile, episode)?.revision;
 }
 
+export function deleteHistory(db: Store, profile: string, scope: 'media' | 'episode', id: string) {
+  const episodes = `SELECT id FROM episodes WHERE ${scope === 'media' ? 'media_id' : 'id'}=?`;
+  db.transaction(() => {
+    const removed = db.run(`DELETE FROM progress WHERE profile_id=? AND episode_id IN (${episodes})`, profile, id);
+    // Fence the entire title, including a player that has not made its first save yet.
+    // A retry with no history left preserves the revision issued to a newly opened player.
+    const conflict = removed.changes ? 'REPLACE' : 'IGNORE';
+    db.run(`INSERT OR ${conflict} INTO watch_status_revisions(profile_id,episode_id,revision)
+      SELECT ?,id,? FROM (${episodes})`, profile, randomUUID(), id);
+  });
+}
+
 export function setWatchStatus(db: Store, profile: string, mediaId: string, update: WatchStatusUpdate) {
   db.transaction(() => {
     const media = db.get(`SELECT m.type, json_extract(m.metadata,'$.live') AS live, s.live AS source_live

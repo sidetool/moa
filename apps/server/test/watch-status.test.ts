@@ -83,7 +83,12 @@ test('manual watch status follows available episodes of the selected season and 
   assert.ok(current.watchRevision);
   assert.equal(current.startPosition, 0);
   assert.equal((await save(current.watchRevision)).statusCode, 200);
+  const legacySave = (episodeId: string, continueVisibility: unknown) => app.inject({ method: 'POST', url: '/api/progress', headers,
+    payload: { episodeId, position: 600, duration: 1700, continueVisibility } });
+  assert.equal((await legacySave('z', current.continueVisibility)).statusCode, 200);
+  assert.equal((await legacySave('b1', current.continueVisibility)).statusCode, 409, 'another edition cannot use this episode revision');
   assert.equal((await put(through)).statusCode, 204);
+  assert.equal((await legacySave('z', current.continueVisibility)).statusCode, 409);
   const rewatch = await play();
 
   assert.equal((await put({ ...season, watched: true })).statusCode, 204);
@@ -101,6 +106,7 @@ test('manual watch status follows available episodes of the selected season and 
   assert.equal((await put({ ...season, watched: false })).statusCode, 204);
   assert.deepEqual(state().map(row => row.episode_id), ['a2s', 'b1']);
   assert.equal((await save(current.watchRevision)).statusCode, 409);
+  assert.equal((await legacySave('z', rewatch.continueVisibility)).statusCode, 409);
   assert.deepEqual(state(other).map(row => [row.episode_id, row.position]), [['z', 120]]);
   assert.ok(db.get('SELECT 1 FROM uploaded_subtitles WHERE id=?', 'upload'));
   assert.equal((await put(mark('film', true), 'movie')).statusCode, 204);

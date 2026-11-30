@@ -376,12 +376,12 @@ export function preferredResolutionIndex(heights: readonly (number | undefined)[
 }
 
 export interface PlaybackSession {
-  /** Present after a manual edit of this episode on this profile. */
+  /** Present after a manual watch-status edit or history deletion for this episode and profile. */
   watchRevision?: string;
   /** When true, the progress endpoint accepts an optional ResumeSceneUpload from this session. */
   supportsResumeScenes?: boolean;
-  /** Echo on progress saves from a session opened after this edition was hidden from Continue. */
-  continueVisibility?: { token: string; startPosition: number };
+  /** Echo on progress saves after a hide or manual history change. Older players already echo this entire object. */
+  continueVisibility?: { token: string; startPosition: number; watchRevision?: string };
   saved?: boolean;
   /** A row-major JPEG sheet for local file playback. GET url?index=N, zero-based. */
   previewSheet?: { url: string; interval: number; columns: number; rows: number; width: number; height: number };

@@ -51,10 +51,15 @@ test('completed progress promotes next episode; history groups before pagination
     assert.equal(db.get('SELECT COUNT(*) n FROM progress WHERE profile_id=?',profile)!.n,43);
     await app.inject({method:'POST',url:'/api/progress',headers,payload:{episodeId:'ep43',position:1400,duration:1400}});
     assert.ok(!(await get('/api/home?providers=local')).rows.find((r:any)=>r.kind==='continue')?.items.some((c:any)=>c.id==='show'));
+    // A second player has opened an episode of this title but has not sent its first progress update.
+    db.run('INSERT INTO episodes VALUES(?,?,?,?,?,?,?)','ep44','show',2,2,'Episode 44',1400,null);
     assert.equal((await app.inject({method:'DELETE',url:'/api/history/media/show',headers})).statusCode,204);
+    const firstSave = (viewer: string) => app.inject({method:'POST',url:'/api/progress',headers:{'x-moa-profile':viewer},payload:{episodeId:'ep44',position:10,duration:1400}});
+    assert.equal((await firstSave(profile)).statusCode,409);
     assert.equal(db.get('SELECT COUNT(*) n FROM progress WHERE profile_id=?',profile)!.n,1);
     assert.equal(db.get('SELECT COUNT(*) n FROM progress WHERE profile_id=?',other)!.n,1);
     assert.equal((await get('/api/history')).items[0].media.id,'other');
+    assert.equal((await firstSave(other)).statusCode,200);
     await app.inject({method:'DELETE',url:'/api/history/other-ep',headers});
     assert.equal((await get('/api/history')).total,0);
   } finally {await app.close();await rm(temp,{recursive:true,force:true});}

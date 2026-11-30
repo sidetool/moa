@@ -635,10 +635,21 @@ export function installMockApi() {
       const page = Number(url.searchParams.get("page") ?? 1);
       return json({ items: items.slice((page - 1) * 40, page * 40), total: items.length, page, hasNextPage: items.length > page * 40 });
     }
-    if (path.startsWith("/history/media/") && method === "DELETE") { episodesOf(decodeURIComponent(path.slice(15)), progressLog).forEach(e => progressLog.delete(e.id)); viewing.save(); return json(null, 204); }
-    if (path.startsWith("/history/") && method === "DELETE") { progressLog.delete(decodeURIComponent(path.slice(9))); viewing.save(); return json(null, 204); }
+    if (path.startsWith("/history/") && method === "DELETE") {
+      const ids = path.startsWith("/history/media/")
+        ? episodesOf(decodeURIComponent(path.slice(15)), progressLog).map(episode => episode.id)
+        : [decodeURIComponent(path.slice(9))];
+      const changed = ids.some(id => progressLog.has(id)), revision = crypto.randomUUID();
+      for (const id of ids) {
+        if (changed || !viewing.revisions.has(id)) viewing.revisions.set(id, revision);
+        progressLog.delete(id);
+        mockScenes.delete(continueKey(selectedProfile, id));
+      }
+      viewing.save();
+      return json(null, 204);
+    }
     if (path === "/progress") {
-      if (body.watchRevision !== viewing.revisions.get(body.episodeId)) return json({ error: "watch-status-changed" }, 409);
+      if ((body.watchRevision ?? body.continueVisibility?.watchRevision) !== viewing.revisions.get(body.episodeId)) return json({ error: "watch-status-changed" }, 409);
       const saved = { position: body.position, duration: body.duration, completed: body.position >= body.duration * .9 || body.duration - body.position < 120, updatedAt: new Date().toISOString() };
       const key = continueKey(selectedProfile, body.episodeId.replace(/-(m|e\d+)$/, ""));
       const visibility = body.continueVisibility;
@@ -661,12 +672,12 @@ export function installMockApi() {
     }
     if (path === "/playback" && method === "POST") {
       const session = playback(body.episodeId), saved = body.location !== "source" && savedEpisode(body.episodeId);
-      const token = hiddenContinue.get(continueKey(selectedProfile, session.mediaId));
       const watchRevision = viewing.revisions.get(body.episodeId);
+      const token = hiddenContinue.get(continueKey(selectedProfile, session.mediaId)) ?? watchRevision;
       const progress = progressLog.get(body.episodeId);
       const startPosition = body.startPosition ?? (progress && !progress.completed
         ? (progress.duration === session.duration ? progress.position : session.startPosition) : 0);
-      return json({ ...session, startPosition, watchRevision, ...(token ? { continueVisibility: { token, startPosition } } : {}),
+      return json({ ...session, startPosition, watchRevision, ...(token ? { continueVisibility: { token, startPosition, watchRevision } } : {}),
         ...(saved ? { saved: true, streams: undefined, streamId: undefined } : {}),
         subtitles: [...session.subtitles, ...uploadsFor(body.episodeId, selectedProfile), ...(translatedTracks.get(body.episodeId) ?? [])] });
     }

@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import sharp from 'sharp';
-import type { HomeResponse } from '@moa/shared';
+import type { HomeResponse, PlaybackSession } from '@moa/shared';
 import { buildApp } from '../src/app.js';
 import { reserveResumeScene, validateResumeScene } from '../src/profiles/resume-scenes.js';
 
@@ -19,8 +19,8 @@ async function fixture() {
     db.run('INSERT INTO media VALUES(?,NULL,?,?,?,?)', id, title, 'movie', '{}', '2026');
     db.run('INSERT INTO episodes VALUES(?,?,?,?,?,?,NULL)', id + '-ep', id, 1, 1, 'Episode', 1200);
   }
-  async function save(id: string, position: number, scene?: unknown) {
-    const response = await app.inject({ method: 'POST', url: '/api/progress', headers, payload: { episodeId: id + '-ep', position, duration: 1200, scene } });
+  async function save(id: string, position: number, scene?: unknown, watchRevision?: string) {
+    const response = await app.inject({ method: 'POST', url: '/api/progress', headers, payload: { episodeId: id + '-ep', position, duration: 1200, scene, watchRevision } });
     assert.equal(response.statusCode, 200, response.body);
     return response.json();
   }
@@ -33,7 +33,7 @@ async function fixture() {
   const jpeg = await sharp({ create: { width: 16, height: 9, channels: 3, background: '#2255cc' } }).jpeg().toBuffer();
   const image = 'data:image/jpeg;base64,' + jpeg.toString('base64');
   const close = async () => { await app.close(); await rm(directory, { recursive: true, force: true }); };
-  return { app, db, viewer, sibling, other, headers, member, episode, save, home, get, jpeg, image, close };
+  return { app, db, viewer, sibling, other, headers, member, directory, episode, save, home, get, jpeg, image, close };
 }
 
 test('independent devices load the watched edition and only its current, authorized frame', async () => {
@@ -126,16 +126,44 @@ test('absent, invalid and completed captures preserve progress and revoke earlie
     assert.deepEqual((await get((await home())[0].resume!.sceneUrl!)).rawPayload, jpeg);
     await save('m', 101.2);
 
+    const file = path.join(env.directory, 'fixture.mp4');
+    await writeFile(file, 'fixture');
+    db.run('INSERT INTO files VALUES(?,?,?,?,?,?,?)', 'm-ep', file, 7, 0, '', JSON.stringify({
+      duration: 1200, container: 'mp4', streams: [{ index: 0, codec_type: 'video', codec_name: 'h264', width: 640, height: 360 }],
+    }), '[]');
+    const open = async () => {
+      const res = await app.inject({ method: 'POST', url: '/api/playback', headers,
+        payload: { episodeId: 'm-ep', capabilities: { h264: true, hevc: false, av1: false } } });
+      assert.equal(res.statusCode, 200, res.body);
+      return res.json<PlaybackSession>();
+    };
+    const legacySave = (session: PlaybackSession) => app.inject({ method: 'POST', url: '/api/progress', headers,
+      payload: { episodeId: 'm-ep', position: 102.75, duration: 1200, continueVisibility: session.continueVisibility } });
+    let player = await open();
     for (const deletion of ['/api/history/m-ep', '/api/history/media/m']) {
-      const progress = await save('m', 102.75);
+      const progress = await save('m', 102.75, undefined, player.watchRevision);
       const pending = reserveResumeScene(db, viewer, 'm', 'm-ep', progress.updatedAt, 102.75);
       assert.equal((await app.inject({ method: 'DELETE', url: deletion, headers })).statusCode, 204);
+      // A delayed final save from the old player (including a legacy client with no revision) cannot restore history.
+      const late = await app.inject({ method: 'POST', url: '/api/progress', headers,
+        payload: { episodeId: 'm-ep', position: 102.75, duration: 1200, scene, watchRevision: player.watchRevision } });
+      assert.equal(late.statusCode, 409);
+      assert.equal(late.json().error, 'watch-status-changed');
+      assert.equal((await legacySave(player)).statusCode, 409);
+      assert.deepEqual(await home(), []);
+      const fresh = await open();
+      assert.ok(fresh.watchRevision);
+      assert.notEqual(fresh.watchRevision, player.watchRevision);
+      assert.equal(fresh.startPosition, 0);
+      // Retrying a deletion whose response was lost does not invalidate the fresh session.
+      assert.equal((await app.inject({ method: 'DELETE', url: deletion, headers })).statusCode, 204);
+      player = fresh;
+      assert.equal((await legacySave(player)).statusCode, 200);
       // A decode finishing after deletion and recreation cannot overwrite the new history.
-      await save('m', 102.75);
       await validateResumeScene(db, pending, jpeg);
       assert.equal((await home())[0].resume?.sceneUrl, undefined);
     }
-    await save('m', 102.75, scene);
+    await save('m', 102.75, scene, player.watchRevision);
     const removed = (await home())[0].resume!.sceneUrl!;
     assert.equal((await app.inject({ method: 'DELETE', url: '/api/profiles/' + viewer, headers })).statusCode, 204);
     assert.equal((await get(removed)).statusCode, 401);
