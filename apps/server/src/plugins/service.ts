@@ -10,6 +10,7 @@ import { compatibilityHttp, publicUrl } from '../sources/extensions/index.js';
 import { safeZipPath } from '../subtitles/korean/index.js';
 import { PLUGIN_API_VERSION, type ReviewProvider, type WebsitePlugin, type WebsitePluginPackage, type WebsitePluginRuntime } from '@moa/shared';
 import type { FastifyInstance } from 'fastify';
+import { bundledPluginPackages } from './bundled.js';
 import yauzl, { type Entry, type ZipFile } from 'yauzl';
 import type { Store } from '../db.js';
 import { ApiFailure, hash } from '../util.js';
@@ -65,6 +66,7 @@ function pluginUrl(value: unknown): string {
 type PluginFile = { name: string; content: string };
 const packageFile = /(?:^|\/)(?:manifest\.json|plugin\.js|index\.html)$|\.moa-plugin\.json$/i;
 const packageLimit = 4 * 1024 * 1024;
+const pluginLimit = 32;
 
 export async function unpackPlugin(value: unknown): Promise<WebsitePluginPackage> {
   try {
@@ -160,6 +162,18 @@ export async function fetchPluginPackage(raw: unknown, signal: AbortSignal, requ
 
 export function registerWebsitePlugins(app: FastifyInstance, db: Store, discovery?: PluginDiscovery, people?: PluginPeople, schedule?:PluginSchedule, news?:PluginNews, boxoffice?:PluginBoxOffice, reviews?:PluginReviews, request = compatibilityHttp, imageCache?: ImageCache) {
   db.db.exec('CREATE TABLE IF NOT EXISTS website_plugins(id TEXT PRIMARY KEY,package TEXT NOT NULL,enabled INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS website_plugin_data(plugin_id TEXT REFERENCES website_plugins(id) ON DELETE CASCADE,profile_id TEXT REFERENCES profiles(id) ON DELETE CASCADE,value TEXT NOT NULL,PRIMARY KEY(plugin_id,profile_id))');
+  db.transaction(() => {
+    const key = 'website-plugin-starter-pack-v1';
+    if (db.get('SELECT 1 FROM admin_settings WHERE key=?', key)) return;
+    let slots = pluginLimit - db.get('SELECT count(*) AS n FROM website_plugins')!.n;
+    for (const source of bundledPluginPackages()) {
+      if (slots <= 0) break;
+      const plugin = pluginPackage(source);
+      const inserted = db.run('INSERT INTO website_plugins(id,package,enabled) VALUES(?,?,0) ON CONFLICT(id) DO NOTHING', plugin.id, JSON.stringify(plugin));
+      slots -= Number(inserted.changes);
+    }
+    db.run('INSERT INTO admin_settings(key,value) VALUES(?,?)', key, 'true');
+  });
   const metadata = (row: Record<string, any>): WebsitePlugin => {
     const { html, script, ...p } = JSON.parse(row.package) as WebsitePluginPackage;
     const storage = db.get('SELECT count(*) AS profiles,coalesce(sum(length(CAST(value AS BLOB))),0) AS bytes FROM website_plugin_data WHERE plugin_id=?', p.id)!;
@@ -199,7 +213,7 @@ export function registerWebsitePlugins(app: FastifyInstance, db: Store, discover
   });
   app.post('/api/admin/plugins', { bodyLimit: 256 * 1024 }, async req => {
     const p = pluginPackage(req.body);
-    if (!db.get('SELECT 1 FROM website_plugins WHERE id=?', p.id) && db.get('SELECT count(*) AS n FROM website_plugins')!.n >= 32) throw new ApiFailure(409, 'plugin-limit');
+    if (!db.get('SELECT 1 FROM website_plugins WHERE id=?', p.id) && db.get('SELECT count(*) AS n FROM website_plugins')!.n >= pluginLimit) throw new ApiFailure(409, 'plugin-limit');
     db.run('INSERT INTO website_plugins VALUES(?,?,1) ON CONFLICT(id) DO UPDATE SET package=excluded.package', p.id, JSON.stringify(p));
     return metadata(get(p.id, false));
   });

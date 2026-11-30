@@ -41,11 +41,14 @@ const env=await buildApp({dataDir:dir,mediaRoot:dir,webDir:path.join(dir,'web'),
 });
 let vite:any,browser:any;
 try{
-  const install=async(id:string)=>{
-   const pkg=await unpackPlugin({files:await Promise.all(['manifest.json','plugin.js'].map(async name=>({name,content:await readFile(path.join(root,'plugins',id,name),'utf8')})))});
-   const installed=await env.app.inject({method:'POST',url:'/api/admin/plugins',payload:pkg});assert.equal(installed.statusCode,200,installed.body);return pkg;
-  };
-  const news=await install('watchlist-news'),box=await install('korean-boxoffice');
+  const enabled = await env.app.inject({ method: 'PATCH', url: '/api/admin/plugins/watchlist-news', payload: { enabled: true } });
+  assert.equal(enabled.statusCode, 200, enabled.body);
+  const news = enabled.json();
+  const box = await unpackPlugin({ files: await Promise.all(['manifest.json', 'plugin.js'].map(async name => ({
+    name, content: await readFile(path.join(root, 'plugins/korean-boxoffice', name), 'utf8')
+  }))) });
+  const installed = await env.app.inject({ method: 'POST', url: '/api/admin/plugins', payload: box });
+  assert.equal(installed.statusCode, 200, installed.body);
   const p=(await env.app.inject({method:'POST',url:'/api/profiles',payload:{name:'검증 프로필'}})).json();
   // Newest first: [mediaId, title, tmdb link]. Unlinked titles are counted but never guessed.
   const seed:Array<[string,string,['movie'|'tv',number]|null]>=[
@@ -125,7 +128,8 @@ try{
   assert.equal(await B.locator('body').evaluate((e:HTMLElement)=>/MOA_KOBIS_API_KEY|kobisopenapi/.test(e.innerText)),false,'setup details stay in README');
   await shot(box,'boxoffice-unconfigured.png');
   fault.box=undefined;await B.getByRole('button',{name:'다시 확인'}).click();await B.getByRole('button',{name:'1위 파도 너머 MOA에서 검색'}).waitFor();
-  fault.news='fail';await N.getByRole('button',{name:'다시 확인'}).click();
+  await page.locator(`iframe[title="${news.name}"]`).scrollIntoViewIfNeeded();
+  fault.news='fail';await N.getByRole('button',{name:'다시 확인'}).press('Enter');
   await N.getByText('작품 소식을 불러오지 못했어요.').waitFor();assert.equal(await newsItems().count(),0);
   fault.news='unconfigured';await N.getByRole('button',{name:'다시 시도'}).click();
   await N.getByText('작품 소식을 보려면 TMDB 연결이 필요해요.').waitFor();assert.equal(await newsItems().count(),0);assert.equal(await N.locator('#note').textContent(),'');

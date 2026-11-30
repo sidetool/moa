@@ -258,7 +258,7 @@ test('script plugin storage enforces permission, revision, profile boundaries, s
     const install = async (payload: object) => (await env.app.inject({ method: 'POST', url: '/api/admin/plugins', headers: admin, payload })).json();
     let revision = (await install(script)).revision;
     const storage = (profile: number, value?: unknown, version = revision) => env.app.inject({ method: 'POST', url: endpoint, headers: headers[profile], payload: { revision: version, ...(value === undefined ? {} : { value }) } });
-    const listing = (await env.app.inject({ url: '/api/plugins', headers: headers[0] })).json()[0];
+    const listing = (await env.app.inject({ url: '/api/plugins', headers: headers[0] })).json().find((p: { id: string }) => p.id === script.id);
     assert.equal(listing.kind, 'script'); assert.equal(listing.script, undefined); assert.deepEqual(listing.actions, script.actions);
     assert.deepEqual((await storage(0)).json(), {});
     assert.deepEqual((await storage(0, { position: 42, name: '첫 프로필' })).json(), { position: 42, name: '첫 프로필' });
@@ -272,7 +272,7 @@ test('script plugin storage enforces permission, revision, profile boundaries, s
       { profileId: profiles[0].id, profileName: 'First', bytes: Buffer.byteLength(JSON.stringify({ position: 42, name: '첫 프로필' })), value: { position: 42, name: '첫 프로필' } },
       { profileId: profiles[1].id, profileName: 'Second', bytes: Buffer.byteLength(JSON.stringify({ position: 7 })), value: { position: 7 } },
     ]);
-    const savedListing = (await env.app.inject({ url: '/api/plugins', headers: headers[0] })).json()[0];
+    const savedListing = (await env.app.inject({ url: '/api/plugins', headers: headers[0] })).json().find((p: { id: string }) => p.id === script.id);
     assert.deepEqual(savedListing.storage, { profiles: 2, bytes: storedData.json().reduce((sum: number, row: { bytes: number }) => sum + row.bytes, 0) });
     assert.equal((await env.app.inject({ url: `/api/admin/plugins/${script.id}/data`, headers: { 'x-moa-account': 'member', 'x-moa-role': 'member' } })).statusCode, 403);
     assert.equal((await env.app.inject({ method: 'POST', url: endpoint, headers: viewer, payload: { revision } })).statusCode, 401);
@@ -317,24 +317,25 @@ test('plugin installation persists, admin controls are protected and network acc
     assert.equal((await env.app.inject({ method: 'POST', url: '/api/admin/plugins/preview', headers: admin, payload: { url: 'http://example.org/plugin.zip' } })).statusCode, 400);
     assert.equal((await env.app.inject({ method: 'POST', url: '/api/admin/plugins/preview', headers: admin, payload: { url: 'https://example.org/plugin.zip', files: [] } })).statusCode, 400);
     assert.deepEqual((await env.app.inject({ method: 'POST', url: '/api/admin/plugins/preview', headers: admin, payload: preview })).json(), template);
-    assert.equal(env.db.get('SELECT count(*) AS n FROM website_plugins')!.n, 0);
+    assert.equal(env.db.get('SELECT * FROM website_plugins WHERE id=?', template.id), undefined);
     assert.equal((await env.app.inject({ method: 'POST', url: '/api/admin/plugins', payload: template })).statusCode, 401);
     assert.equal((await env.app.inject({ method: 'POST', url: '/api/admin/plugins', headers: admin, payload: template })).statusCode, 200);
     assert.equal((await env.app.inject({ method: 'POST', url: `/api/admin/plugins/${template.id}/preview`, headers: member })).statusCode, 403);
     assert.equal((await env.app.inject({ method: 'POST', url: `/api/admin/plugins/${template.id}/preview`, headers: admin })).statusCode, 400);
     assert.equal((await env.app.inject({ url: '/api/plugins', headers: member })).statusCode, 403);
-    const listing = (await env.app.inject({ url: '/api/plugins', headers: profile })).json();
-    assert.equal(listing.length, 1); assert.equal(listing[0].html, undefined);
+    const installedPlugin = async () => (await env.app.inject({ url: '/api/plugins', headers: profile })).json().find((p: { id: string }) => p.id === template.id);
+    const listing = await installedPlugin();
+    assert.equal(listing.id, template.id); assert.equal(listing.html, undefined);
     const runtime = await env.app.inject({ url: '/api/plugin-runtime', headers: runtimeHeaders });
     assert.equal(runtime.statusCode, 200, runtime.body);
     assert.equal(runtime.json()[0].id, template.id);
     for (const field of ['version', 'description', 'connect', 'minMoaVersion', 'compatibility', 'html']) assert.equal(runtime.json()[0][field], undefined);
     assert.equal((await env.app.inject({ url: `/api/plugin-runtime/${template.id}`, headers: runtimeHeaders })).json().html, template.html);
-    assert.equal((await env.app.inject({ method: 'POST', url: `/api/plugin-runtime/${template.id}/storage`, headers: runtimeHeaders, payload: { revision: listing[0].revision, value: {} } })).statusCode, 403);
+    assert.equal((await env.app.inject({ method: 'POST', url: `/api/plugin-runtime/${template.id}/storage`, headers: runtimeHeaders, payload: { revision: listing.revision, value: {} } })).statusCode, 403);
     const endpoint = `/api/plugins/${template.id}`;
     for (const url of ['/api/plugins', endpoint]) assert.equal((await env.app.inject({ url, headers: member })).statusCode, 403);
     for (const url of [endpoint + '/storage', endpoint + '/request']) assert.equal((await env.app.inject({ method: 'POST', url, headers: member, payload: {} })).statusCode, 403);
-    let revision = listing[0].revision;
+    let revision = listing.revision;
     assert.equal((await env.app.inject({ url: endpoint, headers: profile })).json().html, template.html);
     assert.equal((await env.app.inject({ method: 'POST', url: endpoint + '/request', headers: profile, payload: { url: 'https://example.org/file.srt', revision } })).statusCode, 403);
     await env.app.inject({ method: 'POST', url: '/api/admin/plugins', headers: admin, payload: { ...template, connect: ['https://127.0.0.1'] } });
@@ -347,7 +348,7 @@ test('plugin installation persists, admin controls are protected and network acc
     await env.app.inject({ method: 'POST', url: '/api/admin/plugins', headers: admin, payload: { ...template, version: '1.0.1' } });
     assert.equal((await env.app.inject({ url: endpoint, headers: profile })).statusCode, 404);
     assert.deepEqual((await env.app.inject({ url: '/api/plugin-runtime', headers: runtimeHeaders })).json(), []);
-    assert.equal((await env.app.inject({ url: '/api/plugins', headers: profile })).json()[0].enabled, false);
+    assert.equal((await installedPlugin()).enabled, false);
     await env.app.close();
     env = await buildApp({ dataDir: directory, mediaRoot: directory, requireAccount: true }, false);
     const saved = env.db.get('SELECT * FROM website_plugins WHERE id=?', template.id)!;
@@ -355,7 +356,7 @@ test('plugin installation persists, admin controls are protected and network acc
     await env.app.inject({ method: 'PATCH', url: `/api/admin/plugins/${template.id}`, headers: admin, payload: { enabled: true } });
     assert.equal((await env.app.inject({ url: endpoint, headers: profile })).statusCode, 200);
     await env.app.inject({ method: 'POST', url: '/api/admin/plugins', headers: admin, payload: { ...template, apiVersion: 3 } });
-    const future = (await env.app.inject({ url: '/api/plugins', headers: profile })).json()[0];
+    const future = await installedPlugin();
     assert.equal(future.compatibility.supported, false);
     assert.equal(future.compatibility.apiVersion, 2);
     assert.deepEqual((await env.app.inject({ url: '/api/plugin-runtime', headers: runtimeHeaders })).json(), []);

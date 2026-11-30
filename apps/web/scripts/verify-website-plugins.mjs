@@ -10,7 +10,7 @@ import { buildApp } from '../../server/dist/app.js';
 import { verificationPath } from './verification-path.mjs';
 
 const { chromium } = createRequire(import.meta.url)(process.env.MOA_PLAYWRIGHT_PATH || 'playwright-core');
-process.env.MOA_VERSION ||= '0.1.2';
+process.env.MOA_VERSION ||= '0.1.3-beta.1';
 const directory = await mkdtemp(path.join(tmpdir(), 'moa-plugin-browser-'));
 const env = await buildApp({ dataDir: directory, mediaRoot: directory }, false);
 await env.app.listen({ host: '127.0.0.1', port: 0 });
@@ -63,7 +63,12 @@ try {
   page.on('console', message => { if (['warning', 'error'].includes(message.type()) && /Encountered two children with the same key|unique [\"']?key[\"']? prop/.test(message.text())) errors.push(message.text()); });
   page.on('dialog', dialog => { errors.push(`Unexpected browser dialog: ${dialog.type()}`); void dialog.dismiss(); });
   const base = web.resolvedUrls.local[0];
+  // A fresh server includes five official plugins as ordinary rows, switched off.
+  const seededIds = ['anime-schedule', 'release-calendar', 'title-people', 'trending-titles', 'watchlist-news'];
+  assert.deepEqual(env.db.all('SELECT id,enabled FROM website_plugins ORDER BY id').map(({ id, enabled }) => ({ id, enabled })), seededIds.map(id => ({ id, enabled: 0 })));
   await page.goto(base + 'plugins');
+  await page.locator('.plugin-row').nth(seededIds.length - 1).waitFor();
+  assert.equal(await page.locator('.plugin-row [role=switch][aria-checked=false]').count(), seededIds.length);
   const input = page.getByLabel('플러그인 파일', { exact: true });
   await input.setInputFiles({ name: 'broken.zip', mimeType: 'application/zip', buffer: Buffer.from('{') });
   await page.getByRole('alert').filter({ hasText: '플러그인 패키지를 읽지 못했어요' }).waitFor();
@@ -117,12 +122,12 @@ try {
   await page.frameLocator('.plugin-dialog[open] iframe').getByText('재생 화면의 재생 설정에서 이 도구를 열어 주세요.', { exact: true }).waitFor();
   await page.getByRole('button', { name: '플러그인 닫기' }).click();
   await row.getByRole('switch').click();
-  await page.waitForFunction(() => document.querySelector('.plugin-row [role=switch]').getAttribute('aria-checked') === 'false');
+  await row.getByRole('switch', { checked: false }).waitFor();
   assert.equal(await row.getByRole('button', { name: '열기', exact: true }).count(), 0);
   await page.reload();
   assert.equal(await row.getByRole('switch').getAttribute('aria-checked'), 'false');
   await row.getByRole('switch').click();
-  await page.waitForFunction(() => document.querySelector('.plugin-row [role=switch]').getAttribute('aria-checked') === 'true');
+  await row.getByRole('switch', { checked: true }).waitFor();
   await page.setViewportSize({ width: 390, height: 844 });
   await row.scrollIntoViewIfNeeded();
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
@@ -242,7 +247,8 @@ try {
   await row.waitFor({ state: 'detached' });
   await scriptRow.getByRole('button', { name: '삭제', exact: true }).click();
   await page.getByRole('alertdialog', { name: '플러그인 삭제' }).getByRole('button', { name: '삭제', exact: true }).click();
-  await page.getByText('설치된 플러그인이 없습니다.', { exact: true }).waitFor();
+  await scriptRow.waitFor({ state: 'detached' });
+  assert.equal(await page.locator('.plugin-row').count(), seededIds.length);
   assert.equal(env.db.get('SELECT count(*) AS n FROM website_plugin_data').n, 0);
   const notesManifest = JSON.parse(await readFile(new URL('../../../plugins/template/examples/page-notes/manifest.json', import.meta.url), 'utf8'));
   await folderInput.setInputFiles(path.join(templateRoot, 'examples/page-notes'));
@@ -321,12 +327,18 @@ try {
   await page.route('**/api/admin/plugins/catalog-labels', route => route.request().method() === 'DELETE' ? route.fulfill({ status: 500, json: { error: 'fixture-failure' } }) : route.continue());
   await page.getByRole('button', { name: '선택 삭제', exact: true }).click();
   await page.getByRole('alertdialog', { name: '플러그인 삭제' }).getByRole('button', { name: '삭제', exact: true }).click();
-  await page.getByRole('alertdialog').getByRole('alert').getByText('2개 처리됨 · Catalog labels 처리 실패. 선택된 항목만 다시 시도해 주세요.', { exact: true }).waitFor();
+  await page.getByRole('alertdialog').getByRole('alert').getByText(`${2 + seededIds.length}개 처리됨 · Catalog labels 처리 실패. 선택된 항목만 다시 시도해 주세요.`, { exact: true }).waitFor();
   assert.equal(await page.getByRole('checkbox', { name: 'Catalog labels 선택', exact: true }).isChecked(), true);
   assert.equal(env.db.get('SELECT count(*) AS n FROM website_plugins').n, 1);
   await page.unroute('**/api/admin/plugins/catalog-labels');
   await page.getByRole('alertdialog', { name: '플러그인 삭제' }).getByRole('button', { name: '삭제', exact: true }).click();
   await page.getByText('설치된 플러그인이 없습니다.', { exact: true }).waitFor();
+  // Installing an official ZIP again behaves like any new installation.
+  execFileSync(process.execPath, [path.join(templateRoot, 'build.mjs'), '../anime-schedule']);
+  await input.setInputFiles(path.join(templateRoot, 'dist/anime-schedule.zip'));
+  await page.locator('.plugin-preview').getByRole('button', { name: '설치', exact: true }).click();
+  await page.locator('.plugin-row').filter({ hasText: '요일별 신작' }).getByRole('switch', { checked: true }).waitFor();
+  assert.equal(env.db.get("SELECT enabled FROM website_plugins WHERE id='anime-schedule'").enabled, 1);
   assert.deepEqual(errors, []);
-  console.log(JSON.stringify({ passed: true, checks: ['ZIP, folder and bundled install', 'missing source and invalid package feedback', 'web deletion modal', 'script UI state persistence', 'page context and route events', 'local navigation and external URL rejection', 'profile menu tool shortcut', 'page-notes template', 'subtitle chapter link playback', 'permissions', 'sandbox', 'settings context', 'enable persistence', 'mobile layout', 'automatic JS ready', 'action and profile storage', 'player control', 'timeupdate', 'cross-tab profile event isolation', 'player context', 'subtitle storage', 'delete cascade', 'catalog patch dispatch and revocation', 'inline title panel', 'unsupported version update action', 'bulk enable disable delete and partial retry'] }));
+  console.log(JSON.stringify({ passed: true, checks: ['ZIP, folder and bundled install', 'missing source and invalid package feedback', 'web deletion modal', 'script UI state persistence', 'page context and route events', 'local navigation and external URL rejection', 'profile menu tool shortcut', 'page-notes template', 'subtitle chapter link playback', 'permissions', 'sandbox', 'settings context', 'enable persistence', 'mobile layout', 'automatic JS ready', 'action and profile storage', 'player control', 'timeupdate', 'cross-tab profile event isolation', 'player context', 'subtitle storage', 'delete cascade', 'catalog patch dispatch and revocation', 'inline title panel', 'unsupported version update action', 'bulk enable disable delete and partial retry', 'five official plugins off by default', 'official ZIP reinstall'] }));
 } finally { await browser.close(); await web.close(); await env.app.close(); await rm(directory, { recursive: true, force: true }); }

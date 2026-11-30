@@ -56,6 +56,12 @@ COPY scripts/container-updater.mjs scripts/release.mjs scripts/update-files.mjs 
 COPY deploy/release-trust.json ./deploy/release-trust.json
 COPY --from=runtime-deps /app/ ./
 COPY --from=build /app/apps/server/dist ./apps/server/dist
+# Ship only the public manifests and entry scripts of the official plugins.
+COPY plugins/anime-schedule/manifest.json plugins/anime-schedule/plugin.js ./plugins/anime-schedule/
+COPY plugins/release-calendar/manifest.json plugins/release-calendar/plugin.js ./plugins/release-calendar/
+COPY plugins/title-people/manifest.json plugins/title-people/plugin.js ./plugins/title-people/
+COPY plugins/trending-titles/manifest.json plugins/trending-titles/plugin.js ./plugins/trending-titles/
+COPY plugins/watchlist-news/manifest.json plugins/watchlist-news/plugin.js ./plugins/watchlist-news/
 COPY --from=build /app/packages/shared/src ./packages/shared/src
 COPY --from=build /app/apps/web/dist ./web
 COPY LICENSE NOTICE THIRD_PARTY_NOTICES.md ./
