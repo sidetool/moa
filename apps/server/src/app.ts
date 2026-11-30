@@ -170,7 +170,7 @@ export async function buildApp(overrides: Partial<Config> = {}, logger = true, s
   const discovery = new PluginDiscovery(db, tmdb);
   const shorts = new Shorts(db, tmdb, recommendations, youtube);
   registerShortsRoutes(app, { db, shorts, nativeShorts, sources, pins, translations });
-  registerWebsitePlugins(app, db, discovery, new PluginPeople(db, tmdb, Date.now, { catalog, groups }), new PluginSchedule(db,tmdb,services.schedule),new PluginNews(db,tmdb,services.schedule?.now),new PluginBoxOffice(db,services.boxoffice),new PluginReviews(db,tmdb,{...services.reviews,anilist}),undefined,imageCache);
+  registerWebsitePlugins(app, db, discovery, new PluginPeople(db, tmdb, Date.now, { catalog, groups }), new PluginSchedule(db,tmdb,services.schedule),new PluginNews(db,tmdb,services.schedule?.now),new PluginBoxOffice(db,services.boxoffice),new PluginReviews(db,tmdb,{...services.reviews,anilist,translations}),undefined,imageCache);
   registerUpdates(app, { prepareComponent:()=>{if(downloads.busy)throw new ApiFailure(409,'update-app-busy');return downloads.suspend();}, prepare:()=>downloads.suspend(), resume:()=>downloads.resume(), canResume:()=>!updateMaintenance.paused });
   casting.register(app);
   registerSourceRoutes(app, { db, cfg, sources, online, remotePlayback, playback, tmdb, catalog, pins });

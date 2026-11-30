@@ -995,3 +995,27 @@ test('preview translation shares the bounded queue without creating library/hist
     assert.throws(()=>f.service.get(job.id,'p'),{statusCode:403});
   }finally{await f.close();}
 });
+
+test('an inline review can share a pending batch while keeping its own remaining deadline', async () => {
+  let calls = 0;
+  const f = await fixture(async (url, init) => {
+    calls++;
+    await new Promise(resolve => setTimeout(resolve, 80));
+    return fake(url, init);
+  });
+  try {
+    const lines = [{id: 0, text: 'A public excerpt.'}];
+    const check = () => {};
+    const first = f.service.reviewLines(lines, check, 2_000);
+    const shared = f.service.reviewLines(lines, check, 2_000);
+    assert.equal(await f.service.reviewLines(lines, check, 5), null);
+    assert.equal(await f.service.reviewLines([{id: 0, text: 'Another public excerpt.'}], check, 2_000), null);
+    assert.deepEqual(await first, {0: '번역 0'});
+    assert.deepEqual(await shared, {0: '번역 0'});
+    assert.equal(calls, 1);
+    const other = [{id: 0, text: 'A slow translation.'}];
+    assert.equal(await f.service.reviewLines(other, check, 5), null);
+    assert.equal(await f.service.reviewLines(other, check, 2_000), null);
+    assert.equal(calls, 2);
+  } finally { await f.close(); }
+});

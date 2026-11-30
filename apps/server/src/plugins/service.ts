@@ -8,7 +8,7 @@ import type { PluginPeople } from './people.js';
 import type { PluginDiscovery } from './discovery.js';
 import { compatibilityHttp, publicUrl } from '../sources/extensions/index.js';
 import { safeZipPath } from '../subtitles/korean/index.js';
-import { PLUGIN_API_VERSION, type WebsitePlugin, type WebsitePluginPackage, type WebsitePluginRuntime } from '@moa/shared';
+import { PLUGIN_API_VERSION, type ReviewProvider, type WebsitePlugin, type WebsitePluginPackage, type WebsitePluginRuntime } from '@moa/shared';
 import type { FastifyInstance } from 'fastify';
 import yauzl, { type Entry, type ZipFile } from 'yauzl';
 import type { Store } from '../db.js';
@@ -228,11 +228,26 @@ export function registerWebsitePlugins(app: FastifyInstance, db: Store, discover
     });
 
     app.post(`${base}/:id/reviews`, {bodyLimit:4096}, async (req,reply) => {
-      const body=req.body as any,id=(req.params as {id:string}).id;
-      if(!body||Object.keys(body).some(k=>!['revision','mediaId','provider','selection'].includes(k))||typeof body.revision!=='string'||typeof body.mediaId!=='string'||!body.mediaId||body.mediaId.length>256||!['tmdb','anilist'].includes(body.provider)||body.selection!==undefined&&(typeof body.selection!=='string'||!/^[1-9][0-9]{0,8}$/.test(body.selection)||body.provider!=='anilist'))throw new ApiFailure(400,'invalid-review-request');
-      const check=()=>{const row=get(id),p=JSON.parse(row.package) as WebsitePluginPackage;if(body.revision!==hash(row.package))throw new ApiFailure(409,'plugin-updated');if(!p.permissions.includes('reviews.read'))throw new ApiFailure(403,'plugin-permission-denied');};
-      check();if(!reviews)throw new ApiFailure(503,'reviews-unavailable');
-      const result=await reviews.list(req.moaProfile!,body.mediaId,body.provider,body.selection);check();
+      const body = req.body as {revision: string; mediaId: string; provider: ReviewProvider; selection?: string; translate?: boolean};
+      const id = (req.params as {id: string}).id;
+      if (!body || typeof body !== 'object' || Array.isArray(body) ||
+          Object.keys(body).some(key => !['revision','mediaId','provider','selection','translate'].includes(key)) ||
+          typeof body.revision !== 'string' || typeof body.mediaId !== 'string' || !body.mediaId || body.mediaId.length > 256 ||
+          !['tmdb','anilist'].includes(body.provider) || (body.translate !== undefined && typeof body.translate !== 'boolean') ||
+          (body.selection !== undefined && (typeof body.selection !== 'string' || !/^[1-9][0-9]{0,8}$/.test(body.selection) || body.provider !== 'anilist'))) {
+        throw new ApiFailure(400,'invalid-review-request');
+      }
+      const check = () => {
+        const row = get(id), p = JSON.parse(row.package) as WebsitePluginPackage;
+        if (body.revision !== hash(row.package)) throw new ApiFailure(409,'plugin-updated');
+        if (!p.permissions.includes('reviews.read')) throw new ApiFailure(403,'plugin-permission-denied');
+        if (!db.get('SELECT 1 FROM profiles WHERE id=? AND account_id=?',req.moaProfile!,req.moaAccount.id)) throw new ApiFailure(401,'profile-required');
+      };
+      check();
+      if (!reviews) throw new ApiFailure(503,'reviews-unavailable');
+      const translate = body.translate === true && req.moaAccount.permissions.includes('subtitles.translate');
+      const result = await reviews.list(req.moaProfile!, body.mediaId, body.provider, body.selection, translate ? check : undefined);
+      check();
       return reply.header('Cache-Control','private, no-store').send(result);
     });
 

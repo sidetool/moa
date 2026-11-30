@@ -6,10 +6,11 @@ import type { TranslationConfig, TranslationJob, SubtitleTrack } from '@moa/shar
 import { TRANSLATION_MAX_KEYS } from '@moa/shared';
 import { Store } from '../db.js';
 import { Catalog } from '../catalog/service.js';
+import { abortable } from '../subtitles/korean/async.js';
 import { ApiFailure } from '../util.js';
 import { TranslationClient } from './client.js';
 import { DEFAULT_MODEL, ENDPOINTS, validModel, validKey, normalizeEndpoint } from './endpoint.js';
-import { subtitleDocument, nextBatch, translatedRanges, type Document } from './subtitle.js';
+import { subtitleDocument, nextBatch, translatedRanges, type Document, type Line } from './subtitle.js';
 
 interface Secret {
   provider: TranslationConfig['provider'];
@@ -67,7 +68,7 @@ const digest = (text: string) => createHash('sha256').update(text).digest('hex')
 
 /** Manual, shared work queue. Only validated cue text is sent to the translation provider. */
 export class Translations {
-  get updaterBusy() { return this.work.size > 0 || this.testingKeys.size > 0 || [...this.jobs.values()].some(job => job.state === 'queued' || job.state === 'running'); }
+  get updaterBusy() { return !!this.reviewController || this.work.size > 0 || this.testingKeys.size > 0 || [...this.jobs.values()].some(job => job.state === 'queued' || job.state === 'running'); }
   private secret: Secret;
   private filename: string;
   private jobs = new Map<string, Job>();
@@ -75,6 +76,8 @@ export class Translations {
   private assets = new Map<string, Asset>();
   private active?: Promise<void>;
   private closed = false;
+  private reviewController?: AbortController;
+  private reviewCache = new Map<string, { until: number; result: Promise<Record<string, string> | null> }>();
   private cooldown = new Map<string, { until: number; error: string }>();
   private preferredKey = 0;
   private keyTests = new Map<string, { ok: boolean; error?: string }>();
@@ -209,6 +212,8 @@ export class Translations {
     renameSync(this.filename + '.tmp', this.filename);
     if (endpointChanged || next.model !== this.secret.model) this.keyTests.clear();
     for (const id of this.keyTests.keys()) if (!next.apiKeys.some(key => digest(key).slice(0, 16) === id)) this.keyTests.delete(id);
+    this.reviewController?.abort();
+    this.reviewCache.clear();
     this.secret = next;
     this.cooldown.clear();
     this.preferredKey = 0;
@@ -217,6 +222,39 @@ export class Translations {
         if (job.state === 'queued' || job.state === 'running') this.cancel(job.id, job.profile);
     return this.config();
   }
+  /** On-demand public excerpts may use the worker when idle. They never create subtitle jobs or history. */
+  async reviewLines(lines: Line[], checkAccess: () => void, budgetMs: number): Promise<Record<string, string> | null> {
+    const endpoint = this.secret;
+    if (this.closed || !endpoint.enabled || !lines.length || lines.length > 16 || lines.some(line => line.text.length > 600)) return null;
+    checkAccess();
+    const deadline = AbortSignal.timeout(budgetMs);
+    const key = digest(JSON.stringify(lines));
+    const cached = this.reviewCache.get(key);
+    if (cached && cached.until > Date.now()) {
+      const result = await abortable(cached.result, deadline).catch(() => null);
+      return endpoint === this.secret ? result : null;
+    }
+    if (this.active || this.work.size) return null;
+    const controller = new AbortController();
+    this.reviewController = controller;
+    const signal = AbortSignal.any([controller.signal, deadline]);
+    const result = this.translateWithRetry(key => {
+      checkAccess();
+      return abortable(this.client.translateReviews(key, endpoint.model, lines, signal, endpoint), signal);
+    }, signal).catch(() => null);
+    const entry = { until: Date.now() + 10 * 60_000, result };
+    if (this.reviewCache.size >= 64) this.reviewCache.delete(this.reviewCache.keys().next().value!);
+    this.reviewCache.set(key, entry);
+    this.active = result.then(value => {
+      if (!value) entry.until = Date.now() + 30_000;
+      this.reviewController = undefined;
+      this.active = undefined;
+      this.pump();
+    });
+    const translated = await result;
+    return endpoint === this.secret && !signal.aborted ? translated : null;
+  }
+
   async models(): Promise<{ models: string[] }> {
     if (!this.secret.apiKeys.length) throw new ApiFailure(400, 'translation-not-configured');
     const endpoint = this.secret;
@@ -659,6 +697,8 @@ export class Translations {
   }
   async close() {
     this.closed = true;
+    this.reviewController?.abort();
+    this.reviewCache.clear();
     clearInterval(this.janitor);
     for (const work of this.work.values()) work.controller.abort();
     await this.active;

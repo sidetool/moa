@@ -783,5 +783,6 @@ export interface BoxOfficeResponse {provider:'kobis';period:'day'|'week';from:st
 /** Reviews are public provider data; article snippets are not verified viewer ratings. */
 export type ReviewProvider = 'tmdb' | 'anilist';
 export interface ReviewCandidate { id:string; title:string; alternative:string; year:number|null; format:string; }
-export interface ReviewItem { title:string; excerpt:string; author:string; date:string; url:string; kind:'article'|'review'; language:'unknown'|'en'; }
+/** language describes title/excerpt. translated=true means they were machine-translated to Korean; url is always the original. */
+export interface ReviewItem { title:string; excerpt:string; author:string; date:string; url:string; kind:'article'|'review'; language:'unknown'|'en'|'ko'; translated?:boolean; }
 export interface ReviewResponse { mediaId:string; provider:ReviewProvider; status:'ready'|'select'|'unconfigured'|'unlinked'|'restricted'|'unavailable'; query:string; items:ReviewItem[]; candidates:ReviewCandidate[]; }

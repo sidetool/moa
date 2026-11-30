@@ -94,6 +94,21 @@ test('lookup reuses cached TMDB artwork and keeps series aliases in their accept
   } finally { await f.close(); }
 });
 
+test('a local cover does not hide the cached season poster from the schedule plugin', async () => {
+  let calls = 0;
+  const f = fixture(async () => { calls++; return []; });
+  try {
+    f.add('s2', '별빛 여행 시즌 2', { poster: '/api/images/local-cover' }, { id: 7, season: 2 });
+    const art = { title: '별빛 여행', poster: 'https://image.tmdb.org/t/p/w500/series.jpg',
+      seasons: { 2: { poster: 'https://image.tmdb.org/t/p/w500/season-two.jpg' } } };
+    f.db.run("INSERT INTO tmdb_titles VALUES('tv',7,?,'{}',?)", JSON.stringify(art), Date.now());
+    const result = await f.people.lookup('p', { title: '별빛 여행 2기', type: 'anime' });
+    assert.equal(result.mediaId, 's2');
+    assert.equal(result.poster, 'https://image.tmdb.org/t/p/w342/season-two.jpg');
+    assert.equal(calls, 0);
+  } finally { await f.close(); }
+});
+
 test('lookup rechecks profile, provider configuration and catalog after asynchronous searches', async () => {
   let finish!: (value: MetadataCandidate[]) => void;
   const f = fixture(() => new Promise(resolve => { finish = resolve; }));

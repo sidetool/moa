@@ -13,14 +13,15 @@ document.body.innerHTML = `
     #schedule-list[hidden],#retry[hidden],.pages[hidden]{display:none}#schedule-list::-webkit-scrollbar{display:none}li{min-width:0}
     .anime{display:grid;align-content:start;gap:10px;width:100%;height:100%;padding:0;text-align:left;background:transparent;border:0}
     .anime:focus-visible,.pages button:focus-visible{outline-offset:-2px}
-    .poster{display:flex;align-items:center;justify-content:center;width:100%;aspect-ratio:2/3;overflow:hidden;border-radius:12px;background:#202024;color:#71717a;font-size:12px;transition:filter .2s}.poster img{width:100%;height:100%;object-fit:cover}.anime:hover .poster{filter:brightness(1.12)}
+    .poster{display:flex;align-items:center;justify-content:center;width:100%;aspect-ratio:2/3;overflow:hidden;border:1px solid #27272a;border-radius:12px;background:#202024;transition:filter .2s,border-color .2s}.poster img{width:100%;height:100%;object-fit:cover;animation:reveal .32s ease-out}.anime:hover .poster{filter:brightness(1.12);border-color:#52525b}
+    .fallback{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:4;overflow:hidden;align-self:stretch;width:100%;padding:18px 14px;background:linear-gradient(165deg,#2a2833,#18181b 70%);color:#a1a1aa;font-size:15px;font-weight:600;line-height:1.45;word-break:keep-all;overflow-wrap:anywhere}
     .poster[data-loading]{background:linear-gradient(100deg,#202024 25%,#34343a 50%,#202024 75%);background-size:200% 100%;animation:shimmer 1.6s ease-in-out infinite}
     .detail{display:grid;align-content:start;gap:4px;min-width:0;padding:0 4px}.time{color:#a1a1aa;font-variant-numeric:tabular-nums}.title{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden;font-weight:600;overflow-wrap:anywhere}.note{font-size:12px;color:#a1a1aa}.off{color:#fbbf24}
-    @keyframes shimmer{from{background-position:200% 0}to{background-position:-200% 0}}
+    @keyframes shimmer{from{background-position:200% 0}to{background-position:-200% 0}}@keyframes reveal{from{opacity:0}to{opacity:1}}
     @media(max-width:600px){h2{font-size:20px}#schedule-list{gap:12px}header{gap:8px}}
     @media(max-width:380px){[role=tablist]{gap:12px;max-width:240px}[role=tab]{width:48px}}
     @media(hover:hover) and (pointer:fine){.pages button:not(:disabled){opacity:0;pointer-events:none}.carousel:hover .pages button:not(:disabled),.carousel:has(:focus-visible) .pages button:not(:disabled){opacity:1;pointer-events:auto}}
-    @media(prefers-reduced-motion:reduce){.poster,[role=tab],.pages button{transition:none}[role=tab]:hover{transform:none}.poster[data-loading]{animation:none}}
+    @media(prefers-reduced-motion:reduce){.poster,[role=tab],.pages button{transition:none}[role=tab]:hover{transform:none}.poster[data-loading]{animation:none}.poster img{animation:none}}
   </style>
   <section id="schedule" aria-labelledby="schedule-title">
     <header><h2 id="schedule-title">요일별 신작</h2><button id="refresh" type="button">새로고침</button></header>
@@ -44,6 +45,7 @@ const list = document.querySelector('#schedule-list'), status = document.querySe
 const previous = document.querySelector('#previous'), next = document.querySelector('#next'), pages = document.querySelector('.pages');
 let generation = 0, active = 0, concurrency = 3, closed = false;
 const jobs = [], lookups = new Map(), images = new Map(), loading = new Map(), blobs = new Set();
+let visible = new Set();
 
 // Reserve one SDK slot for resize while preloading the week.
 function drain() {
@@ -56,15 +58,23 @@ function drain() {
     }).finally(() => { active--; drain(); });
   }
 }
-const request = (run, priority = false) => new Promise((resolve, reject) => {
-  jobs[priority ? 'unshift' : 'push']({ run, resolve, reject, generation }); drain();
+// Navigation and the selected day first, then its posters and titles, then the rest of the week.
+// Within each group, image downloads go ahead of lookups so known posters appear quickly.
+const rank = job => job.priority || job.key === selected ? 0 : (visible.has(job.key) ? 1 : 3) + (job.image ? 0 : 1);
+const request = (run, priority = false, key, image = false) => new Promise((resolve, reject) => {
+  const job = { run, resolve, reject, generation, priority, key, image }, index = jobs.findIndex(queued => rank(queued) > rank(job));
+  jobs.splice(index < 0 ? jobs.length : index, 0, job); drain();
 });
+function showFirst(entries) {
+  visible = new Set((entries || []).map(entry => entry.subject));
+  jobs.sort((a, b) => rank(a) - rank(b));
+}
 
 async function lookup(title) {
   if (typeof moa.metadata?.lookup !== 'function') return {};
   if (!lookups.has(title)) {
     const owner = generation;
-    const pending = request(() => moa.metadata.lookup({ title, type: 'anime' })).then(result => {
+    const pending = request(() => moa.metadata.lookup({ title, type: 'anime' }), false, title).then(result => {
       if (!result || result.provider !== 'tmdb' || !['ready', 'unconfigured', 'restricted', 'unavailable'].includes(result.status)) throw new Error('Invalid title lookup');
       if (owner === generation && result.status === 'unavailable') lookups.delete(title);
       return result;
@@ -74,14 +84,14 @@ async function lookup(title) {
   return lookups.get(title);
 }
 
-function imageFor(poster) {
+function imageFor(poster, title) {
   if (typeof poster !== 'string' || !/^https:\/\/image\.tmdb\.org\/t\/p\/w342\/[A-Za-z0-9_-]+\.(?:jpg|png|webp)$/.test(poster)) return Promise.resolve(null);
   if (!images.has(poster)) {
     const owner = generation;
     const pending = (async () => {
       let url;
       try {
-        const blob = await (await request(() => moa.fetch(poster), true)).blob();
+        const blob = await (await request(() => moa.fetch(poster), false, title, true)).blob();
         if (owner !== generation || closed || !blob.size || blob.size > 2 * 1024 * 1024) return null;
         url = URL.createObjectURL(blob); blobs.add(url);
         const img = new Image(); img.src = url; await img.decode();
@@ -100,14 +110,18 @@ function imageFor(poster) {
 async function artwork(title, button) {
   const owner = generation, result = await lookup(title);
   if (owner !== generation || closed) return;
-  const url = await imageFor(result.poster);
+  const url = await imageFor(result.poster, title);
   if (owner !== generation || !button?.isConnected) return;
   const poster = button.querySelector('.poster');
   if (result.mediaId) button.setAttribute('aria-label', `${button.dataset.time} ${title} 상세 보기`);
   if (url) {
     const img = new Image(); img.alt = ''; img.decoding = 'async'; img.src = url;
     poster.replaceChildren(img);
-  } else poster.textContent = '이미지 없음';
+  } else {
+    const fallback = document.createElement('span');
+    fallback.className = 'fallback'; fallback.textContent = title;
+    poster.replaceChildren(fallback);
+  }
   delete poster.dataset.loading;
 }
 
@@ -153,6 +167,7 @@ for (const { id, name } of days) {
 function render() {
   retry.hidden = true; list.replaceChildren(); list.scrollLeft = 0;
   const entries = cache.get(selected);
+  showFirst(entries);
   list.hidden = !entries?.length;
   panel.setAttribute('aria-busy', String(!entries));
   status.textContent = entries ? entries.length ? `${entries.length}개 작품` : '방영 예정인 작품이 없음' : '작품 불러오는 중';
@@ -189,7 +204,7 @@ async function load(day = selected) {
   const owner = generation;
   const pending = (async () => {
     try {
-      const result = await (await request(() => moa.fetch(`https://api.anissia.net/anime/schedule/${day}`))).json();
+      const result = await (await request(() => moa.fetch(`https://api.anissia.net/anime/schedule/${day}`), false, day)).json();
       if (result.code !== 'ok' || !Array.isArray(result.data)) throw new Error('Invalid schedule');
       if (owner !== generation || closed) return;
       const entries = result.data.filter(entry => entry && typeof entry.subject === 'string' && entry.subject.trim() && entry.subject.length <= 200 && (!entry.endDate || entry.endDate >= today())).sort((a, b) => String(a.time || '').localeCompare(String(b.time || '')));

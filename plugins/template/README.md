@@ -78,7 +78,7 @@ node build.mjs examples/subtitle-helper
 | 개봉·방영 일정 | `discovery.schedule` | [`../release-calendar`](../release-calendar/README.md) |
 | 찜한 작품 소식 | `watchlist.news` | [`../watchlist-news`](../watchlist-news/README.md) |
 | 국내 극장 박스오피스 | `discovery.boxOffice` | [`../korean-boxoffice`](../korean-boxoffice/README.md) |
-| 기존 상세 UI의 리뷰 | `reviews.list`, `title.reviews` | [`../title-reviews`](../title-reviews/README.md) |
+| 작품 상세의 리뷰와 선택적 한국어 번역 | `reviews.list`, `title.reviews` | [`../title-reviews`](../title-reviews/README.md) |
 
 현재 상세 작품의 정보는 `moa.metadata.details()`, 프로필의 기록·찜은 `moa.history.list()`·`moa.watchlist.list()`로 읽습니다. 입력·응답·필요 권한·버전은 [API 문서](../../docs/PLUGINS.md)를 확인해 주세요. 모든 권한을 기본 manifest에 추가하지 말고 사용하는 기능만 선언합니다.
 

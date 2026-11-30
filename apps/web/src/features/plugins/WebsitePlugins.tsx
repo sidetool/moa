@@ -71,7 +71,7 @@ const sdk = `
     player: Object.freeze({ play: () => call('player.control', { action: 'play' }), pause: () => call('player.control', { action: 'pause' }), seek: seconds => call('player.control', { action: 'seek', seconds }) }),
     watchlist: Object.freeze({ news: () => call('watchlist.news', {}), list: query => call('watchlist.read', query || {}) }),
     history: Object.freeze({ list: query => call('history.read', query || {}) }),
-    reviews: Object.freeze({ list: (provider, selection) => call('reviews.list', {provider: provider || 'tmdb', ...(selection === undefined ? {} : {selection})}) }),
+    reviews: Object.freeze({ list: (provider, selection, options) => call('reviews.list', {provider: provider || 'tmdb', ...(selection === undefined ? {} : {selection}), ...(options?.translate === true ? {translate:true} : {})}) }),
     metadata: Object.freeze({ lookup: query => call('metadata.lookup', query), details: () => call('metadata.details'), credits: () => call('metadata.credits'), person: identity => call('metadata.person', identity) }),
     discovery: Object.freeze({ boxOffice: query => call('discovery.boxoffice',query), trending: query => call('discovery.trending', query), schedule: query => call('discovery.schedule',query) }),
     storage: Object.freeze({ get: () => call('storage'), set: value => call('storage', value) }),
@@ -131,6 +131,7 @@ function PluginWindow({ plugin, player, inline = false, onClose }: { plugin: Web
     if (port.current) { port.current.close(); setError('플러그인 화면이 이동했어요. 닫은 뒤 다시 열어 주세요.'); return; }
     const channel = new MessageChannel(); port.current = channel.port1;
     let pending = 0;
+    let reviewRequest: {mediaId: string; provider: string; selection?: string; signal: AbortSignal} | undefined;
     channel.port1.onmessage = async ({ data }) => {
       if (typeof data?.hookResult === 'string') { hookCalls.current.get(data.hookResult)?.(data); return; }
       if (!data || !Number.isSafeInteger(data.id) || typeof data.method !== 'string') return;
@@ -195,10 +196,12 @@ function PluginWindow({ plugin, player, inline = false, onClose }: { plugin: Web
               if (!match || decodeURIComponent(match[1]) !== value.mediaId) throw new Error('Title changed');
               const enabled = (await api<WebsitePluginRuntime[]>('/plugin-runtime', {signal})).find(item => item.id === plugin.id && item.revision === plugin.revision && item.permissions.includes('reviews.read') && item.hooks?.includes('title.reviews'));
               if (!canSend() || !enabled || signal.aborted) throw new Error('Plugin unavailable');
+              reviewRequest = {...value, signal};
               const answer = await new Promise((resolve, reject) => {
                 const id = crypto.randomUUID();
                 const cancel = () => finish({error:'Request cancelled'});
                 const finish = (response: {result?:unknown;error?:string}) => {
+                  if (reviewRequest?.signal === signal) reviewRequest = undefined;
                   hookCalls.current.delete(id); signal.removeEventListener('abort',cancel);
                   if (response.error || !canSend() || page.current.pathname !== pathname) reject(new Error(response.error || 'Plugin unavailable'));
                   else resolve(response.result);
@@ -226,7 +229,14 @@ function PluginWindow({ plugin, player, inline = false, onClose }: { plugin: Web
         } else if (data.method === 'reviews.list' && installed.permissions.includes('reviews.read')) {
           const pathname=page.current.pathname,match=/^\/title\/([^/]+)\/?$/.exec(pathname);
           if(!match||!['tmdb','anilist'].includes(data.value?.provider))throw new Error('리뷰 요청을 확인해 주세요.');
-          result=await api(`${runtimePath(plugin.id)}/reviews`,{method:'POST',body:{revision:plugin.revision,mediaId:decodeURIComponent(match[1]),provider:data.value.provider,...(data.value.selection===undefined?{}:{selection:data.value.selection})}});
+          const mediaId = decodeURIComponent(match[1]);
+          const translate = data.value.translate === true;
+          const request = reviewRequest;
+          if (translate && (!request || request.signal.aborted || request.mediaId !== mediaId || request.provider !== data.value.provider || request.selection !== data.value.selection)) throw new Error('리뷰 화면을 다시 열어 주세요.');
+          result = await api(`${runtimePath(plugin.id)}/reviews`, {
+            method: 'POST', signal: translate ? request?.signal : undefined,
+            body: {revision: plugin.revision, mediaId, provider: data.value.provider, ...(data.value.selection === undefined ? {} : {selection: data.value.selection}), ...(translate ? {translate: true} : {})},
+          });
           if(page.current.pathname!==pathname)throw new Error('작품이 변경되었어요.');
         } else if (data.method === 'discovery.trending' && installed.permissions.includes('discovery.read')) {
           result = await api(`${runtimePath(plugin.id)}/discovery/trending`, { method: 'POST', body: { revision: plugin.revision, query: data.value } });
