@@ -121,7 +121,7 @@ try {
     await page.waitForFunction(() => document.querySelector('[aria-label="확장 저장소 형식"]').textContent === 'Aniyomi APK');
     await page.waitForFunction(() => document.querySelector('[aria-label="확장 저장소 형식"]').getAttribute('aria-expanded') === 'false');
     const controls = await page.locator('.source-repository').evaluate(form => [...form.querySelectorAll('input, .dropdown-trigger, .btn')].map(element => { const box = element.getBoundingClientRect(); return { height: box.height, bottom: box.bottom }; }));
-    assert.ok(controls.every(control => control.height === 40), JSON.stringify({ width, controls }));
+    assert.ok(controls.every(control => Math.abs(control.height - 40) < 0.001), JSON.stringify({ width, controls }));
     if (width > 600) assert.ok(controls.every(control => Math.abs(control.bottom - controls[0].bottom) < 1));
     await page.screenshot({ path: verificationPath(`source-controls-${width}.png`), animations: 'disabled' });
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
