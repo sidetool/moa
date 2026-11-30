@@ -1,3 +1,5 @@
+import type { WatchStatusUpdate } from '@moa/shared';
+import { setWatchStatus } from '../profiles/watch-status.js';
 import { randomUUID } from 'node:crypto';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import type { Store } from '../db.js';
@@ -83,6 +85,16 @@ export function registerCatalogRoutes(app: FastifyInstance, { db, catalog, group
     await tmdb.ensureDetail(id,5000);
     assertVisible(id,req);
     return { ...catalog.detail(id,viewer), refreshing:sources.detailRefreshing(id) || tmdb.detailRefreshing(id) };
+  });
+  app.put('/api/media/:id/watch-status', { schema: { params: idParams(), body: { oneOf: [
+    object({ scope: { const: 'episode' }, episodeId: string, watched: { enum: [true, false] } }, ['scope', 'episodeId', 'watched']),
+    object({ scope: { const: 'season' }, season: { type: 'integer' }, watched: { const: true }, throughEpisodeId: string }, ['scope', 'season']),
+    object({ scope: { const: 'season' }, season: { type: 'integer' }, watched: { const: false } }, ['scope', 'season', 'watched']),
+  ] } } }, async (req, reply) => {
+    const id = params(req).id;
+    assertVisible(id, req);
+    setWatchStatus(db, profile(req), id, req.body as WatchStatusUpdate);
+    return reply.code(204).send();
   });
   app.post('/api/media/:id/refresh', { schema: { params: idParams() } }, async (req, reply) => {
     const id = params(req).id, viewer = profile(req);

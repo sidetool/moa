@@ -14,6 +14,7 @@ import type { Translations } from '../translation/service.js';
 import { ApiFailure, now } from '../util.js';
 import type { ProfilePins } from './pin.js';
 import { hashPin } from './pin.js';
+import { watchRevision } from './watch-status.js';
 import { completion } from './progress.js';
 import { readResumeScene, renewResumeScene, reserveResumeScene, resumeJpeg, validateResumeScene } from './resume-scenes.js';
 import { WatchlistRefresh } from './watchlist-refresh.js';
@@ -138,7 +139,7 @@ export function registerProfileRoutes(app: FastifyInstance, { db, cfg, pins, onl
     return reply.type('image/jpeg').send(Buffer.from(scene.jpeg));
   });
   app.post('/api/progress', { bodyLimit: 64 * 1024, schema: { body: object({ episodeId: string, position: { type: 'number', minimum: 0 }, duration: { type: 'number', exclusiveMinimum: 0 },
-    scene: {}, continueVisibility: object({ token: string, startPosition: { type: 'number', minimum: 0 } }, ['token','startPosition']) }, ['episodeId', 'position', 'duration']) } }, async req => {
+    scene: {}, watchRevision: string, continueVisibility: object({ token: string, startPosition: { type: 'number', minimum: 0 } }, ['token','startPosition']) }, ['episodeId', 'position', 'duration']) } }, async req => {
     const body = req.body as ProgressUpdate;
     const episode = db.get('SELECT media_id FROM episodes WHERE id=?', body.episodeId);
     if (!episode) throw new ApiFailure(404, 'episode-not-found');
@@ -148,6 +149,7 @@ export function registerProfileRoutes(app: FastifyInstance, { db, cfg, pins, onl
     const viewer = profile(req), completed = completion(position, body.duration), updatedAt = now();
     let sceneId: string | undefined, bytes: Buffer | undefined;
     db.transaction(() => {
+      if (body.watchRevision !== watchRevision(db, viewer, body.episodeId)) throw new ApiFailure(409, 'watch-status-changed');
       const enabled = !completed && position >= 1 && db.settings(viewer).showResumeScene;
       bytes = enabled ? resumeJpeg(body.scene, position) : undefined;
       if (enabled && (body.scene === undefined || bytes) &&

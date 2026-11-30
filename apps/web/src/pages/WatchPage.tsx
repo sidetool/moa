@@ -8,7 +8,7 @@ import { PlayerNotice, type PlayerNoticeValue } from '../player/playback/PlayerN
 import { SeekPreview } from '../player/playback/SeekPreview';
 import { useSeekFrames } from '../player/playback/seek-frames';
 import { SubtitleStyleControls } from '../features/settings/SubtitleStyleControls';
-import { importSubtitleFile, exportSubtitle, SUBTITLE_FILES } from '../player/subtitles/subtitle-files';
+import { deleteUploadedSubtitle, importSubtitleFile, exportSubtitle, SUBTITLE_FILES } from '../player/subtitles/subtitle-files';
 import { PluginScripts, PluginTools } from '../features/plugins/WebsitePlugins';
 import { CastButton } from '../player/casting/CastButton';
 import type { CastMedia } from '../player/casting/cast';
@@ -24,7 +24,7 @@ import { isRemoteMode, type RemotePlayerEvent } from "../lib/remote";
 import { PlaybackSources } from '../features/settings/PlaybackSources';
 import {
   ArrowLeft, Captions, Check, ChevronLeft, ChevronRight, CloudDownload, Download, FileUp, ExternalLink, FastForward, Pencil, Search, ListVideo, Maximize, Minimize, Pause, PictureInPicture2,
-  House, Play, Rewind, RotateCcw, RotateCw, Settings, Shuffle, SkipForward, SlidersHorizontal, Volume1, Volume2, VolumeX, X
+  House, Play, Rewind, RotateCcw, RotateCw, Settings, Shuffle, SkipForward, SlidersHorizontal, Trash2, Volume1, Volume2, VolumeX, X
 } from "lucide-react";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from "react";
 import { createPortal } from "react-dom";
@@ -43,7 +43,7 @@ import { rememberAuto, useTranslationAutopilot } from "../player/translation/tra
 import { trackName } from "../player/subtitles/track-name";
 import { Stepper } from "../player/Stepper";
 import { Artwork } from "../components/Artwork";
-import { Button, ProgressBar, Spinner } from "../components/ui";
+import { Button, ConfirmDialog, ProgressBar, Spinner } from "../components/ui";
 import { api, ApiError, currentProfileId, postProgress } from "../lib/api";
 
 const KIDS_RESTRICTED = "어린이 프로필에서는 볼 수 없는 작품이에요";
@@ -77,7 +77,7 @@ function useSession(episodeId: string, startOverride: number | null, initialLoca
   const [audioTrackId, setAudioTrackId] = useState<string | undefined>();
   const resumeAt = useRef<number | null>(startOverride);
   const initialSession = useRef(true);
-  const viewing = useRef<Pick<PlaybackSession, "episodeId" | "continueVisibility"> | null>(null);
+  const viewing = useRef<Pick<PlaybackSession, "episodeId" | "continueVisibility" | "watchRevision"> | null>(null);
   const failedStreams = useRef(new Set<string>());
 
   useEffect(() => {
@@ -96,8 +96,8 @@ function useSession(episodeId: string, startOverride: number | null, initialLoca
       if (cancelled) await retirePlayback(result.sessionId, result.runtimeDependent);
       else {
         // Reopening a stream or switching audio belongs to the current viewing. A later hide still wins.
-        if (viewing.current?.episodeId !== episodeId) viewing.current = { episodeId, continueVisibility: result.continueVisibility };
-        setSession({ ...result, continueVisibility: viewing.current.continueVisibility, resumeFromHistory });
+        if (viewing.current?.episodeId !== episodeId) viewing.current = { episodeId, continueVisibility: result.continueVisibility, watchRevision: result.watchRevision };
+        setSession({ ...result, ...viewing.current, resumeFromHistory });
       }
     }).catch(e => { if (!cancelled) setError(e instanceof ApiError && e.code === "permission-denied" ? "영상 보기 권한이 없어요. 관리자에게 문의해 주세요." : e instanceof ApiError && e.code === "kids-restricted" ? KIDS_RESTRICTED : e instanceof ApiError && e.code === "apk_playback_capacity" ? "다른 기기에서 재생 중입니다. 재생이 끝난 뒤 다시 시도해 주세요." : e instanceof ApiError && e.code === "no-streams" ? "소스에서 재생할 영상을 찾지 못했습니다." : e instanceof ApiError && ["unsupported-stream-format", "unsupported-inline-hls"].includes(e.code) ? "소스가 반환한 영상 형식을 지원하지 않습니다." : "재생을 준비하지 못했습니다."); });
     return () => {
@@ -222,12 +222,25 @@ function WatchPlayer({ episodeId, speed, onSpeed, fullscreenHost, pip: documentP
   const [fatal, setFatal] = useState<string | null>(null);
   const [selectedSubtitle, setSubtitle] = useState<SubtitleTrack | null>(carried?.subtitle ?? null);
   const [extraSubs, setExtraSubs] = useState<SubtitleTrack[]>(carried?.subtitle ? [carried.subtitle] : []);
+  // Deleting an uploaded file: the confirmation's state, and ids gone before the session list is read again.
+  const [removingSub, setRemovingSub] = useState<{ track: SubtitleTrack; busy: boolean; error: string } | null>(null);
+  const [deletedSubs, setDeletedSubs] = useState<ReadonlySet<string>>(() => new Set());
+  const episodeIdRef = useRef(episodeId);
+  episodeIdRef.current = episodeId;
+  // The confirmed row is gone; once that is on screen, continue from the subtitle choice now in use.
+  const refocusSubtitles = useRef(false);
+  useEffect(() => {
+    if (!refocusSubtitles.current || removingSub) return;
+    refocusSubtitles.current = false;
+    root.current?.querySelector<HTMLElement>('.player-panel .subtitle-col .opt.is-active')?.focus({ preventScroll: true });
+  }, [removingSub, deletedSubs]);
   const subtitle = useMemo(() => {
+    if (selectedSubtitle && deletedSubs.has(selectedSubtitle.id)) return null;
     // Uploads and live translation revisions have their own URLs. Session tracks must use the current session's URL.
     if (!selectedSubtitle || selectedSubtitle.source === 'upload' || isTranslationTrack(selectedSubtitle)) return selectedSubtitle;
     return (session && findSessionSubtitle(session.subtitles, selectedSubtitle))
       ?? extraSubs.find(track => track.id === selectedSubtitle.id) ?? null;
-  }, [selectedSubtitle, session, extraSubs]);
+  }, [selectedSubtitle, session, extraSubs, deletedSubs]);
   const [resumeChip, setResumeChip] = useState(false);
   const [nextDismissed, setNextDismissed] = useState(false);
   const [nextCancelled, setNextCancelled] = useState(false);
@@ -354,7 +367,7 @@ function WatchPlayer({ episodeId, speed, onSpeed, fullscreenHost, pip: documentP
       && sceneSession === 'current' && !castProgress.current && position < duration * .9 && duration - position >= 120
       ? source.frames.sceneFor(position) : undefined;
     const notifyHome = keepalive || v?.paused;
-    void postProgress({ episodeId: session.episodeId, continueVisibility: session.continueVisibility, position, duration, scene }, keepalive).then(() => {
+    void postProgress({ episodeId: session.episodeId, watchRevision: session.watchRevision, continueVisibility: session.continueVisibility, position, duration, scene }, keepalive).then(() => {
       if (notifyHome && viewingProfile && viewingProfile === currentProfileId() && sceneSessionState() === 'current') notifyContinueChanges(viewingProfile, 'progress');
       // Periodic saves mark caches stale; final saves also refresh screens already mounted after exit.
       void client.invalidateQueries({ queryKey: ["home"], refetchType: keepalive ? "active" : "none" });
@@ -553,8 +566,8 @@ function WatchPlayer({ episodeId, speed, onSpeed, fullscreenHost, pip: documentP
   /* ---------- online Korean subtitles ---------- */
   const allSubs = useMemo(() => {
     const list = session?.subtitles ?? [];
-    return [...list, ...extraSubs.filter(extra => !list.some(track => track.id === extra.id))];
-  }, [session, extraSubs]);
+    return [...list, ...extraSubs.filter(extra => !list.some(track => track.id === extra.id))].filter(track => !deletedSubs.has(track.id));
+  }, [session, extraSubs, deletedSubs]);
   const searchOnline = useCallback(async (manual?: OnlineSubtitleQuery, refresh = false) => {
     if (!session) return null;
     onlineAbort.current?.abort();
@@ -774,6 +787,34 @@ function WatchPlayer({ episodeId, speed, onSpeed, fullscreenHost, pip: documentP
     setSubtitle(track && live?.track?.id === track.id ? live.track : track);
     // Turning subtitles off also stops a translation the player started on its own (it would only cost money).
     if (!track && autoJob) { void cancelTranslation(); setNotice("자막을 꺼서 자동 번역을 멈췄어요"); }
+  };
+
+  // Only the file is removed. The list, the current choice and a track carried in from the previous
+  // episode drop it too; the stored per-title choice is cleared with the request.
+  const deleteUploadedTrack = async () => {
+    const target = removingSub?.track;
+    if (!target || removingSub.busy) return;
+    setRemovingSub({ track: target, busy: true, error: '' });
+    // The reply may arrive after Back or a new session; only touch the entry and episode that asked.
+    const entry = (history.state as { key?: string } | null)?.key, asked = episodeId;
+    const stillHere = () => root.current?.isConnected && episodeIdRef.current === asked && (history.state as { key?: string } | null)?.key === entry;
+    try {
+      await deleteUploadedSubtitle(asked, target);
+      // Deleted ids stay out of the list and the current choice, even if a restore or default arrives later.
+      setDeletedSubs(old => new Set(old).add(target.id));
+      setExtraSubs(list => list.filter(item => item.id !== target.id));
+      setSubtitle(current => current?.id === target.id ? null : current);
+      if (!stillHere()) return;
+      const state = history.state as { usr?: { subtitle?: SubtitleTrack } | null } | null;
+      if (state?.usr?.subtitle?.id === target.id) {
+        try { history.replaceState({ ...state, usr: { ...state.usr, subtitle: undefined } }, ''); } catch { /* A reload only offers it until the list is read again. */ }
+      }
+      refocusSubtitles.current = true;
+      setRemovingSub(null);
+    } catch (error) {
+      if (error instanceof DOMException && error.name === 'AbortError') { setRemovingSub(null); return; }
+      setRemovingSub({ track: target, busy: false, error: error instanceof ApiError && error.status === 403 ? '내가 올린 자막만 삭제할 수 있어요.' : '자막을 삭제하지 못했어요. 다시 시도해 주세요.' });
+    }
   };
 
   const addSubtitleFiles = async (files: File[], showMenu = true): Promise<boolean> => {
@@ -1116,6 +1157,8 @@ function WatchPlayer({ episodeId, speed, onSpeed, fullscreenHost, pip: documentP
         else return;
         poke(); handled(); return;
       }
+      // A confirmation over the player takes Back itself: the remote presses its 취소.
+      if (key === "Back" && root.current?.querySelector("dialog[open]")) return;
       if (key === "Back") {
         if (sourcePicker) setSourcePicker(false);
         else if (panel === "subs" && subsView !== "main") setSubsView("main");
@@ -1710,18 +1753,23 @@ function WatchPlayer({ episodeId, speed, onSpeed, fullscreenHost, pip: documentP
                   })}
                 </section>
               )}
-              <section className="panel-col">
+              <section className="panel-col subtitle-col">
                 <h3>자막</h3>
                 {canAddSubtitles && <button className="opt opt-action subtitle-upload" disabled={importing} onClick={() => subtitleInput.current?.click()}>{importing ? <Spinner size={18} /> : <FileUp size={18} />}<span>{importing ? '자막을 읽는 중…' : '자막 파일 선택'}<small>파일을 여기에 끌어 놓아도 돼요</small></span></button>}
                 <button className={cx("opt", !subtitle && "is-active")} onClick={() => chooseSubtitle(null)}><Check size={18} className="opt-check" /><span>끄기</span></button>
-                {allSubs.map(track => (
-                  <button key={track.id} className={cx("opt", subtitle?.id === track.id && "is-active")} onClick={() => chooseSubtitle(track)}>
+                {allSubs.map(track => {
+                  const option = <button key={track.id} className={cx("opt", subtitle?.id === track.id && "is-active")} onClick={() => chooseSubtitle(track)}>
                     <Check size={18} className="opt-check" />
                     {isTranslationTrack(track)
                       ? <><span>{track.label.replace(/\s*·\s*AI 번역$/, "") || "한국어"}{track.provenance ? ` · ${track.provenance.creatorName} 원문` : ""}</span><small className="tag-ai">AI 번역</small>{liveJob?.track?.id === track.id ? <small>번역 중</small> : translation.state.status === "failed" && translation.state.job?.track?.id === track.id ? <small className="warn">일부</small> : null}</>
                       : <><span>{trackName(track)}</span>{track.format === "ass" && <small>ASS</small>}</>}
-                  </button>
-                ))}
+                  </button>;
+                  // A file this account uploaded can be removed beside its row; the server confirms the owner.
+                  return track.source === 'upload' && canAddSubtitles
+                    ? <div key={track.id} className="opt-row">{option}<button type="button" className="icon-btn opt-delete" aria-label={`${trackName(track)} 삭제`} title="삭제"
+                        onClick={() => setRemovingSub({ track, busy: false, error: '' })}><Trash2 size={18} /></button></div>
+                    : option;
+                })}
                 {isTranslationTrack(subtitle) && <button className="opt opt-action" onClick={() => void exportSubtitle(subtitle!, titleLine.join(' · ')).catch(() => setNotice('번역 자막을 내보내지 못했어요. 다시 시도해 주세요.'))}><Download size={18} /><span>AI 번역 자막 내보내기</span></button>}
                 {canTranslate && <TranslationEntry config={translationConfig} admin={admin} state={translation.state} tracks={allSubs} onOpen={() => { autopilot.hide(); setSubsView("translate"); }} />}
                 {canAddSubtitles && <div className="online-subs">
@@ -1870,6 +1918,12 @@ function WatchPlayer({ episodeId, speed, onSpeed, fullscreenHost, pip: documentP
           )}
         </div>
       )}
+      {/* After the panel in the DOM, so the remote treats the confirmation as the top layer. */}
+      {removingSub && <ConfirmDialog title="자막을 삭제할까요?" confirmLabel="삭제" busy={removingSub.busy}
+        onClose={() => setRemovingSub(null)} onConfirm={() => void deleteUploadedTrack()}>
+        <p>‘{trackName(removingSub.track)}’ 파일을 이 회차에서 삭제해요.</p>
+        {removingSub.error && <p className="settings-error" role="alert">{removingSub.error}</p>}
+      </ConfirmDialog>}
     </div>
   );
 }

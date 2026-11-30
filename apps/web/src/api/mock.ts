@@ -48,7 +48,7 @@ let settings: Settings = { shortsQuality: "auto", recommendationsEnabled: true, 
 /* Viewing progress per episode. Seeded with a half-watched episode, a half-watched movie and a
    finished episode whose next one should lead "continue watching" without a progress bar. */
 const ago = (ms: number) => new Date(now - ms).toISOString();
-const progressLog = new Map<string, EpisodeProgress>([
+const seededProgress = new Map<string, EpisodeProgress>([
   ["oshi-e1", { position: 1420, duration: 1420, completed: true, updatedAt: ago(86_400_000) }],
   ["oshi-e2", { position: 1450, duration: 1450, completed: true, updatedAt: ago(86_000_000) }],
   ["oshi-e3", { position: 612, duration: 1450, completed: false, updatedAt: ago(3_600_000) }],
@@ -57,7 +57,16 @@ const progressLog = new Map<string, EpisodeProgress>([
   ["demo-1-e2", { position: 2700, duration: 2700, completed: true, updatedAt: ago(10_800_000) }]
 ]);
 
-function episodesOf(id: string): Episode[] {
+type ProgressLog = Map<string, EpisodeProgress>;
+function mockViewing(profile: string | null) {
+  const key = 'moa.mockViewing:' + profile;
+  const data = JSON.parse(localStorage.getItem(key) ?? 'null');
+  const progress = new Map<string, EpisodeProgress>(data?.progress ?? (profile === 'p1' ? seededProgress : []));
+  const revisions = new Map<string, string>(data?.revisions ?? []);
+  return { progress, revisions, save: () => localStorage.setItem(key, JSON.stringify({ progress: [...progress], revisions: [...revisions] })) };
+}
+
+function episodesOf(id: string, progressLog: ProgressLog): Episode[] {
   const card = byId.get(id);
   if (!card) return [];
   const base: Episode[] = id === "oshi" ? oshiEpisodes
@@ -67,18 +76,18 @@ function episodesOf(id: string): Episode[] {
 }
 
 /** Mirrors the server: the latest viewed episode wins; a finished one points at the next unfinished episode. */
-function continueOf(id: string) {
-  const card = byId.get(id)!, episodes = episodesOf(id), movie = card.type === "movie";
+function continueOf(id: string, progressLog: ProgressLog) {
+  const card = byId.get(id)!, episodes = episodesOf(id, progressLog), movie = card.type === "movie";
   const latest = episodes.filter(e => e.progress && (e.progress.position > 0 || e.progress.completed))
-    .sort((a, b) => b.progress!.updatedAt.localeCompare(a.progress!.updatedAt))[0];
+    .sort((a, b) => b.progress!.updatedAt.localeCompare(a.progress!.updatedAt) || b.season - a.season || b.number - a.number || b.id.localeCompare(a.id))[0];
   if (!latest) return null;
   if (!latest.progress!.completed) return { episode: latest, resume: { episodeId: latest.id, thumb: latest.thumb, updatedAt: latest.progress!.updatedAt, position: latest.progress!.position, kind: "resume" as const, label: movie ? "이어보기" : `이어보기 S${latest.season}:E${latest.number}` } };
   const next = movie ? undefined : episodes.slice(episodes.indexOf(latest) + 1).find(e => !e.progress?.completed);
   return next ? { episode: next, resume: { episodeId: next.id, position: next.progress?.position || 0, kind: "next" as const, label: `다음 회차 S${next.season}:E${next.number}` } } : null;
 }
 
-function withProgress(card: MediaCard): MediaCard {
-  const target = continueOf(card.id);
+function withProgress(card: MediaCard, progressLog: ProgressLog): MediaCard {
+  const target = continueOf(card.id, progressLog);
   if (!target) return card;
   const p = target.episode.progress, e = target.episode;
   if (!p || p.completed || p.position <= 0) return { ...card, resume: target.resume };
@@ -88,17 +97,17 @@ function withProgress(card: MediaCard): MediaCard {
   return { ...card, resume: target.resume, progress: { episodeId: e.id, ratio: p.position / p.duration, label: card.type === "movie" ? remaining : `S${e.season}:E${e.number} · ${remaining}` } };
 }
 
-function history(grouped: boolean): HistoryEntry[] {
-  const records = [...progressLog].map(([episodeId, progress]) => ({ episodeId, progress, mediaId: episodeId.replace(/-(m|e\d+)$/, "") }))
-    .sort((a, b) => b.progress.updatedAt.localeCompare(a.progress.updatedAt) || b.episodeId.localeCompare(a.episodeId));
+function history(grouped: boolean, progressLog: ProgressLog): HistoryEntry[] {
+  const records = cards.flatMap(card => episodesOf(card.id, progressLog).flatMap(episode =>
+    episode.progress ? [{ media: card, episode, watchedAt: episode.progress.updatedAt }] : []));
+  records.sort((a, b) => b.watchedAt.localeCompare(a.watchedAt) || b.episode.season - a.episode.season ||
+    b.episode.number - a.episode.number || b.episode.id.localeCompare(a.episode.id));
   const counts = new Map<string, number>();
-  records.forEach(r => counts.set(r.mediaId, (counts.get(r.mediaId) ?? 0) + 1));
+  records.forEach(r => counts.set(r.media.id, (counts.get(r.media.id) ?? 0) + 1));
   const seen = new Set<string>();
-  // Grouping is display-only: every episode record stays stored.
-  return records.filter(r => !grouped || (!seen.has(r.mediaId) && !!seen.add(r.mediaId))).flatMap(r => {
-    const card = byId.get(r.mediaId), episode = episodesOf(r.mediaId).find(e => e.id === r.episodeId);
-    return card && episode ? [{ media: withProgress(card), episode, watchedAt: r.progress.updatedAt, ...(grouped ? { groupedCount: counts.get(r.mediaId) } : {}) }] : [];
-  });
+  return records.filter(r => !grouped || (!seen.has(r.media.id) && !!seen.add(r.media.id))).map(r => ({
+    ...r, media: withProgress(r.media, progressLog), ...(grouped ? { groupedCount: counts.get(r.media.id) } : {}),
+  }));
 }
 
 /* Placeholder trailer keys (valid shape, not real videos). A fake IFrame API in the smoke test reads the prefix:
@@ -124,15 +133,16 @@ function trailerPreflight(id: string) {
   return { trailers: [...usable.filter(key => !key.startsWith("rgn")), ...usable.filter(key => key.startsWith("rgn"))], checked: true };
 }
 
-function detail(id: string): MediaDetail | null {
+function detail(id: string, progressLog: ProgressLog): MediaDetail | null {
   const card = byId.get(id);
   if (!card) return null;
-  const episodes = episodesOf(id);
-  const target = continueOf(id)?.resume;
-  const playTarget = target ? { episodeId: target.episodeId, position: target.position, label: target.label } : { episodeId: episodes[0].id, position: 0, label: "재생" };
+  const episodes = episodesOf(id, progressLog);
+  const target = continueOf(id, progressLog)?.resume;
+  const unseen = episodes.find(e => !e.progress?.completed);
+  const playTarget = target ? { episodeId: target.episodeId, position: target.position, label: target.label } : { episodeId: (unseen ?? episodes[0]).id, position: 0, label: unseen ? "재생" : "다시 보기" };
   if (id === "oshi") {
     return {
-      ...withProgress(card), inWatchlist: watchlist.has(id),
+      ...withProgress(card, progressLog), inWatchlist: watchlist.has(id),
       overview: "연예계의 빛과 그림자를 배경으로, 쌍둥이 남매가 어머니의 죽음에 얽힌 진실을 좇는다. 2.5차원 무대를 둘러싼 새로운 이야기가 시작된다.",
       rating: 8.6, cast: ["타카하시 리에", "오오츠카 유이"],
       ...mockTrailers[id],
@@ -143,7 +153,7 @@ function detail(id: string): MediaDetail | null {
   }
   const movie = card.type === "movie";
   return {
-    ...withProgress(card), inWatchlist: watchlist.has(id),
+    ...withProgress(card, progressLog), inWatchlist: watchlist.has(id),
     overview: movie ? "꿈을 좇는 두 사람이 로스앤젤레스에서 만나 사랑에 빠지지만, 성공이 가까워질수록 서로의 길이 엇갈리기 시작한다." : undefined,
     runtime: movie ? 7680 : undefined, rating: movie ? 8.0 : undefined,
     ...mockTrailers[id],
@@ -167,9 +177,9 @@ function continueArtwork(profile: string | null, card: MediaCard): MediaCard {
     ? { ...card, resume: { ...target, sceneUrl: scene.path } } : card;
 }
 
-function home(profile: string | null, type?: string): HomeResponse {
-  const pool = cards.filter(card => !type || card.type === type).map(withProgress);
-  const watched = (card: MediaCard) => Math.max(0, ...episodesOf(card.id).map(e => e.progress ? Date.parse(e.progress.updatedAt) : 0));
+function home(profile: string | null, progressLog: ProgressLog, type?: string): HomeResponse {
+  const pool = cards.filter(card => !type || card.type === type).map(card => withProgress(card, progressLog));
+  const watched = (card: MediaCard) => Math.max(0, ...episodesOf(card.id, progressLog).map(e => e.progress ? Date.parse(e.progress.updatedAt) : 0));
   const rows: Row[] = [
     { id: "continue", title: "이어보기", kind: "continue", layout: "landscape", items: pool.filter(card => card.resume && !hiddenContinue.has(continueKey(profile, card.id))).sort((a, b) => watched(b) - watched(a)).map(card => continueArtwork(profile, card)) },
     { id: "watchlist", title: "볼 목록", kind: "watchlist", layout: "poster", items: pool.filter(card => watchlist.has(card.id)), more: { path: "/my-list" } },
@@ -180,6 +190,10 @@ function home(profile: string | null, type?: string): HomeResponse {
   ].filter(row => row.items.length) as Row[];
   return { hero: pool.filter(card => card.backdrop).slice(0, 4), rows };
 }
+
+const mockUploads = new Map<string, { episode: string; profile: string; track: SubtitleTrack }>();
+const uploadsFor = (episode: string, profile: string | null) => [...mockUploads.values()]
+  .filter(upload => upload.episode === episode && upload.profile === profile).map(upload => upload.track);
 
 let sessionCount = 0;
 const retiredSessions = new Set<string>();
@@ -509,13 +523,14 @@ export function installMockApi() {
     }
     const selectedProfile = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined)).get('X-Moa-Profile');
     if (selectedProfile && profilePins.has(selectedProfile) && unlockedProfile !== selectedProfile) return json({ error: 'profile-locked' }, 401);
+    const viewing = mockViewing(selectedProfile), progressLog = viewing.progress;
     if (path.startsWith("/resume-scenes/")) {
       const scene = [...mockScenes.values()].find(item => item.path === url.pathname && item.profile === selectedProfile);
       if (!scene || !scenesEnabled(selectedProfile) || progressLog.get(scene.episode)?.updatedAt !== scene.updatedAt
         || hiddenContinue.has(continueKey(selectedProfile, scene.episode.replace(/-(m|e\d+)$/, "")))) return json({ error: "not-found" }, 404);
       return realFetch(scene.image);
     }
-    if (path === "/home") return json(home(selectedProfile, url.searchParams.get("type") ?? undefined));
+    if (path === "/home") return json(home(selectedProfile, progressLog, url.searchParams.get("type") ?? undefined));
     const hideContinue = /^\/home\/continue\/([^/]+)\/hidden$/.exec(path);
     if (hideContinue && method === "PUT") {
       const id = decodeURIComponent(hideContinue[1]);
@@ -539,9 +554,42 @@ export function installMockApi() {
       }
       return json({ intervalMinutes: catalogRefreshMinutes });
     }
+    const watchStatus = /^\/media\/([^/]+)\/watch-status$/.exec(path);
+    if (watchStatus && method === "PUT") {
+      const owner = profiles.find(item => item.id === selectedProfile);
+      if (!owner) return json({ error: "profile-required" }, 401);
+      const id = decodeURIComponent(watchStatus[1]), card = byId.get(id);
+      if (!card) return json({ error: "media-not-found" }, 404);
+      if (owner.kids) return json({ error: "kids-restricted" }, 403);
+      const single = body.scope === "episode", watched = body.watched !== false;
+      if ((single && (typeof body.watched !== "boolean" || typeof body.episodeId !== "string")) ||
+        (!single && (body.scope !== "season" || !Number.isInteger(body.season) || card.type === "movie" ||
+          (body.watched !== undefined && typeof body.watched !== "boolean") || (!watched && body.throughEpisodeId !== undefined)))) return json({ error: "invalid-request" }, 400);
+      let targets = episodesOf(id, progressLog).filter(e => single ? e.id === body.episodeId : e.season === body.season);
+      if (!targets.length) return json({ error: single ? "episode-not-found" : "season-not-found" }, 404);
+      if (!single && body.throughEpisodeId !== undefined) {
+        const end = targets.findIndex(e => e.id === body.throughEpisodeId);
+        if (end < 0) return json({ error: "episode-not-found" }, 404);
+        targets = targets.slice(0, end + 1);
+      }
+      const updatedAt = new Date().toISOString(), revision = crypto.randomUUID();
+      const needsChange = (episode: Episode) => watched ? !episode.progress?.completed : !!episode.progress;
+      const changedScope = targets.some(needsChange);
+      for (const episode of targets) {
+        const changed = needsChange(episode);
+        if (changedScope || !viewing.revisions.has(episode.id)) viewing.revisions.set(episode.id, revision);
+        if (!changed) continue;
+        const duration = episode.progress?.duration || episode.duration || 0;
+        if (watched) progressLog.set(episode.id, { position: duration, duration, completed: true, updatedAt });
+        else progressLog.delete(episode.id);
+        mockScenes.delete(continueKey(selectedProfile, episode.id));
+      }
+      viewing.save();
+      return json(null, 204);
+    }
     const titleRefresh = /^\/media\/([^/]+)\/refresh$/.exec(path);
     if (titleRefresh && method === "POST") {
-      const updated = detail(decodeURIComponent(titleRefresh[1]));
+      const updated = detail(decodeURIComponent(titleRefresh[1]), progressLog);
       return updated ? json({ detail: updated, errors: [] }) : json({ error: "media-not-found" }, 404);
     }
     if (path === "/admin/youtube/config") {
@@ -552,7 +600,7 @@ export function installMockApi() {
       }
       return json(youtubeConfig);
     }
-    if (path.startsWith("/media/")) { const d = detail(decodeURIComponent(path.slice(7))); return d ? json(d) : json({ error: "not-found" }, 404); }
+    if (path.startsWith("/media/")) { const d = detail(decodeURIComponent(path.slice(7)), progressLog); return d ? json(d) : json({ error: "not-found" }, 404); }
     if (path === "/media") { const type = url.searchParams.get("type"); const items = cards.filter(card => !type || card.type === type); return json({ items, page: 1, hasNextPage: false, total: items.length }); }
     if (path === "/genres") return json(["드라마", "로맨스", "뮤지컬", "미스터리", "음악", "코미디", "스릴러"]);
     if (path === "/search") {
@@ -569,12 +617,13 @@ export function installMockApi() {
     }
     if (path === "/watchlist/refresh-status") return json({ running: false, revision: "mock-watchlist" });
     if (path === "/watchlist") {
-      const saved = [...watchlist].reverse().map(id => byId.get(id)!).filter(Boolean).map(card => {
+      const saved = [...watchlist].reverse().map(id => byId.get(id)!).filter(Boolean).map(item => {
+        const card = withProgress(item, progressLog);
         if (card.type === "movie" || card.provider.kind === "local") return card;
-        const episodes = episodesOf(card.id);
+        const episodes = episodesOf(card.id, progressLog);
         const last = episodes.findLastIndex(e => e.progress && (e.progress.position > 0 || e.progress.completed));
         return { ...card, ...(card.id === "demo-1" ? { episodesUpdatedAt: ago(3_600_000) } : {}),
-          ...(last >= 0 ? { unseenEpisodeCount: episodes.length - last - 1 } : {}) };
+          ...(last >= 0 && last < episodes.length - 1 ? { unseenEpisodeCount: episodes.length - last - 1 } : {}) };
       });
       if (url.searchParams.get("sort") === "updated") saved.sort((a,b) => (b.episodesUpdatedAt ?? "").localeCompare(a.episodesUpdatedAt ?? ""));
       return json(saved);
@@ -582,13 +631,14 @@ export function installMockApi() {
     if (path.startsWith("/watchlist/")) { const id = decodeURIComponent(path.slice(11)); watchlist = new Set(watchlist); if (method === "PUT") watchlist.add(id); else watchlist.delete(id); return json(null, 204); }
     if (path === "/history") {
       const mode = url.searchParams.get("groupHistory");
-      const items = history(mode === null ? settings.groupHistory : mode === "true");
+      const items = history(mode === null ? settings.groupHistory : mode === "true", progressLog);
       const page = Number(url.searchParams.get("page") ?? 1);
       return json({ items: items.slice((page - 1) * 40, page * 40), total: items.length, page, hasNextPage: items.length > page * 40 });
     }
-    if (path.startsWith("/history/media/") && method === "DELETE") { episodesOf(decodeURIComponent(path.slice(15))).forEach(e => progressLog.delete(e.id)); return json(null, 204); }
-    if (path.startsWith("/history/") && method === "DELETE") { progressLog.delete(decodeURIComponent(path.slice(9))); return json(null, 204); }
+    if (path.startsWith("/history/media/") && method === "DELETE") { episodesOf(decodeURIComponent(path.slice(15)), progressLog).forEach(e => progressLog.delete(e.id)); viewing.save(); return json(null, 204); }
+    if (path.startsWith("/history/") && method === "DELETE") { progressLog.delete(decodeURIComponent(path.slice(9))); viewing.save(); return json(null, 204); }
     if (path === "/progress") {
+      if (body.watchRevision !== viewing.revisions.get(body.episodeId)) return json({ error: "watch-status-changed" }, 409);
       const saved = { position: body.position, duration: body.duration, completed: body.position >= body.duration * .9 || body.duration - body.position < 120, updatedAt: new Date().toISOString() };
       const key = continueKey(selectedProfile, body.episodeId.replace(/-(m|e\d+)$/, ""));
       const visibility = body.continueVisibility;
@@ -606,14 +656,48 @@ export function installMockApi() {
         mockScenes.set(sceneKey, { profile: selectedProfile, episode: body.episodeId, updatedAt: saved.updatedAt, position: saved.position, path: "/api/resume-scenes/" + crypto.randomUUID(), image });
       } else mockScenes.delete(sceneKey);
       progressLog.set(body.episodeId, saved);
+      viewing.save();
       return json(saved);
     }
     if (path === "/playback" && method === "POST") {
       const session = playback(body.episodeId), saved = body.location !== "source" && savedEpisode(body.episodeId);
       const token = hiddenContinue.get(continueKey(selectedProfile, session.mediaId));
-      return json({ ...session, ...(token ? { continueVisibility: { token, startPosition: session.startPosition } } : {}),
+      const watchRevision = viewing.revisions.get(body.episodeId);
+      const progress = progressLog.get(body.episodeId);
+      const startPosition = body.startPosition ?? (progress && !progress.completed
+        ? (progress.duration === session.duration ? progress.position : session.startPosition) : 0);
+      return json({ ...session, startPosition, watchRevision, ...(token ? { continueVisibility: { token, startPosition } } : {}),
         ...(saved ? { saved: true, streams: undefined, streamId: undefined } : {}),
-        subtitles: [...session.subtitles, ...(translatedTracks.get(body.episodeId) ?? [])] });
+        subtitles: [...session.subtitles, ...uploadsFor(body.episodeId, selectedProfile), ...(translatedTracks.get(body.episodeId) ?? [])] });
+    }
+    const uploadPath = /^\/episodes\/([^/]+)\/subtitles\/uploads(?:\/([^/]+))?$/.exec(path);
+    if (uploadPath || path === '/subtitles/import') {
+      if (!selectedProfile || !profiles.some(profile => profile.id === selectedProfile)) return json({ error: 'profile-required' }, 401);
+      if (method !== 'GET' && localStorage.getItem('moa.mockRole') === 'member') return json({ error: 'permission-denied' }, 403);
+      if (uploadPath) {
+        const episode = decodeURIComponent(uploadPath[1]);
+        if (method === 'GET' && !uploadPath[2]) return json(uploadsFor(episode, selectedProfile));
+        if (method === 'DELETE' && uploadPath[2]) {
+          const id = decodeURIComponent(uploadPath[2]), saved = mockUploads.get(id);
+          if (!saved || saved.profile !== selectedProfile || saved.episode !== episode) return json({ error: 'subtitle-not-found' }, 404);
+          mockUploads.delete(id);
+          return json(null, 204);
+        }
+      } else if (method === 'POST') {
+        // Native subtitle formats can be previewed directly in the development mock.
+        const ext = String(body.filename).split('.').pop()?.toLowerCase();
+        if (!['ass', 'ssa', 'vtt', 'vvt', 'srt'].includes(ext ?? '')) return json({ error: 'subtitle-format-unsupported' }, 415);
+        const format = ext === 'ass' || ext === 'ssa' ? 'ass' : 'vtt';
+        let content = new TextDecoder().decode(Uint8Array.from(atob(body.data), char => char.charCodeAt(0)));
+        if (ext === 'srt') content = 'WEBVTT\n\n' + content.replace(/(\d{2}:\d{2}:\d{2}),(\d{3})/g, '$1.$2');
+        const url = `data:${format === 'ass' ? 'text/x-ssa' : 'text/vtt'};charset=utf-8,${encodeURIComponent(content)}`;
+        const existing = uploadsFor(body.episodeId, selectedProfile).find(track => track.url === url);
+        if (existing) return json([existing]);
+        const track: SubtitleTrack = { id: `upload-${crypto.randomUUID()}`, label: body.filename, source: 'upload', format, url };
+        mockUploads.set(track.id, { track, episode: body.episodeId, profile: selectedProfile });
+        return json([track]);
+      }
+      return json({ error: 'not-found' }, 404);
     }
     const sessionFile = /^\/playback\/([^/]+)\/subtitles\/s0\.vtt$/.exec(path);
     if (sessionFile) {
@@ -752,7 +836,7 @@ export function installMockApi() {
     if (path === "/admin/downloads/batch") {
       tickDownloads();
       const mediaId = String((method === "GET" ? url.searchParams.get("mediaId") : body?.mediaId) ?? ""), rawSeason = method === "GET" ? url.searchParams.get("season") : body?.season;
-      const scope = episodesOf(mediaId).filter(episode => rawSeason === null || rawSeason === undefined || episode.season === Number(rawSeason));
+      const scope = episodesOf(mediaId, progressLog).filter(episode => rawSeason === null || rawSeason === undefined || episode.season === Number(rawSeason));
       if (!byId.has(mediaId) || byId.get(mediaId)!.type === "movie" || !scope.length) return json({ error: "not-found" }, 404);
       if (!downloadSummary().configured) return json({ error: "download-disabled" }, 503);
       const taken = new Set(downloadJobs.filter(job => !["failed", "cancelled", "interrupted"].includes(job.state)).map(job => job.episodeId));

@@ -102,6 +102,7 @@
 .continue-actions-dialog h2 { overflow-wrap: anywhere; }
 .continue-actions { display: grid; gap: var(--space-2); }
 .continue-actions .btn { justify-content: flex-start; }
+.episode-actions-label { margin-top: var(--space-2); color: var(--text-3); font-size: .84rem; font-weight: 600; }
 .landscape-meta > div { min-width: 0; }
 .landscape-meta > button { flex: none; }
 .landscape-meta .card-title { margin-top: 0; color: var(--text); }
@@ -275,6 +276,9 @@
 .searchbox input::-webkit-search-cancel-button { display: none; }
 .searchbox-clear { display: grid; place-items: center; width: 28px; height: 28px; border-radius: 50%; color: var(--text-3); }
 .searchbox-clear:hover { color: #fff; background: rgba(255, 255, 255, .1); }
+/* Shown for a one-character query, which waits for an explicit submit. */
+.searchbox-submit { flex: none; height: 26px; padding: 0 10px; border-radius: var(--radius-pill); background: rgba(255, 255, 255, .12); color: var(--text); font-size: .8rem; font-weight: 650; }
+.searchbox-submit:hover { background: rgba(255, 255, 255, .2); }
 
 .profile-menu { position: relative; }
 .profile-trigger { display: grid; place-items: center; padding: 4px; border-radius: 8px; }

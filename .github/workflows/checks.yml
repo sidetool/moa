@@ -41,7 +41,7 @@ jobs:
       - name: Metadata scheduling and automatic subtitle selection
         run: pnpm --filter @moa/server exec tsx --test test/tmdb.test.ts test/tmdb-settings.test.ts test/tmdb-scheduler.test.ts test/jimaku.test.ts ../web/tests/automatic-source.test.ts
       - name: Source playback integration
-        run: pnpm --filter @moa/server exec tsx --test test/api.test.ts test/inline-hls.test.ts test/sources.test.ts test/source-quality.test.ts test/source-identity.test.ts test/source-cache.test.ts test/catalog-discovery.test.ts test/source-addresses.test.ts test/apk-sources.test.ts test/history.test.ts test/domain.test.ts
+        run: pnpm --filter @moa/server exec tsx --test test/api.test.ts test/inline-hls.test.ts test/sources.test.ts test/source-quality.test.ts test/source-identity.test.ts test/source-cache.test.ts test/catalog-discovery.test.ts test/source-addresses.test.ts test/apk-sources.test.ts test/history.test.ts test/watch-status.test.ts test/domain.test.ts
       - name: Plugin history, discovery and people contracts
         run: |
           pnpm --filter @moa/server exec tsx --test test/history-reader.test.ts test/plugin-discovery.test.ts test/plugin-schedule.test.ts test/plugin-news-boxoffice.test.ts test/plugin-people.test.ts test/plugin-reviews.test.ts test/plugin-lookup.test.ts test/cache-tuning.test.ts test/catalog-refresh*.test.ts test/website-plugins.test.ts

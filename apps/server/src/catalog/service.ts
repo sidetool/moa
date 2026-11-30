@@ -108,7 +108,7 @@ export class Catalog {
   }
   page<T>(items: T[], page: number, size = 40): Page<T> { return { items: items.slice((page - 1) * size, page * size), page, hasNextPage: items.length > page * size, total: items.length }; }
   history(profile: string, page: number, grouped = this.db.settings(profile).groupHistory): Page<HistoryEntry> {
-    const records = this.db.all('SELECT p.*,e.media_id FROM progress p JOIN episodes e ON e.id=p.episode_id WHERE p.profile_id=? ORDER BY p.updated_at DESC,p.episode_id DESC', profile);
+    const records = this.db.all('SELECT p.*,e.media_id FROM progress p JOIN episodes e ON e.id=p.episode_id WHERE p.profile_id=? ORDER BY p.updated_at DESC,e.season DESC,e.number DESC,p.episode_id DESC', profile);
     const visible = new Set(this.kids.filter(records.map(p => ({ id: p.media_id })), profile).map(p => p.id));
     const counts = new Map<string, number>();
     const filtered = records.filter(p => visible.has(p.media_id)).filter(p => {

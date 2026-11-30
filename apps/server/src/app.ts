@@ -146,7 +146,8 @@ export async function buildApp(overrides: Partial<Config> = {}, logger = true, s
     if (admin && req.moaAccount.role !== 'admin') throw new ApiFailure(403, 'admin-required');
     const permission = req.method !== 'DELETE' && (route.startsWith('/api/playback') || route === '/api/episodes/:id/subtitles/preference') ? 'video.watch'
       : req.method === 'POST' && (route.endsWith('/translate') || route === '/api/translations/:id/priority') ? 'subtitles.translate'
-      : req.method === 'POST' && (route === '/api/subtitles/import' || route === '/api/episodes/:id/subtitles/online') ? 'subtitles.add' : null;
+      : (req.method === 'POST' && (route === '/api/subtitles/import' || route === '/api/episodes/:id/subtitles/online')) ||
+        (req.method === 'DELETE' && route === '/api/episodes/:id/subtitles/uploads/:trackId') ? 'subtitles.add' : null;
     if (permission && !req.moaAccount.permissions.includes(permission)) throw new ApiFailure(403, 'permission-denied');
     const sessionAsset = ['GET','HEAD'].includes(req.method) && /^\/api\/playback\/[^/]+\//.test(url);
     const scoped = !(/^\/api\/(me$|profiles(?:\/|$)|admin\/|images\/)/.test(url)) && !sessionAsset;
@@ -183,7 +184,7 @@ export async function buildApp(overrides: Partial<Config> = {}, logger = true, s
   registerCatalogRoutes(app, { db, catalog, groups, tmdb, sources, franchises, youtube, pins });
   registerLibraryRoutes(app, { db, cfg, library, playback });
   registerPlaybackRoutes(app, { db, catalog, sources, playback, remotePlayback, downloads, subtitleLibrary, online, translations, casting, enrichment, generalMarkers });
-  registerSubtitleRoutes(app, { subtitleLibrary, online, playback });
+  registerSubtitleRoutes(app, { subtitleLibrary, online, playback, remotePlayback });
   registerDownloadRoutes(app, { downloads });
   let web = false;
   try { await access(path.join(cfg.webDir, 'index.html')); web = true; } catch {}

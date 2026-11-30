@@ -63,6 +63,8 @@
 .episode-order-actions:empty { display: none; }
 .episode-jump input { width: 104px; height: 38px; padding: 0 12px; border: 1px solid var(--hairline-strong); border-radius: var(--radius-s); background: var(--surface-1); font-size: .9rem; }
 .episode-jump input:focus { outline: none; border-color: rgba(255, 255, 255, .5); }
+.episode-jump input[aria-invalid="true"] { border-color: var(--warning); }
+.episode-jump-note { margin: -2px 0 10px; color: var(--text-2); font-size: .86rem; text-align: right; }
 .range-tabs { display: flex; gap: 6px; overflow-x: auto; margin: 4px 0 10px; padding-bottom: 2px; }
 .range-tabs .chip { border-color: var(--hairline-strong); background: none; font-variant-numeric: tabular-nums; }
 .range-tabs .chip.is-active { background: #fff; border-color: #fff; color: #0b0b0d; }
@@ -965,9 +967,13 @@ p.remote-status-body { display: flex; align-items: center; gap: 10px; }
 .recommend-hidden.is-failed .recommend-hidden-body b { color: var(--warning); }
 
 /* ---------- Server saves ---------- */
-.episode-list li.has-save { position: relative; }
-.episode-list li.has-save > .episode { padding-right: 56px; }
-.episode-save { position: absolute; top: 50%; right: 6px; transform: translateY(-50%); width: 44px; height: 44px; color: var(--text-2); }
+/* The row's trailing buttons (save, 더 보기) sit together outside the episode link. */
+.episode-list li.has-tail { position: relative; }
+.episode-list li.has-tail > .episode { padding-right: 56px; }
+.episode-list li.has-two > .episode { padding-right: 100px; }
+.episode-tail { position: absolute; top: 50%; right: 6px; display: flex; align-items: center; transform: translateY(-50%); }
+.episode-save, .episode-more { width: 44px; height: 44px; color: var(--text-2); }
+.episode-more:hover { color: var(--text); }
 .episode-save:hover { color: var(--text); }
 .episode-save.is-pending, .episode-save.is-resolving, .episode-save.is-finalizing, .episode-save.is-downloading { color: var(--text-2); }
 .episode-save.is-queued { color: var(--text-2); }
@@ -1031,8 +1037,9 @@ p.remote-status-body { display: flex; align-items: center; gap: 10px; }
 .pf-location b { display: block; font-size: .97rem; }
 .pf-location small { color: var(--text-3); font-size: .84rem; line-height: 1.45; }
 @media (max-width: 760px) {
-  .episode-list li.has-save > .episode { padding-right: 44px; }
-  .episode-save { right: -6px; }
+  .episode-list li.has-tail > .episode { padding-right: 44px; }
+  .episode-list li.has-two > .episode { padding-right: 88px; }
+  .episode-tail { right: -6px; }
   .download-quota { flex-wrap: wrap; }
 }
 

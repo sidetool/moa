@@ -9,6 +9,11 @@
 .opt.is-active { color: #fff; font-weight: 700; }
 .opt.is-active .opt-check { visibility: visible; }
 .opt-action { color: #fff; font-weight: 600; }
+/* An uploaded subtitle keeps its own delete button beside the choice. */
+.opt-row { display: flex; align-items: center; gap: 2px; }
+.opt-row > .opt { flex: 1; min-width: 0; }
+.opt-delete { flex: none; width: 40px; height: 40px; color: var(--text-3); }
+.opt-delete:hover { color: var(--text); }
 .opt-action svg { color: var(--accent-strong); }
 .pf-row { display: grid; grid-template-columns: 52px minmax(0, 1fr); align-items: center; gap: 12px; }
 .pf-block { display: grid; gap: 10px; }

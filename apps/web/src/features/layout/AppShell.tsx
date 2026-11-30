@@ -9,7 +9,7 @@ import { shortsAvailable } from "../../api/shorts";
 import { logout } from "../../pages/AccountsPage";
 import { currentProfileId, setCurrentProfileId } from "../../lib/api";
 import { PROFILE_COLOR, cx } from "../../lib/format";
-import { settledQuery, useSettledQuery } from "../../lib/search-input";
+import { settledQuery, useSearchSubmit, useSettledQuery } from "../../lib/search-input";
 import { PluginScripts, PluginShortcuts } from '../plugins/WebsitePlugins';
 import { AvatarArt, avatarSpec } from "../../components/avatars";
 import { UpdateNotice } from './UpdateNotice';
@@ -65,6 +65,7 @@ function SearchBox({ onClose }: { onClose?: () => void }) {
   // Follow the URL when the query changes elsewhere (the search page box, Back), so this box never commits a stale value.
   useEffect(() => { setValue(current => settledQuery(current) === committed ? current : committed); }, [committed]); // eslint-disable-line react-hooks/exhaustive-deps
   useSettledQuery(value, committed, go);
+  const search = useSearchSubmit(value, committed, go);
 
   return (
     <div className="searchbox">
@@ -76,11 +77,15 @@ function SearchBox({ onClose }: { onClose?: () => void }) {
         placeholder="제목, 장르 검색"
         aria-label="검색"
         onChange={event => update(event.target.value)}
+        onCompositionStart={search.onCompositionStart}
+        onCompositionEnd={search.onCompositionEnd}
         onKeyDown={event => {
           if (event.key === "Escape") onClose?.();
-          if (event.key === "Enter") { const query = settledQuery(event.currentTarget.value); if (query !== committed) go(query); }
+          search.onEnter(event);
         }}
       />
+      {/* One character never searches on its own; offer the same submit Enter gives. */}
+      {search.oneLetter && <button type="button" className="searchbox-submit" aria-label={`‘${search.oneLetter}’ 검색`} onClick={() => { search.submitOneLetter(); input.current?.focus(); }}>검색</button>}
       {value && <button className="searchbox-clear" aria-label="지우기" onClick={() => { setValue(""); go(""); input.current?.focus(); }}><X size={16} /></button>}
     </div>
   );

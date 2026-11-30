@@ -173,7 +173,7 @@ try {
 
   // Two changes to the same field. The earlier failure cannot reset the later choice or offer a stale retry.
   const older = hold('preferredQuality');
-  const quality = page.getByRole('combobox', { name: 'preferredQuality' });
+  const quality = page.getByRole('combobox', { name: '기본 화질' });
   await quality.click();
   await page.getByRole('option', { name: '720p' }).click();
   await quality.click();

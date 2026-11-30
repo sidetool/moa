@@ -217,6 +217,7 @@ export interface SearchGroup { provider: ProviderRef; items: (MediaCard & { genr
 // GET    /api/history?page=&groupHistory= -> Page<HistoryEntry> (omit groupHistory to use the profile setting)
 // DELETE /api/history/media/:mediaId -> 204 (current profile, whole title)
 // DELETE /api/history/:episodeId       -> 204
+// PUT    /api/media/:id/watch-status   WatchStatusUpdate -> 204
 // POST   /api/progress                 ProgressUpdate -> EpisodeProgress
 //   Marks completed when position >= 90% of duration or < 120s remain.
 
@@ -227,7 +228,14 @@ export interface ResumeSceneUpload {
   /** JPEG data URL, up to MAX_RESUME_SCENE_LENGTH characters and 320×180 pixels. */
   image: string;
 }
+export type WatchStatusUpdate =
+  | { scope: 'episode'; episodeId: string; watched: boolean }
+  | { scope: 'season'; season: number; watched?: true; throughEpisodeId?: string }
+  | { scope: 'season'; season: number; watched: false; throughEpisodeId?: never };
+
 export interface ProgressUpdate {
+  /** Echo the revision from the start of this viewing, including on a final save. */
+  watchRevision?: string;
   episodeId: string;
   position: number;
   duration: number;
@@ -352,7 +360,8 @@ export interface OnlineSubtitleSearch {
 }
 // GET    /api/episodes/:id/subtitles/online          -> OnlineSubtitleSearch   (may take up to ~12s)
 // POST   /api/episodes/:id/subtitles/online          { searchId, candidateId } -> SubtitleTrack (saved; included in later sessions)
-// DELETE /api/episodes/:id/subtitles/:subtitleId     -> 204
+// DELETE /api/episodes/:id/subtitles/:subtitleId     -> 204 (admin, online subtitle)
+// DELETE /api/episodes/:id/subtitles/uploads/:trackId -> 204 (profile-owned upload, SubtitleTrack.id)
 
 export interface AudioTrack { id: string; label: string; lang?: string; default?: boolean }
 
@@ -367,6 +376,8 @@ export function preferredResolutionIndex(heights: readonly (number | undefined)[
 }
 
 export interface PlaybackSession {
+  /** Present after a manual edit of this episode on this profile. */
+  watchRevision?: string;
   /** When true, the progress endpoint accepts an optional ResumeSceneUpload from this session. */
   supportsResumeScenes?: boolean;
   /** Echo on progress saves from a session opened after this edition was hidden from Continue. */

@@ -16,7 +16,7 @@ import { Artwork } from "../components/Artwork";
 import { Button, ConfirmDialog, EmptyState, ProgressBar, ScrollLoader, Skeleton, Toggle, Select } from "../components/ui";
 import { api, currentProfileId, setCurrentProfileId } from "../lib/api";
 import { clock } from "../lib/format";
-import { settledQuery, useSettledQuery } from "../lib/search-input";
+import { settledQuery, useSearchSubmit, useSettledQuery } from "../lib/search-input";
 
 function GridSkeleton({ count = 12 }: { count?: number }) {
   return <div className="grid" aria-hidden="true">{Array.from({ length: count }, (_, i) => <div key={i} className="card poster-card"><Skeleton className="art art-poster" /><Skeleton className="sk-text" style={{ width: "70%", marginTop: 10 }} /></div>)}</div>;
@@ -35,6 +35,7 @@ export function SearchPage() {
   useEffect(() => { setValue(value => settledQuery(value) === q ? value : q); }, [q]);
   const commit = (query: string) => setParams(query ? { q: query } : {}, { replace: true });
   useSettledQuery(value, q, commit);
+  const search = useSearchSubmit(value, q, commit);
 
   const groups = result.data?.groups.filter(group => group.items.length || group.error) ?? [];
   const failures = [];
@@ -50,7 +51,8 @@ export function SearchPage() {
       <div className="searchbox searchbox-page">
         <SearchIcon size={20} aria-hidden="true" />
         <input ref={input} type="search" value={value} placeholder="제목, 장르 검색" aria-label="검색" onChange={event => setValue(event.target.value)}
-          onKeyDown={event => { if (event.key === "Enter") { const query = settledQuery(event.currentTarget.value); if (query !== q) commit(query); } }} />
+          onCompositionStart={search.onCompositionStart} onCompositionEnd={search.onCompositionEnd} onKeyDown={search.onEnter} />
+        {search.oneLetter && <button type="button" className="searchbox-submit" aria-label={`‘${search.oneLetter}’ 검색`} onClick={() => { search.submitOneLetter(); input.current?.focus(); }}>검색</button>}
         {value && <button className="searchbox-clear" aria-label="지우기" onClick={() => { setValue(""); commit(""); input.current?.focus(); }}><X size={18} /></button>}
       </div>
       {!q && <EmptyState icon={<SearchIcon size={40} />} title="무엇을 볼까요?" body="내 라이브러리와 설치된 소스에서 한 번에 찾습니다." />}

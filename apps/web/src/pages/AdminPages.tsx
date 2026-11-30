@@ -278,8 +278,9 @@ function ProfileSettingsPage() {
   const row = (title: string, desc: string, control: React.ReactNode, field?: string) => (
     <><div className="setting"><div><b>{title}</b><small>{desc}</small></div>{control}</div>{field && feedback(field)}</>
   );
-  const select = <K extends keyof Settings>(key: K, options: Array<[Settings[K], string]>) => (
-    <Select className="setting-select" aria-label={String(key)} value={String(s[key])} onChange={value => void save({ [key]: (typeof s[key] === "number" ? Number(value) : value) } as Partial<Settings>)} options={options.map(([value, label]) => ({ value: String(value), label }))} />
+  // Named after the visible row title, so screen readers announce Korean rather than the setting key.
+  const select = <K extends keyof Settings>(key: K, label: string, options: Array<[Settings[K], string]>) => (
+    <Select className="setting-select" aria-label={label} value={String(s[key])} onChange={value => void save({ [key]: (typeof s[key] === "number" ? Number(value) : value) } as Partial<Settings>)} options={options.map(([value, label]) => ({ value: String(value), label }))} />
   );
   return (
     <div className={cx("page-pad narrow settings-page", chosen ? "is-detail" : "is-index")}>
@@ -306,10 +307,10 @@ function ProfileSettingsPage() {
         <h2>모든 기기</h2>
         <div className="settings-card">
           {row("다음 화 자동 재생", "에피소드가 끝나면 다음 화를 이어서 재생합니다.", <Toggle label="다음 화 자동 재생" checked={s.autoplayNext} onChange={value => void save({ autoplayNext: value })} />, "autoplayNext")}
-          {s.autoplayNext && row("자동 재생 대기 시간", "다음 화 카드가 나온 뒤 재생까지 기다리는 시간", select("autoplayDelay", [[3, "3초"], [5, "5초"], [10, "10초"], [15, "15초"]]), "autoplayDelay")}
+          {s.autoplayNext && row("자동 재생 대기 시간", "다음 화 카드가 나온 뒤 재생까지 기다리는 시간", select("autoplayDelay", "자동 재생 대기 시간", [[3, "3초"], [5, "5초"], [10, "10초"], [15, "15초"]]), "autoplayDelay")}
           {row("시청 기록 작품별로 보기", "시청 기록에서 작품마다 가장 최근 회차만 보여줘요. 끄면 회차별로 모두 보여줘요.", <Toggle label="시청 기록 작품별로 보기" checked={s.groupHistory} onChange={value => void save({ groupHistory: value })} />, "groupHistory")}
           {row("영화·드라마 구간 건너뛰기", "외부 구간 정보가 있는 영화·드라마에서 오프닝·크레딧 건너뛰기 버튼을 보여줘요. 작품 정보만 조회하며 애니 구간은 이 설정과 관계없이 그대로예요.", <Toggle label="영화·드라마 구간 건너뛰기" checked={s.generalSkipEnabled !== false} onChange={value => void save({ generalSkipEnabled: value })} />, "generalSkipEnabled")}
-          {row("기본 화질", "여러 화질을 제공하는 영상은 이 화질 이하에서 가장 높은 화질로 시작해요. 재생 중에도 바꿀 수 있어요.", select("preferredQuality", [["auto", "자동"], ["1080", "1080p"], ["720", "720p"], ["480", "480p"]]), "preferredQuality")}
+          {row("기본 화질", "여러 화질을 제공하는 영상은 이 화질 이하에서 가장 높은 화질로 시작해요. 재생 중에도 바꿀 수 있어요.", select("preferredQuality", "기본 화질", [["auto", "자동"], ["1080", "1080p"], ["720", "720p"], ["480", "480p"]]), "preferredQuality")}
           {row("하드웨어 변환", "브라우저가 재생할 수 없는 영상을 서버 GPU로 변환합니다.", <Toggle label="하드웨어 변환" checked={s.hardwareTranscoding} onChange={value => void save({ hardwareTranscoding: value })} />, "hardwareTranscoding")}
           <PlaybackAdvancedSettings settings={s} />
         </div>
@@ -329,7 +330,7 @@ function ProfileSettingsPage() {
       {category === "subtitles" && <section className="settings-group">
         <h2>언어와 자동 찾기</h2>
         <div className="settings-card">
-          {row("기본 자막 언어", "여러 자막이 있으면 이 언어를 먼저 고릅니다.", select("defaultSubtitleLang", [["ko", "한국어"], ["en", "영어"], ["ja", "일본어"], ["off", "끄기"]]), "defaultSubtitleLang")}
+          {row("기본 자막 언어", "여러 자막이 있으면 이 언어를 먼저 고릅니다.", select("defaultSubtitleLang", "기본 자막 언어", [["ko", "한국어"], ["en", "영어"], ["ja", "일본어"], ["off", "끄기"]]), "defaultSubtitleLang")}
           {row("한국어 자막 자동 찾기", "애니에 한국어 자막이 없으면 애니시아·자막 블로그에서 찾아 적용합니다.", <Toggle label="한국어 자막 자동 찾기" checked={s.autoFetchSubtitles} onChange={value => void save({ autoFetchSubtitles: value })} />, "autoFetchSubtitles")}
           {translation && <TranslationModeRow mode={translationModeOf(s)} available={translation.configured && translation.enabled} korean={s.defaultSubtitleLang === "ko"} onChange={translationMode => void save({ translationMode })} />}{feedback("translationMode")}
           <SubtitleAdvancedSettings settings={s} admin={false} save={patch => void save(patch, "subtitle-advanced")} />{feedback("subtitle-advanced")}

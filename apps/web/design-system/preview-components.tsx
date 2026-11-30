@@ -277,3 +277,22 @@ export function CatalogRefreshPattern() {
 export function TitleOverviewPreview() {
   return <TitleOverview text="오래전 문을 닫은 극장이 헐리기 전날, 영사 기사가 마지막 상영을 준비한다. 창고에서 발견한 필름에는 마을 사람들이 어릴 때 함께 만든 영화가 담겨 있다. 소식을 듣고 하나둘 극장으로 돌아온 이들은 사라진 마지막 장면을 저마다 다르게 기억한다. 첫 장면이 스크린에 비치자, 그날 카메라를 들고 있던 아이가 누구였는지 비로소 알게 된다." />;
 }
+
+/** Watched marks menu for a partly watched season, the missing-episode note and the one-letter search submit. */
+export function EpisodeMarksPreview() {
+  return <div className="preview-stack">
+    <div className="confirm-dialog continue-actions-dialog preview-inline-dialog">
+      <header className="sheet-head"><h2>5화 · 무대 뒤에서</h2></header>
+      <div className="confirm-dialog-body continue-actions">
+        <Button>본 회차로 표시</Button>
+        <Button>여기까지 봤어요</Button>
+        <p className="episode-actions-label">시즌 2 전체</p>
+        <Button>모두 본 회차로 표시</Button>
+        <Button>모두 안 본 회차로 표시</Button>
+      </div>
+      <footer className="sheet-foot"><Button>닫기</Button></footer>
+    </div>
+    <p className="episode-jump-note">999화는 없어요 · 1–128화</p>
+    <div className="searchbox"><input aria-label="검색" defaultValue="가" readOnly /><button type="button" className="searchbox-submit" aria-label="‘가’ 검색">검색</button></div>
+  </div>;
+}

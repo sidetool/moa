@@ -20,6 +20,10 @@ export class Store {
       CREATE TABLE IF NOT EXISTS episodes(id TEXT PRIMARY KEY,media_id TEXT NOT NULL REFERENCES media(id) ON DELETE CASCADE,season INTEGER NOT NULL,number INTEGER NOT NULL,title TEXT NOT NULL,duration REAL NOT NULL,thumb TEXT);
       CREATE TABLE IF NOT EXISTS files(episode_id TEXT PRIMARY KEY REFERENCES episodes(id) ON DELETE CASCADE,path TEXT UNIQUE NOT NULL,size INTEGER NOT NULL,mtime REAL NOT NULL,fingerprint TEXT NOT NULL,probe TEXT NOT NULL,subtitles TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS progress(profile_id TEXT REFERENCES profiles(id) ON DELETE CASCADE,episode_id TEXT REFERENCES episodes(id) ON DELETE CASCADE,position REAL NOT NULL,duration REAL NOT NULL,completed INTEGER NOT NULL,updated_at TEXT NOT NULL,PRIMARY KEY(profile_id,episode_id));
+      CREATE TABLE IF NOT EXISTS watch_status_revisions(
+        profile_id TEXT NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
+        episode_id TEXT NOT NULL REFERENCES episodes(id) ON DELETE CASCADE,
+        revision TEXT NOT NULL,PRIMARY KEY(profile_id,episode_id));
       CREATE TABLE IF NOT EXISTS resume_scenes(
         id TEXT PRIMARY KEY,profile_id TEXT NOT NULL,episode_id TEXT NOT NULL,media_id TEXT NOT NULL,
         updated_at TEXT NOT NULL,second INTEGER NOT NULL,jpeg BLOB,UNIQUE(profile_id,episode_id),
