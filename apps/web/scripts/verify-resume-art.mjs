@@ -175,8 +175,23 @@ try {
   // A newly opened/replaced stream can start after its fractional-second boundary.
   const playAcrossSecond = async () => {
     await page.bringToFront();
-    const boundary = await page.locator('.player-video').evaluate(video => Math.floor(video.currentTime) + 1);
-    await page.waitForFunction(second => document.querySelector('.player-video').currentTime >= second + .15, boundary);
+    // The playback clock can cross the boundary before the browser presents that frame.
+    await page.locator('.player-video').evaluate(video => new Promise((resolve, reject) => {
+      const boundary = Math.floor(video.currentTime) + 1;
+      const timeout = setTimeout(() => {
+        video.cancelVideoFrameCallback(callback);
+        reject(new Error('No presented frame after the next whole second'));
+      }, 10000);
+      const presented = (_now, frame) => {
+        if (video.seeking || frame.mediaTime < boundary + .25) {
+          callback = video.requestVideoFrameCallback(presented);
+          return;
+        }
+        clearTimeout(timeout);
+        resolve();
+      };
+      let callback = video.requestVideoFrameCallback(presented);
+    }));
   };
   for (const mode of ['playing', 'paused', 'resumed']) {
     const opening = opened();
@@ -198,7 +213,7 @@ try {
       assert.notEqual(switched.startPosition, initialVisibility.startPosition);
       await page.waitForFunction(start => { const v = document.querySelector('.player-video'); return v && !v.paused && !v.seeking && v.currentTime >= start; }, switched.startPosition);
     }
-    if (mode === 'playing') await playAcrossSecond();
+    if (mode === 'playing' || (mode === 'paused' && process.env.MOA_TEST_VIDEO)) await playAcrossSecond();
     if (mode === 'paused' && !process.env.MOA_TEST_VIDEO) {
       // Cross 30 naturally, then pin a deterministic save after the mid-second cut.
       await page.locator('.player-video').evaluate(async video => {
@@ -230,13 +245,12 @@ try {
       });
       assert.ok(red > 200 && blue < 50, 'resumed playback opens on the same red frame as the card');
     }
-    let pausedAt;
     if (mode !== 'playing') {
-      pausedAt = await page.locator('.player-video').evaluate(video => { video.pause(); return video.currentTime; });
+      await page.locator('.player-video').evaluate(video => video.pause());
     }
     if (mode === 'resumed') {
       await page.locator('.player-video').evaluate(video => video.play());
-      await page.waitForFunction(at => document.querySelector('.player-video').currentTime >= Math.floor(at) + 1.3, pausedAt);
+      await playAcrossSecond();
     }
     const finalSave = page.waitForResponse(response => isExitSave(response.request()));
     await page.getByRole('button', { name: '뒤로', exact: true }).click({ force: true });
