@@ -34,12 +34,18 @@ test('source mapping, serial preference state, stable episode IDs, isolated prog
     source.saveNetwork('',1);
     const [a,b] = await Promise.all([source.browse('source','p1'),source.browse('source','p2')]);
     assert.equal(maxActive,1); assert.equal(calls,1); assert.equal(a.items[0].id,b.items[0].id);
+    assert.equal(a.items[0].episodePreview, undefined);
     const mid = a.items[0].id;
     await source.detail(mid); const detail = catalog.detail(mid,'p1');
     assert.equal(detail.provider.id,'source'); assert.match(detail.poster!, /^\/api\/images\/source-/);
     assert.deepEqual(detail.seasons[0].episodes.map(e => e.number),[1,3]);
     const eid = detail.playTarget!.episodeId;
     db.run('INSERT INTO progress VALUES(?,?,?,?,?,?)','p1',eid,200,1200,0,'2026');
+    const beforePreview = calls;
+    const preview = (await source.browse('source','p1')).items[0].episodePreview!;
+    assert.deepEqual(preview.playTarget, catalog.detail(mid, 'p1').playTarget);
+    assert.deepEqual(preview.episodes.map(e => e.number), [1,3]);
+    assert.equal(calls, beforePreview);
     assert.equal(catalog.detail(mid,'p1').playTarget?.position,200); assert.equal(catalog.detail(mid,'p2').playTarget?.position,0);
     source.invalidate('source'); await source.detail(mid);
     assert.equal(catalog.detail(mid,'p1').playTarget?.episodeId,eid);
@@ -50,6 +56,7 @@ test('source mapping, serial preference state, stable episode IDs, isolated prog
     const visits = JSON.parse(db.get('SELECT preferences FROM source_entries')!.preferences).visits;
     assert.ok(visits >= 5);
     source.configure('source',{enabled:false}); await assert.rejects(source.browse('source','p1'));
+    assert.equal(catalog.cardsById([mid], 'p1')[0].episodePreview, undefined);
   } finally { await source.close(); db.close(); await rm(temp,{recursive:true,force:true}); }
 });
 

@@ -36,7 +36,7 @@ export function registerCatalogRoutes(app: FastifyInstance, { db, catalog, group
       await tmdb.ensure(visible, cold ? 1500 : 0, cold ? 'foreground' : 'background');
       if (cold) { pins.assertOwner(profile(req),req); home = homeForProfile(); }
     }
-    return {...home, refreshing:visible.some(id=>tmdb.detailRefreshing(id)), rows:home.rows.map(row=>row.kind === 'watchlist' && query(req).titleGrouping !== 'false' ? {...row,items:groups.saved(profile(req),row.items.map(c=>c.id))} : row)};
+    return {...home, refreshing:visible.some(id=>tmdb.detailRefreshing(id)), rows:home.rows.map(row=>row.kind === 'watchlist' && query(req).titleGrouping !== 'false' ? {...row,items:groups.saved(profile(req),row.items.map(c=>c.id),1)} : row)};
   });
   app.put('/api/home/continue/:mediaId/hidden', { schema: { params: idParams('mediaId'), querystring: object({ groupId: string, resumeMediaId: string }) } }, async req => {
     const id = params(req).mediaId, viewer = profile(req);

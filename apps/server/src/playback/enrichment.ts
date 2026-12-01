@@ -12,9 +12,15 @@ import { OnlineSubtitles, sqliteCache } from '../subtitles/online.js';
 export function seasonRevision(files: Record<string, any>[]) {
   return hash(JSON.stringify([ANALYSIS_VERSION, files.map(f => [f.episode_id, f.path, f.size, f.mtime])]));
 }
+export interface MarkerFile { path: string; size: number; mtime: number }
 export function validMarkers(row: Record<string, any> | undefined, file: Record<string, any>): SkipMarkers | null {
   if (!row || row.file_path !== file.path || row.file_size !== file.size || row.file_mtime !== file.mtime) return null;
   try { return JSON.parse(row.markers); } catch { return null; }
+}
+function publicMarkers(markers: SkipMarkers | null): PlaybackSession['markers'] | null {
+  if (!markers) return null;
+  const { confidence, ...result } = markers;
+  return result;
 }
 export interface EnrichmentOptions {
   analyze?: (episodes: LocalEpisode[], signal: AbortSignal, progress: (value: any) => void) => Promise<SeasonAnalysis>;
@@ -29,7 +35,6 @@ export class Enrichment {
   private titleAgain = false;
   private api: NonNullable<EnrichmentOptions['aniSkip']>;
   private apiRequests = new Map<string, Promise<SkipMarkers | null>>();
-  private apiActive = 0;
   constructor(private db: Store, private cfg: Config, private online: OnlineSubtitles, private log: (value: Record<string, unknown>) => void, private options: EnrichmentOptions = {}) {
     this.api = options.aniSkip ?? new AniSkipClient({ cache: sqliteCache(db), timeoutMs: 3500 });
     db.run("UPDATE skip_analysis_jobs SET status='queued' WHERE status IN ('running','cancelled')");
@@ -153,32 +158,45 @@ export class Enrichment {
     return task;
   }
   private remoteRequests = new Map<string, ReturnType<Enrichment['remoteMarkers']>>();
-  async markers(episodeId: string): Promise<PlaybackSession['markers']> {
-    const file = this.db.get('SELECT f.*,e.media_id,e.season,e.number,e.duration,m.title,m.type FROM files f JOIN episodes e ON e.id=f.episode_id JOIN media m ON m.id=e.media_id WHERE e.id=?', episodeId);
-    if (!file || file.type === 'movie') return undefined;
-    const rows = this.db.all('SELECT * FROM episode_skip_markers WHERE episode_id=?', episodeId);
-    const manual = validMarkers(rows.find(r => r.source === 'manual'), file), fingerprint = validMarkers(rows.find(r => r.source === 'fingerprint'), file);
-    let online: SkipMarkers | null = null;
-    if ((!manual?.introEnd && !fingerprint?.introEnd) || (!manual?.creditsEnd && !fingerprint?.creditsEnd)) {
-      const key = hash(`${episodeId}:${file.path}:${file.size}:${file.mtime}`);
-      let task = this.apiRequests.get(key);
-      if (!task && this.apiActive < 2 && !this.closed) {
-        this.apiActive++;
-        task = this.api.lookup({ title: file.title, season: file.season, aliases: [this.db.displayTitle(file.media_id, file.title, file.season)], format: 'TV', episodeNumber: file.number, episodeLength: file.duration }, AbortSignal.any([this.controller.signal, AbortSignal.timeout(6000)])).then(result => {
-          if (!this.closed && this.db.get('SELECT episode_id FROM files WHERE episode_id=? AND path=? AND size=? AND mtime=?', episodeId, file.path, file.size, file.mtime)) {
-            this.save(episodeId, 'aniskip', result.markers, file);
-            if (result.match) void sqliteCache(this.db).set(`anime-match:${file.media_id}:${file.season}`, { value: result.match, expiresAt: Date.now() + 30 * 86400_000 });
-          }
-          return result.markers;
-        }).catch(error => { this.log({ event: 'aniskip-error', error: String(error) }); return null; }).finally(() => { this.apiActive--; this.apiRequests.delete(key); });
-        this.apiRequests.set(key, task);
-      }
-      online = task ? await task : validMarkers(rows.find(r => r.source === 'aniskip'), file);
+  private fileMarkers(episodeId: string, file: MarkerFile): SkipMarkers | null {
+    const rows = this.db.all(`SELECT s.* FROM episode_skip_markers s JOIN files f ON f.episode_id=s.episode_id
+      AND f.path=s.file_path AND f.size=s.file_size AND f.mtime=s.file_mtime
+      WHERE s.episode_id=? AND s.source IN ('manual','fingerprint') AND f.path=? AND f.size=? AND f.mtime=?`,
+      episodeId, file.path, file.size, file.mtime);
+    return mergeMarkers(...rows.map(row => validMarkers(row, file)));
+  }
+  initialMarkers(episodeId: string, file: MarkerFile) {
+    return publicMarkers(this.fileMarkers(episodeId, file));
+  }
+  async markers(episodeId: string, file: MarkerFile, duration: number, general?: () => Promise<SkipMarkers | null>) {
+    const current = () => this.db.get(`SELECT e.media_id,e.season,e.number,m.title
+      FROM files f JOIN episodes e ON e.id=f.episode_id JOIN media m ON m.id=e.media_id
+      WHERE e.id=? AND f.path=? AND f.size=? AND f.mtime=?`, episodeId, file.path, file.size, file.mtime);
+    const episode = current();
+    if (!episode) return null;
+    const local = this.fileMarkers(episodeId, file);
+    if (local?.introEnd !== undefined && local.creditsStart !== undefined) return publicMarkers(local);
+
+    const key = hash(JSON.stringify([episodeId, file.path, file.size, file.mtime, duration]));
+    let task = this.apiRequests.get(key);
+    if (!task && this.apiRequests.size < 2 && !this.closed) {
+      const aliases = [this.db.displayTitle(episode.media_id, episode.title, episode.season)];
+      task = this.api.lookup({ title: episode.title, season: episode.season, aliases, format: 'TV', episodeNumber: episode.number, episodeLength: duration },
+        AbortSignal.any([this.controller.signal, AbortSignal.timeout(6000)])).then(result => {
+        if (!this.closed && current()) {
+          this.save(episodeId, 'aniskip', result.markers, file);
+          if (result.match) void sqliteCache(this.db).set(`anime-match:${episode.media_id}:${episode.season}`, { value: result.match, expiresAt: Date.now() + 30 * 86400_000 });
+        }
+        return result.markers;
+      }).catch(error => { this.log({ event: 'aniskip-error', error: String(error) }); return null; }).finally(() => this.apiRequests.delete(key));
+      this.apiRequests.set(key, task);
     }
-    const chosen = mergeMarkers(manual, fingerprint, online);
-    if (!chosen) return undefined;
-    const { introStart, introEnd, creditsStart, creditsEnd, source } = chosen;
-    return { ...(introStart === undefined ? {} : { introStart, introEnd }), ...(creditsStart === undefined ? {} : { creditsStart, creditsEnd }), source };
+    const online = task ? await task : validMarkers(this.db.get("SELECT * FROM episode_skip_markers WHERE episode_id=? AND source='aniskip'", episodeId), file);
+    if (!current()) return null;
+    const chosen = mergeMarkers(this.fileMarkers(episodeId, file), online);
+    if (!general || (chosen?.introEnd !== undefined && chosen.creditsStart !== undefined)) return publicMarkers(chosen);
+    const supplemental = await general();
+    return current() ? publicMarkers(mergeMarkers(this.fileMarkers(episodeId, file), online, supplemental)) : null;
   }
   async close() {
     this.closed = true; this.controller.abort(); this.active?.controller.abort();

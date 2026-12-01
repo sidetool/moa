@@ -90,6 +90,8 @@ export interface MediaCard {
   provider: ProviderRef;
   /** Number of episodes for series/anime. */
   episodeCount?: number;
+  /** Stored episodes near the play target for the linked detail edition. */
+  episodePreview?: { season: number; episodes: Episode[]; playTarget: MediaDetail["playTarget"] };
   /** Available episodes after the latest watched episode, never premiere schedules. */
   unseenEpisodeCount?: number;
   /** Last observed source episode-list change, independent of metadata refresh. */

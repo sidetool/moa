@@ -31,10 +31,7 @@ export function registerSourceRoutes(app: FastifyInstance, { db, cfg, sources, o
     pins.assertOwner(profileId,req);
     sources.row(sourceId);
     return { ...result, refreshing,
-      items: catalog.kids.filter(page.items, profileId).flatMap(card => {
-        const row = db.get('SELECT * FROM media WHERE id=?', card.id);
-        return row ? [catalog.card(row, profileId)] : [];
-      }) };
+      items: catalog.cardsById(ids, profileId) };
   };
   app.get('/api/admin/apk/status', async (_req, reply) => reply.header('Cache-Control', 'private, no-store').send(await sources.apk.status()));
   app.get('/api/admin/cache-stats', async (_req,reply) => reply.header('Cache-Control','private, no-store').send(sources.stats.snapshot()));

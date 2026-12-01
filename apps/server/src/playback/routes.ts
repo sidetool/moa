@@ -12,7 +12,7 @@ import type { OnlineSubtitles } from '../subtitles/online.js';
 import type { Translations } from '../translation/service.js';
 import { ApiFailure, safePath } from '../util.js';
 import type { Casting } from './casting.js';
-import type { Enrichment } from './enrichment.js';
+import type { Enrichment, MarkerFile } from './enrichment.js';
 import type { GeneralMarkers } from './general-markers.js';
 import type { RemotePlayback } from './remote.js';
 import type { Playback } from './service.js';
@@ -26,9 +26,24 @@ export function registerPlaybackRoutes(app: FastifyInstance, { db, pins, catalog
     if(!episode)throw new ApiFailure(404,'episode-not-found');
     catalog.kids.assert(episode.media_id,profile(req));
     const {duration,sessionId}=req.query as {duration:number;sessionId?:string};
-    if(sessionId){
-      const s=remotePlayback.sessions.has(sessionId)?remotePlayback.get(sessionId,profile(req)):playback.get(sessionId,profile(req));
-      if(s.response.episodeId!==params(req).id||s.response.live)throw new ApiFailure(400,'marker-session-mismatch');
+    let file: MarkerFile | undefined;
+    let anime = episode.type === 'anime';
+    if (sessionId) {
+      const remote = remotePlayback.sessions.has(sessionId);
+      const session = remote ? remotePlayback.get(sessionId,profile(req)) : playback.get(sessionId,profile(req));
+      if (session.response.episodeId !== params(req).id || session.response.live) throw new ApiFailure(400,'marker-session-mismatch');
+      if ('markerFile' in session && session.markerFile) {
+        file = session.markerFile;
+        anime = session.response.mediaType === 'anime';
+      }
+    } else if (anime) {
+      file = db.get<MarkerFile>('SELECT path,size,mtime FROM files WHERE episode_id=? AND NOT EXISTS (SELECT 1 FROM source_media WHERE media_id=?)', params(req).id, episode.media_id);
+    }
+    if (file) {
+      const general = !anime && sessionId && db.settings(profile(req)).generalSkipEnabled !== false
+        ? () => generalMarkers.get(params(req).id, sessionId, duration) : undefined;
+      const markers = await enrichment.markers(params(req).id, file, duration, general);
+      return { markers, status: markers ? 'matched' : 'unavailable' };
     }
     if(episode.type==='anime')return enrichment.remoteMarkers(params(req).id,duration);
     if(!sessionId||db.settings(profile(req)).generalSkipEnabled===false)return {markers:null,status:'unsupported'};
