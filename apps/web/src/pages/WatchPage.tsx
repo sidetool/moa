@@ -22,7 +22,7 @@ import { subtitlesOffForTitle, rememberSubtitlesOff, useEpisodeSubtitleOffset, s
 import { enterFullscreen } from "../lib/playback-fullscreen";
 import { documentPipSupported, useDocumentPip } from "../player/playback/document-pip";
 import { useDevicePrefs, setDevicePref } from "../lib/device-prefs";
-import { isRemoteMode, type RemotePlayerEvent } from "../lib/remote";
+import { isRemoteMode, remoteKey, type RemotePlayerEvent } from "../lib/remote";
 import { PlaybackSources } from '../features/settings/PlaybackSources';
 import {
   ArrowLeft, Captions, Check, ChevronLeft, ChevronRight, CloudDownload, Download, FileUp, ExternalLink, FastForward, Pencil, Search, ListVideo, Maximize, Minimize, Pause, PictureInPicture2,
@@ -925,7 +925,15 @@ function WatchPlayer({ nextPreparation, episodeId, speed, onSpeed, fullscreenHos
   const pendingTimer = useRef(0);
   const holdStart = useRef(0);
   const lastNudge = useRef(0);
-  const nudgeSeek = (direction: 1 | -1, held: boolean) => {
+  const pendingKey = useRef<string | null>(null);
+  const commitRemoteSeek = () => {
+    window.clearTimeout(pendingTimer.current);
+    if (pendingSeek.current !== null && video.current) video.current.currentTime = pendingSeek.current;
+    pendingKey.current = null;
+    pendingSeek.current = null;
+    setRemoteSeek(null);
+  };
+  const nudgeSeek = (direction: 1 | -1, held: boolean, key: string) => {
     resumeNextChecked.current = true;
     const v = video.current;
     if (!v || live) return;
@@ -936,17 +944,22 @@ function WatchPlayer({ nextPreparation, episodeId, speed, onSpeed, fullscreenHos
     lastNudge.current = now;
     const delta = direction * step * (now - holdStart.current > 1500 ? 3 : 1);
     const target = Math.max(0, Math.min((v.duration || total) - 0.5, (pendingSeek.current ?? v.currentTime) + delta));
+    pendingKey.current = key;
     pendingSeek.current = target;
     setRemoteSeek(target);
     const offset = Math.round(target - v.currentTime);
     setFlash({ key: Date.now(), side: offset < 0 ? "left" : "right", label: `${offset > 0 ? "+" : ""}${offset}초` });
     window.clearTimeout(pendingTimer.current);
-    pendingTimer.current = window.setTimeout(() => {
-      if (pendingSeek.current !== null && video.current) video.current.currentTime = pendingSeek.current;
-      pendingSeek.current = null; setRemoteSeek(null);
-    }, 500);
+    pendingTimer.current = window.setTimeout(commitRemoteSeek, 500);
   };
-  useEffect(() => () => window.clearTimeout(pendingTimer.current), []);
+  useEffect(() => {
+    setRemoteSeek(null);
+    return () => {
+      window.clearTimeout(pendingTimer.current);
+      pendingKey.current = null;
+      pendingSeek.current = null;
+    };
+  }, [session?.sessionId]);
   const changeVolume = (value: number) => {
     const v = video.current;
     const next = Math.max(0, Math.min(1, value));
@@ -1176,8 +1189,8 @@ function WatchPlayer({ nextPreparation, episodeId, speed, onSpeed, fullscreenHos
         if (key === "MediaPlay") void v?.play().catch(()=>{});
         else if (key === "MediaPause") v?.pause();
         else if (key === "MediaPlayPause") togglePlay();
-        else if (key === "MediaFastForward") nudgeSeek(1, event.detail.original.repeat);
-        else if (key === "MediaRewind") nudgeSeek(-1, event.detail.original.repeat);
+        else if (key === "MediaFastForward") nudgeSeek(1, event.detail.original.repeat, key);
+        else if (key === "MediaRewind") nudgeSeek(-1, event.detail.original.repeat, key);
         else if (key === "MediaStop") back();
         else return;
         poke(); handled(); return;
@@ -1196,7 +1209,7 @@ function WatchPlayer({ nextPreparation, episodeId, speed, onSpeed, fullscreenHos
       if (panel || sourcePicker) return;
       const sideways = key === "ArrowLeft" || key === "ArrowRight";
       if (sideways && !live && !inOffer && (active()?.getAttribute("role") === "slider" || !chrome)) {
-        nudgeSeek(key === "ArrowLeft" ? -1 : 1, event.detail.original.repeat); poke();
+        nudgeSeek(key === "ArrowLeft" ? -1 : 1, event.detail.original.repeat, key); poke();
         if (!chrome) requestAnimationFrame(() => bar.current?.focus());
         handled(); return;
       }
@@ -1265,6 +1278,11 @@ function WatchPlayer({ nextPreparation, episodeId, speed, onSpeed, fullscreenHos
       if (showNext && nextCancelled) armNextHide();
     };
     const onKeyUp = (event: KeyboardEvent) => {
+      if (pendingKey.current !== null && remoteKey(event) === pendingKey.current) {
+        commitRemoteSeek();
+        event.preventDefault();
+        return;
+      }
       if (event.code !== 'Space' && event.key !== ' ' || holdOrigin.current !== 'space') return;
       event.preventDefault();
       const wasBoosting = endPress();
