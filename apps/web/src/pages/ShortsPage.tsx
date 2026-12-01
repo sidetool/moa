@@ -8,6 +8,7 @@ import { keys, useMe, useProfiles, useSaveSettings, useSettings, useWatchlistCha
 import { recommendationTarget } from "../api/recommendations";
 import { useShortsNative, markShortSkipped, SHORTS_CATEGORIES, shortsAvailable, shortsFeedKey, uniqueItems, useShortsFeed } from "../api/shorts";
 import { ShortsNativePlayer } from "../features/shorts/ShortsNativePlayer";
+import { useNativeStandby } from "../features/shorts/useNativeStandby";
 import { NativePool } from "../features/shorts/shorts-native-pool";
 import { TrailerLists } from "../features/shorts/trailer-lists";
 import { ShortsPlayer, type ShortsControl, type ShortsSession } from "../features/shorts/ShortsPlayer";
@@ -73,6 +74,9 @@ function ShortsReel({ items, feed, replay, fit, onFit, fitError, native, quality
   const [shownKey, setShownKey] = useState<string | null>(null); // only this work has a mostly visible stage
   const activeKey = items[active]?.key;
   const [visible, setVisible] = useState(() => document.visibilityState === "visible");
+  const nextKey = items[active + 1]?.key;
+  const standby = useNativeStandby(pool.current, visible && native && activeKey && !embedded.has(activeKey) ? activeKey : undefined,
+    nextKey && !embedded.has(nextKey) ? nextKey : undefined, quality);
   const [blocked, setBlocked] = useState(false);
   const control = useRef<ShortsControl | null>(null);
   const [muted, setMuted] = useState(false);
@@ -109,7 +113,7 @@ function ShortsReel({ items, feed, replay, fit, onFit, fitError, native, quality
   useEffect(() => {
     const el = scroller.current;
     if (!el) return;
-    let timer = 0;
+    let timer = 0, lastTop = el.scrollTop;
     const slide = () => Math.round(el.scrollTop / Math.max(1, el.clientHeight));
     // Moving forward by hand from the settled work tells the server it was passed over. Works flicked
     // through mid-scroll, failed ones and ones already reported are left alone; one attempt, no retry.
@@ -121,9 +125,13 @@ function ShortsReel({ items, feed, replay, fit, onFit, fitError, native, quality
         session.reported.add(leaving.key);
         markShortSkipped(leaving.key).catch(() => {});
       }
+      if (next !== from && el.children[next]?.querySelector("video[data-standby]") &&
+        Math.abs(el.scrollTop - next * el.clientHeight) <= 2) setShownKey(itemsRef.current[next]?.key ?? null);
       setActive(next);
     };
     const onScroll = () => {
+      if (el.scrollTop < lastTop - 2) standby.cancel();
+      lastTop = el.scrollTop;
       window.clearTimeout(timer);
       timer = window.setTimeout(settleAt, SETTLE_MS);
     };
@@ -177,11 +185,13 @@ function ShortsReel({ items, feed, replay, fit, onFit, fitError, native, quality
   // Mid-scroll the player goes as soon as its stage is half off screen, before the slide itself is.
   useEffect(() => {
     const stage = scroller.current?.querySelector(".shorts-slide.is-active .shorts-stage");
-    setShownKey(null);
-    if (!stage || !activeKey) return;
-    const observer = new IntersectionObserver(([entry]) => setShownKey(entry.intersectionRatio > .5 ? activeKey : null), { root: scroller.current, threshold: [.5, .51] });
+    if (!stage || !activeKey) { setShownKey(null); return; }
+    let live = true;
+    const observer = new IntersectionObserver(([entry]) => {
+      if (live && activeRef.current === active) setShownKey(entry.intersectionRatio > .5 ? activeKey : null);
+    }, { root: scroller.current, threshold: [.5, .51] });
     observer.observe(stage);
-    return () => observer.disconnect();
+    return () => { live = false; observer.disconnect(); };
   }, [active, activeKey]);
 
   // Remote mode claims arrows first and offers them here; otherwise plain keys.
@@ -216,9 +226,9 @@ function ShortsReel({ items, feed, replay, fit, onFit, fitError, native, quality
       inWatchlist={Boolean(item.mediaId && watchlist.data?.includes(item.mediaId))}
       blocked={index === active && blocked} onPlay={() => control.current?.play()} native={native && !embedded.has(item.key)}
       onStep={step} onSound={() => setMuted(old => !old)}>
-      {index === active && shownKey === item.key && visible && (native && !embedded.has(item.key)
-        ? <ShortsNativePlayer itemKey={item.key} title={item.title} session={session} pool={pool.current!} ahead={aheadOf(index)} quality={quality} control={control} muted={muted} fit={fit} onFit={onFit} onMuted={setMuted} onBlocked={setBlocked}
-            onPlaying={() => setAutoSkips(0)} onStarted={() => pool.current?.prefetch(aheadOf(index))} onEnded={() => goTo(index + 1, true)} onEmbed={() => setEmbedded(old => new Set(old).add(item.key))} />
+      {visible && ((index === active && shownKey === item.key) || (index === active + 1 && standby.ticket?.key === item.key)) && (native && !embedded.has(item.key)
+        ? <ShortsNativePlayer itemKey={item.key} title={item.title} standbyTicket={index === active ? undefined : standby.ticket} onStandbyFailure={standby.cancel} session={session} pool={pool.current!} ahead={aheadOf(index)} quality={quality} control={control} muted={muted} fit={fit} onFit={onFit} onMuted={setMuted} onBlocked={setBlocked}
+            onPlaying={() => setAutoSkips(0)} onStarted={() => { pool.current?.prefetch(aheadOf(index)); standby.started(item.key); }} onEnded={() => goTo(index + 1, true)} onEmbed={() => setEmbedded(old => new Set(old).add(item.key))} />
         : <ShortsPlayer itemKey={item.key} title={item.title} session={session} lists={lists.current!} control={control} muted={muted} onMuted={setMuted} onBlocked={setBlocked}
         onPlaying={() => { setAutoSkips(0); lists.current?.prefetch(embedAhead(index)); }} onEnded={() => goTo(index + 1, true)}
         autoNext={autoSkips < AUTO_SKIP_LIMIT} onAutoNext={() => { setAutoSkips(old => old + 1); goTo(index + 1, true); }} />)}

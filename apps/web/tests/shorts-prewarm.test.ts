@@ -81,3 +81,60 @@ test('home speculation respects data saver, slow connections and low device capa
   assert.equal(allowsHomePrewarm({...device,hardwareConcurrency:2}),false);
   assert.equal(allowsHomePrewarm({...device,deviceMemory:2}),false);
 });
+
+test('standby borrows the existing lease and cleanup respects a later transfer or replacement', async t => {
+  const closed: string[] = [];
+  let serial = 0;
+  t.mock.method(globalThis, 'fetch', async (path: string, init: RequestInit) => {
+    if (init.method === 'DELETE') closed.push(path);
+    return Response.json({ sessionId: String(++serial), url: '/media', mime: 'video/mp4' });
+  });
+  const pool = new NativePool();
+  pool.prepareNext(['two']);
+  const preview = pool.peek('two')!;
+  await preview.promise;
+  assert.ok(pool.remaining(preview) > 0);
+  assert.equal(pool.claim(preview, []), true);
+  assert.equal(pool.claim(preview, []), false);
+  pool.discard(preview);
+  assert.deepEqual(closed, []);
+  pool.prepareNext(['two']);
+  const replacement = pool.peek('two')!;
+  await replacement.promise;
+  NativePool.close(preview);
+  pool.discard(preview);
+  assert.equal(pool.peek('two'), replacement);
+  pool.discard(replacement);
+  pool.dispose();
+  assert.equal(closed.length, 2);
+});
+
+test('standby decoder requires capacity and skips TV and current heap pressure', async () => {
+  const { allowsStandby } = await import('../src/features/shorts/useNativeStandby.js');
+  const device = { hardwareConcurrency: 8, deviceMemory: 8 };
+  assert.equal(allowsStandby(device, false), true);
+  assert.equal(allowsStandby(device, true), false);
+  assert.equal(allowsStandby({ ...device, deviceMemory: 2 }, false), false);
+  assert.equal(allowsStandby({ ...device, connection: Object.assign(new EventTarget(), { saveData: true }) }, false), false);
+  assert.equal(allowsStandby(device, false, { usedJSHeapSize: 90, jsHeapSizeLimit: 100 }), false);
+});
+
+test('an expired preview cannot be claimed, and profile switches release the original lease', async t => {
+  const { PROFILE_HEADER } = await import('@moa/shared');
+  let profile = 'original', releasedBy = '';
+  Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: { getItem: () => profile } });
+  t.mock.method(globalThis, 'fetch', async (_path: string, init: RequestInit) => {
+    if (init.method === 'DELETE') releasedBy = (init.headers as Record<string, string>)[PROFILE_HEADER];
+    return Response.json({ sessionId: 'lease', url: '/media', mime: 'video/mp4' });
+  });
+  const pool = new NativePool();
+  pool.prepareNext(['next']);
+  const preview = pool.peek('next')!;
+  await preview.promise;
+  t.mock.method(Date, 'now', () => preview.settledAt! + 120000);
+  profile = 'other';
+  assert.equal(pool.remaining(preview), 0);
+  assert.equal(pool.claim(preview, []), false);
+  pool.dispose();
+  assert.equal(releasedBy, 'original');
+});
