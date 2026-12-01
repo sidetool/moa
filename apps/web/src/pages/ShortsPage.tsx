@@ -9,6 +9,7 @@ import { recommendationTarget } from "../api/recommendations";
 import { useShortsNative, markShortSkipped, SHORTS_CATEGORIES, shortsAvailable, shortsFeedKey, uniqueItems, useShortsFeed } from "../api/shorts";
 import { ShortsNativePlayer } from "../features/shorts/ShortsNativePlayer";
 import { NativePool } from "../features/shorts/shorts-native-pool";
+import { TrailerLists } from "../features/shorts/trailer-lists";
 import { ShortsPlayer, type ShortsControl, type ShortsSession } from "../features/shorts/ShortsPlayer";
 import { Button, ButtonLink, EmptyState, IconButton, Spinner } from "../components/ui";
 import { api, currentProfileId, sized } from "../lib/api";
@@ -61,8 +62,12 @@ function ShortsReel({ items, feed, replay, fit, onFit, fitError, native, quality
   const [embedded, setEmbedded] = useState<ReadonlySet<string>>(() => new Set()); // works switched to the YouTube player by hand
   const pool = useRef<NativePool | null>(null);
   pool.current ??= new NativePool();
+  const lists = useRef<TrailerLists | null>(null);
+  lists.current ??= new TrailerLists();
   // The next two works that would play directly; YouTube-fallback works are not prepared.
   const aheadOf = (index: number) => items.slice(index + 1, index + 3).filter(item => !embedded.has(item.key)).map(item => item.key);
+  // The next work's YouTube candidate list, asked for while this one plays; only where it will use YouTube.
+  const embedAhead = (index: number) => items.slice(index + 1, index + 2).filter(item => !native || embedded.has(item.key)).map(item => item.key);
   const scroller = useRef<HTMLDivElement>(null);
   const [active, setActive] = useState(0);
   const [shownKey, setShownKey] = useState<string | null>(null); // only this work has a mostly visible stage
@@ -159,6 +164,7 @@ function ShortsReel({ items, feed, replay, fit, onFit, fitError, native, quality
   // The prepared next work belongs to this feed while it is visible and in direct mode only.
   useEffect(() => { if (!visible || !native) pool.current?.release(); }, [visible, native]);
   useEffect(() => { pool.current?.open(); return () => pool.current?.dispose(); }, []);
+  useEffect(() => () => lists.current?.dispose(), []);
 
   const firstKey = items[0]?.key;
   useEffect(() => {
@@ -213,8 +219,8 @@ function ShortsReel({ items, feed, replay, fit, onFit, fitError, native, quality
       {index === active && shownKey === item.key && visible && (native && !embedded.has(item.key)
         ? <ShortsNativePlayer itemKey={item.key} title={item.title} session={session} pool={pool.current!} ahead={aheadOf(index)} quality={quality} control={control} muted={muted} fit={fit} onFit={onFit} onMuted={setMuted} onBlocked={setBlocked}
             onPlaying={() => setAutoSkips(0)} onStarted={() => pool.current?.prefetch(aheadOf(index))} onEnded={() => goTo(index + 1, true)} onEmbed={() => setEmbedded(old => new Set(old).add(item.key))} />
-        : <ShortsPlayer itemKey={item.key} title={item.title} session={session} control={control} muted={muted} onMuted={setMuted} onBlocked={setBlocked}
-        onPlaying={() => setAutoSkips(0)} onEnded={() => goTo(index + 1, true)}
+        : <ShortsPlayer itemKey={item.key} title={item.title} session={session} lists={lists.current!} control={control} muted={muted} onMuted={setMuted} onBlocked={setBlocked}
+        onPlaying={() => { setAutoSkips(0); lists.current?.prefetch(embedAhead(index)); }} onEnded={() => goTo(index + 1, true)}
         autoNext={autoSkips < AUTO_SKIP_LIMIT} onAutoNext={() => { setAutoSkips(old => old + 1); goTo(index + 1, true); }} />)}
     </ShortsSlide>)}
     <section className="shorts-slide shorts-end" aria-label="끝">
