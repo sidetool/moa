@@ -6,11 +6,12 @@ import { Artwork, TitleLogo } from "../../components/Artwork";
 import { Button, ProgressBar, Skeleton } from "../../components/ui";
 import { TYPE_LABEL, certLabel, cx } from "../../lib/format";
 import { resumeTarget } from "./card-meta";
+import { cardState, directWatchPath } from "../title/card-preview";
 
 const INTERVAL = 9000;
 
 export function playPath(card: MediaCard) {
-  return resumeTarget(card)?.path ?? `/play/${encodeURIComponent(card.id)}`;
+  return resumeTarget(card)?.path ?? directWatchPath(card) ?? `/play/${encodeURIComponent(card.id)}`;
 }
 
 /** Rotating featured banner. Pauses while hovered, focused or hidden. */
@@ -77,7 +78,7 @@ export function Hero({ items }: { items: MediaCard[] }) {
           <Button variant="primary" size="l" data-remote-entry icon={<Play size={22} fill="currentColor" />} onClick={() => navigate(playPath(card))}>
             {resume?.kind === "next" ? "다음 회차 보기" : resume ? "이어보기" : "재생"}
           </Button>
-          <Button variant="secondary" size="l" icon={<Info size={22} />} onClick={() => navigate(`/title/${encodeURIComponent(card.id)}`)}>
+          <Button variant="secondary" size="l" icon={<Info size={22} />} onClick={() => navigate(`/title/${encodeURIComponent(card.id)}`, { state: cardState(card) })}>
             상세 정보
           </Button>
         </div>

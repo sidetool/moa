@@ -65,6 +65,8 @@
 .episode-jump input:focus { outline: none; border-color: rgba(255, 255, 255, .5); }
 .episode-jump input[aria-invalid="true"] { border-color: var(--warning); }
 .episode-jump-note { margin: -2px 0 10px; color: var(--text-2); font-size: .86rem; text-align: right; }
+/* Until the whole list arrives, the few known episodes sit under a quiet loading note. */
+.episodes-loading { display: inline-flex; align-items: center; gap: 8px; color: var(--text-2); font-size: .86rem; }
 .range-tabs { display: flex; gap: 6px; overflow-x: auto; margin: 4px 0 10px; padding-bottom: 2px; }
 .range-tabs .chip { border-color: var(--hairline-strong); background: none; font-variant-numeric: tabular-nums; }
 .range-tabs .chip.is-active { background: #fff; border-color: #fff; color: #0b0b0d; }
