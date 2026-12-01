@@ -3,6 +3,7 @@ import path from 'node:path';
 export interface Config {
   requireAccount: boolean;
   shortsExtractor?: string;
+  shortsExtractorMode?: 'auto' | 'cli' | 'worker';
   downloadRoot?: string;
   downloadsEnabled?: boolean;
   dataDir: string; mediaRoot: string; webDir: string; ffmpeg: string; ffprobe: string;
@@ -11,6 +12,7 @@ export interface Config {
 }
 export function config(overrides: Partial<Config> = {}): Config {
   return {
+    shortsExtractorMode: process.env.MOA_SHORTS_EXTRACTOR_MODE === 'cli' ? 'cli' : process.env.MOA_SHORTS_EXTRACTOR_MODE === 'worker' ? 'worker' : 'auto',
     shortsExtractor: process.env.MOA_SHORTS_EXTRACTOR || undefined,
     downloadsEnabled: process.env.MOA_DOWNLOADS_ENABLED !== '0',
     downloadRoot: process.env.MOA_DOWNLOAD_ROOT ? path.resolve(process.env.MOA_DOWNLOAD_ROOT) : undefined,

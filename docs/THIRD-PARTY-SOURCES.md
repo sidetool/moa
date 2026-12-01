@@ -26,6 +26,7 @@ Maven JAR는 `dependencies.lock.json`의 좌표·해시와 내부 `META-INF` 고
 ## 기본 이미지의 선택 실행 도구
 
 - **ByeDPI**: [고정 소스](https://github.com/hufrea/byedpi/tree/ba532298de7b28cfe854aea83d061369d13ca290), MIT (`LICENSES/ByeDPI-MIT.txt`). tar SHA-256은 `c7211cfc0729d213219be9b67d774e375d75ae53bbf18b6af1967f06919bbac4`입니다. 정적으로 연결한 musl 1.2.5 고지는 `LICENSES/musl-COPYRIGHT.txt`에 보존합니다. 소스 변경 없이 Alpine에서 `make LDFLAGS=-static`, `strip ciadpi`로 빌드합니다.
-- **yt-dlp**: [2026.08.19](https://github.com/yt-dlp/yt-dlp/releases/tag/2026.08.19), Unlicense (`LICENSES/yt-dlp-Unlicense.txt`). Unix zipapp SHA-256은 `1fa6733c37ea6fb51c99ad8fe785e7b7e5f3246c9b980230329d4fb72ed8d4d6`입니다. 포함된 EJS 0.8.0도 Unlicense이며 압축 파일 내부 고지를 유지합니다. Python3와 기존 Node로 실행하고 원본 압축 파일은 수정하지 않습니다.
+- **yt-dlp**: [2026.11.23](https://github.com/yt-dlp/yt-dlp/releases/tag/2026.11.23), Unlicense (`LICENSES/yt-dlp-Unlicense.txt`). Unix zipapp SHA-256은 `e8665ed64d6b9172773e812f891fb707a0cb1ee8d9ef4fc1acb00cabee4c5256`입니다. 포함된 EJS 0.8.0은 Unlicense이며, zipapp에 포함된 ISC·MIT 구성 요소의 고지도 원본에 유지합니다. Python3와 기존 Node로 실행하고 원본 압축 파일은 수정하지 않습니다.
+- 상주 추출기의 HTTP 연결 풀은 Requests와 urllib3를 사용합니다. 전이 의존성을 포함한 wheel 버전과 SHA-256은 [추출기 의존성 목록](../deploy/shorts-native/requirements.txt)에 있으며 각 배포물의 라이선스 고지는 런타임의 `apps/server/dist/shorts/python-deps`에 포함합니다.
 
 정확한 다운로드·해시·빌드 명령은 Dockerfile에서 관리합니다. 두 도구는 비활성 상태에서 실행하지 않습니다.

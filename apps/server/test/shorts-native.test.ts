@@ -46,6 +46,33 @@ test('aborted preparations do not create leases; shutdown aborts workers and pre
   await assert.rejects(pending2);assert.equal(childSignal.aborted,true);
   await assert.rejects(native.prepare('a',[id],new AbortController().signal),{error:'shorts-native-unconfigured'});
 });
+test('sharing extraction preserves each caller’s cancellation and reserves foreground capacity',async()=>{
+  let calls=0,active=0,peak=0;
+  const finish=new Map<string,()=>void>();
+  const native=new NativeShorts(async(key,signal)=>{
+    calls++;active++;peak=Math.max(peak,active);
+    try{
+      await new Promise<void>((resolve,reject)=>{
+        finish.set(key,resolve);signal.addEventListener('abort',()=>reject(signal.reason),{once:true});
+      });
+      return selected;
+    }finally{active--;}
+  });
+  const prepare=(key:string,spare=false,control=new AbortController())=>native.prepare('a',[key],control.signal,undefined,spare);
+  try{
+    const first=new AbortController(),one=prepare(id,true,first),two=prepare(id);
+    first.abort();await assert.rejects(one);assert.equal(calls,1);finish.get(id)!();await two;
+    const background=prepare('b',true);
+    await assert.rejects(prepare('c',true),{error:'shorts-native-deferred'});
+    const front=prepare('d'),other=prepare('e');
+    await assert.rejects(background,{error:'shorts-native-deferred'});
+    await new Promise(resolve=>setImmediate(resolve));
+    finish.get('d')!();finish.get('e')!();
+    await Promise.all([front,other]);assert.equal(peak,2);
+    await assert.rejects(prepare(id,true),{error:'shorts-native-deferred'});
+  }finally{native.close();}
+});
+
 function reply(){
   const raw=new EventEmitter();let sent:any,code=200;const headers:Record<string,unknown>={};
   const reply:any={raw,header:(k:string,v:unknown)=>{headers[k]=v;return reply;},type:(v:string)=>{headers['content-type']=v;return reply;},code:(v:number)=>{code=v;return reply;},send:(v:unknown)=>{sent=v;return reply;}};
@@ -120,6 +147,41 @@ test('prepared media checks its account and PIN even when a video tag supplies n
   assert.equal((await app.inject({url:lease.url,headers:account})).statusCode,410);
 });
 
+test('home handoff rechecks account permission, PIN, kids, direct settings and the fresh first feed item',async t=>{
+  const dir=await mkdtemp(path.join(tmpdir(),'moa-home-short-')),binary=path.join(dir,'extractor');
+  await writeFile(binary,`#!${process.execPath}\nconsole.log(${JSON.stringify(JSON.stringify(data([format])))})\n`,{mode:0o700});
+  const {app,db}=await buildApp({dataDir:dir,mediaRoot:dir,webDir:path.join(dir,'web'),requireAccount:true,shortsExtractor:binary},false,{
+    tmdb:{token:'fixture',fetch:async url=>Response.json(String(url).includes('/discover/')?{results:[{id:1,title:'First',adult:false,genre_ids:[18]}]}:{adult:false,videos:{results:[{site:'YouTube',type:'Trailer',key:id}]}})},youtube:{}
+  });
+  t.after(async()=>{await app.close();await rm(dir,{recursive:true,force:true});});
+  const headers={'x-moa-account':'owner','x-moa-role':'admin','x-moa-profile':'p'};
+  await app.inject({url:'/api/me',headers:{'x-moa-account':'owner','x-moa-role':'admin'}});
+  db.run("INSERT INTO profiles(id,name,color,kids,created_at,account_id) VALUES('p','P','blue',0,'2026','owner')");
+  const patch=(payload:object)=>app.inject({method:'PATCH',url:'/api/settings',headers,payload});
+  await patch({shortsEnabled:true,shortsPlayback:'native',shortsCategories:['movie']});
+  const reserve=async()=>{
+    const reply=await app.inject({method:'POST',url:'/api/shorts/movie:1/native',headers,payload:{home:true}});
+    assert.equal(reply.statusCode,200,reply.body);return reply.json().sessionId;
+  };
+  const claim=(sid:string,who:Record<string,string>=headers)=>app.inject({method:'POST',url:`/api/shorts/native/${sid}/claim`,headers:who,payload:{key:'movie:1'}});
+  let sid=await reserve();
+  assert.equal((await claim(sid,{...headers,'x-moa-role':'member','x-moa-permissions':''})).statusCode,403);
+  db.run("UPDATE profiles SET pin_hash='locked' WHERE id='p'");
+  assert.equal((await claim(sid)).statusCode,401);
+  db.run("UPDATE profiles SET pin_hash=NULL WHERE id='p'");
+  assert.equal((await claim(sid)).statusCode,200);
+  sid=await reserve();await patch({shortsQuality:'480p'});
+  assert.equal((await claim(sid)).statusCode,409);
+  sid=await reserve();db.run("UPDATE profiles SET kids=1 WHERE id='p'");
+  assert.equal((await claim(sid)).statusCode,403);
+  db.run("UPDATE profiles SET kids=0 WHERE id='p'");
+  sid=await reserve();await app.inject({method:'POST',url:'/api/shorts/movie:1/skip',headers,payload:{}});
+  assert.equal((await claim(sid)).statusCode,409);
+  await app.inject({method:'DELETE',url:'/api/shorts/seen',headers});
+  sid=await reserve();await patch({shortsPlayback:'embed'});
+  assert.equal((await claim(sid)).statusCode,403);
+});
+
 test('prepared references are briefly reused only within the same profile, proxy and candidate list',async()=>{
   let now=1,calls=0;
   const native=new NativeShorts(async()=>{calls++;return selected;},undefined,()=>now);
@@ -130,6 +192,47 @@ test('prepared references are briefly reused only within the same profile, proxy
     await native.prepare('b',[id],new AbortController().signal);assert.equal(calls,2);
     await native.prepare('a',[id],new AbortController().signal,'http://proxy.invalid');assert.equal(calls,3);
     now+=120_001;await native.prepare('a',[id],new AbortController().signal);assert.equal(calls,4);
+  }finally{native.close();}
+});
+
+test('reference reuse stops thirty seconds before the earliest signed query or path expiry',async()=>{
+  for(const suffix of ['?expire=1100','/expire/1100/master','/expire/1100/master?expire=1300','/expire/1300/master?expire=1100']){
+    let now=1_000_000,calls=0;
+    const native=new NativeShorts(async()=>{calls++;return {...selected,url:selected.url+suffix};},undefined,()=>now);
+    try{
+      const prepare=()=>native.prepare('a',[id],new AbortController().signal);
+      await prepare();now=1_069_999;await prepare();assert.equal(calls,1);
+      now++;await prepare();assert.equal(calls,2);
+    }finally{native.close();}
+  }
+});
+
+test('claim reuses the reserved session and its bytes, with root and redirected asset deadlines',async()=>{
+  let now=1_000_000,requests=0,expiry=1090;
+  const native=new NativeShorts(async()=>({...selected,url:selected.url+'/expire/1100/media'}),async(url)=>{
+    requests++;
+    return {url:String(url)+'?expire='+expiry,response:Object.assign(Readable.from([Buffer.from('clip')]),{
+      statusCode:200,headers:{'content-type':'video/mp4'}
+    })} as any;
+  },()=>now);
+  const signal=new AbortController().signal;
+  const reserve=async()=>{
+    const lease=await native.prepare('p',[id],signal,undefined,true);
+    assert.equal(native.reserveHome(lease.sessionId,'p','movie:1','policy'),70_000);
+    await assert.rejects(native.stream({headers:{}} as any,reply().reply,lease.sessionId,lease.url.split('/').at(-1)!),{error:'shorts-home-unclaimed'});
+    assert.deepEqual(await native.warm(lease.sessionId,'p',signal),{ready:true});
+    return lease;
+  };
+  try{
+    const first=await reserve();
+    native.claimHome(first.sessionId,'p','movie:1','movie:1','policy');
+    const out=reply();await native.stream({headers:{}} as any,out.reply,first.sessionId,first.url.split('/').at(-1)!);
+    for await(const _ of out.sent()){}assert.equal(requests,1);
+    const expired=await reserve();now=1_060_000;
+    assert.throws(()=>native.claimHome(expired.sessionId,'p','movie:1','movie:1','policy'),{statusCode:410});
+    now=1_000_000;expiry=1200;const changed=await reserve();
+    assert.throws(()=>native.claimHome(changed.sessionId,'p','movie:1','movie:2','policy'),{error:'shorts-home-changed'});
+    assert.equal(native.owner(changed.sessionId),undefined);
   }finally{native.close();}
 });
 
@@ -269,4 +372,74 @@ test('new profiles get native mode when bundled without replacing navigation or 
   assert.equal(db.settings(response.json().id).shortsEnabled,false);
   assert.equal(db.settings('old').shortsPlayback,'embed');
   assert.deepEqual(db.settings(response.json().id).navigation,db.availableNavigation(db.defaultNavigation()!));
+});
+
+test('captured masters prime just matching track playlists in parallel and expire before the earliest signature',async t=>{
+  const {capturedMasters}=await import('../src/shorts/extractor.js');
+  const url='https://example.googlevideo.com/root.m3u8';
+  const media='#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",URI="audio.m3u8?expire=1200"\n';
+  const body=media+[360,720].map(h=>`#EXT-X-STREAM-INF:BANDWIDTH=100000,RESOLUTION=960x${h},CODECS="avc1.42,mp4a.40",AUDIO="a"\n${h}.m3u8\n`).join('');
+  const raw=data([{...format,protocol:'m3u8_native',acodec:'none',manifest_url:url}]);
+  const choose=(doc:string,source=url)=>selectNativeTrailer({...raw,[capturedMasters]:{[source]:doc}},id);
+  for(const invalid of [body.replace('audio.m3u8','https://foreign.invalid/audio.m3u8'),body+'#EXT-X-SESSION-KEY:METHOD=AES-128',body+'x'.repeat(512*1024)])
+    assert.equal(choose(invalid).snapshot,undefined);
+  assert.equal(choose(body,url+'?other').snapshot,undefined);
+  const selected=choose(body),calls:string[]=[];
+  let now=1_000_000,unblock!:()=>void;
+  const gate=new Promise<void>(resolve=>unblock=resolve);
+  const native=new NativeShorts(async()=>selected,async(target,_headers,_signal,proxy)=>{
+    assert.equal(proxy,'http://proxy.invalid');
+    calls.push(new URL(target).pathname);
+    await gate;
+    const doc=target===url?body:'#EXTM3U\n#EXTINF:4,\nfirst.ts\n';
+    return {url:target,response:Object.assign(Readable.from([Buffer.from(doc)]),{statusCode:200,headers:{'content-type':'application/vnd.apple.mpegurl'}})} as any;
+  },()=>now);
+  t.after(()=>native.close());
+  const lease=await native.prepare('p',[id],new AbortController().signal,'http://proxy.invalid',false,'720p');
+  const root=async()=>{const out=reply();await native.stream({headers:{}} as any,out.reply,lease.sessionId,lease.url.split('/').at(-1)!);return out.sent();};
+  assert.deepEqual(calls,['/720.m3u8','/audio.m3u8']);
+  assert.doesNotMatch(await root(),/googlevideo|audio\.m3u8/);
+  unblock();now=1_170_000;
+  await root();assert.equal(calls.filter(path=>path==='/root.m3u8').length,1);
+});
+
+test('a cached extraction and a same-key join succeed with both foreground slots occupied',async t=>{
+  const signal=new AbortController().signal;
+  const calls:string[]=[];
+  let release!:()=>void;
+  const gate=new Promise<void>(resolve=>release=resolve);
+  const native=new NativeShorts(async candidate=>{
+    calls.push(candidate);
+    if(candidate!=='cached')await gate;
+    return selected;
+  });
+  t.after(()=>native.close());
+  const prepare=(key:string)=>native.prepare('p',[key],signal);
+  const cached=await prepare('cached');
+  native.release(cached.sessionId);
+  const a=prepare('a'),b=prepare('b'),join=prepare('a');
+  await assert.rejects(prepare('c'),{error:'shorts-native-busy'});
+  const hit=await prepare('cached');
+  assert.ok(hit.sessionId);
+  release();await Promise.all([a,b,join]);
+  assert.deepEqual(calls,['cached','a','b']);
+});
+
+test('skip the fallback video only for definite shared failures',async t=>{
+  const {extractorFailure}=await import('../src/shorts/extractor.js');
+  for(const [message,shared] of [
+    ['Network is unreachable',true],['Unable to connect to proxy',true],['Sign in to confirm you’re not a bot',true],
+    ['Sign in to confirm your age',false],['Video unavailable',false],['Connection timed out',false],
+  ] as const){
+    const calls:string[]=[];
+    const native=new NativeShorts(async candidate=>{
+      calls.push(candidate);
+      if(candidate==='first')throw extractorFailure(message);
+      return selected;
+    });
+    t.after(()=>native.close());
+    const attempt=native.prepare('p',['first','second'],new AbortController().signal);
+    if(shared)await assert.rejects(attempt,{error:extractorFailure(message).error});else await attempt;
+    assert.deepEqual(calls,shared?['first']:['first','second']);
+  }
 });
