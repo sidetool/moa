@@ -117,22 +117,25 @@ export function ShortsNativePlayer({ itemKey, title, session, pool, ahead, quali
       // Never used (e.g. passed straight through): back to the slot. Used or failed: released.
       if (used) NativePool.close(ticket); else pool.giveBack(ticket);
     };
-    const fail = (next: "unavailable" | "error") => {
+    const fail = (next: "unavailable" | "error", sessionOnly = false) => {
       if (stopped) return;
-      used = true; stop(); reportShortFailure(itemKey, session, next === "unavailable" ? "unavailable" : "temporary"); setPhase(next);
+      used = true; stop();
+      if (sessionOnly) session.failed.add(itemKey);
+      else reportShortFailure(itemKey, session, next === "unavailable" ? "unavailable" : "temporary");
+      setPhase(next);
     };
-    function onError() { fail("error"); }
+    function onError() { fail("error", el?.error?.code === MediaError.MEDIA_ERR_NETWORK); }
     setPhase("prepare");
     const start = async (prepared: ShortsNativeSession) => {
       el.muted = mutedRef.current;
       el.addEventListener("error", onError);
-      readyTimer.current = window.setTimeout(() => fail("error"), READY_TIMEOUT);
+      readyTimer.current = window.setTimeout(() => fail("error", true), READY_TIMEOUT);
       if (prepared.mime === HLS) {
         const { default: HlsClass } = await import("hls.js");
         if (stopped) return;
         if (HlsClass.isSupported()) {
           hls = new HlsClass({ maxBufferLength: 20, backBufferLength: 10 });
-          hls.on(HlsClass.Events.ERROR, (_event, data) => { if (data.fatal) fail("error"); });
+          hls.on(HlsClass.Events.ERROR, (_event, data) => { if (data.fatal) fail("error", data.type === HlsClass.ErrorTypes.NETWORK_ERROR); });
           hls.on(HlsClass.Events.MANIFEST_PARSED, (_event, data) => {
             // Auto: start at ≤360p (else the shortest) and adapt. A fixed setting holds its level from the start.
             if (!hls || !data.levels.length) return;
@@ -166,7 +169,8 @@ export function ShortsNativePlayer({ itemKey, title, session, pool, ahead, quali
         });
         return;
       }
-      fail(error instanceof ApiError && error.status === 422 ? "unavailable" : "error");
+      const unsupported = error instanceof ApiError && error.status === 422;
+      fail(unsupported ? "unavailable" : "error", !unsupported);
     });
     return stop;
   }, [itemKey, round]); // eslint-disable-line react-hooks/exhaustive-deps

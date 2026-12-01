@@ -2,6 +2,8 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { ApiFailure } from '../util.js';
 
+// Only private worker frames can attach captured responses to the CLI projection.
+export const capturedMasters = Symbol('captured HLS masters');
 const LIMIT = 4 * 1024 * 1024;
 const childOptions = { detached: process.platform !== 'win32', env: { PATH: process.env.PATH, LANG: 'C.UTF-8' } };
 const workerFile = fileURLToPath(new URL('./extractor-worker.py', import.meta.url));
@@ -24,7 +26,13 @@ function killTree(child: ChildProcess) {
     else child.kill('SIGKILL');
   } catch { /* Already exited. */ }
 }
+// A second video on this same outbound route would encounter the same failure.
+export class SharedExtractorFailure extends ApiFailure {}
 export function extractorFailure(stderr: string): ApiFailure {
+  if (/sign in to confirm (?:you(?: are|['’]re)|that you(?: are|['’]re)) not a bot/i.test(stderr))
+    return new SharedExtractorFailure(502, 'shorts-native-auth-required');
+  if (/network is unreachable|unable to connect to proxy|cannot connect to proxy|proxy authentication required/i.test(stderr))
+    return new SharedExtractorFailure(502, 'shorts-native-unavailable');
   if (/sign in to confirm|confirm your age|age.restricted|login required|cookies are no longer valid/i.test(stderr)) return new ApiFailure(502, 'shorts-native-auth-required');
   if (/timed? out|timeout/i.test(stderr)) return new ApiFailure(504, 'shorts-native-timeout');
   if (/video unavailable|video is unavailable|private video|has been removed|not available in your country|requested format is not available/i.test(stderr)) return new ApiFailure(422, 'shorts-native-unsupported');
@@ -122,7 +130,11 @@ class Worker {
     catch { return this.stop(); }
     if (!frame || typeof frame.retire !== 'boolean' || (!('result' in frame) && typeof frame.error !== 'string')) return this.stop();
     this.pending = undefined;
-    if ('result' in frame) call.resolve(frame.result);
+    if ('result' in frame) {
+      if (frame.result && typeof frame.result === 'object' && frame.masters && typeof frame.masters === 'object')
+        frame.result[capturedMasters] = frame.masters;
+      call.resolve(frame.result);
+    }
     else call.reject(extractorFailure(frame.error));
     if (++this.jobs >= 64 || frame.retire) this.stop();
   }
