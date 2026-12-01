@@ -45,12 +45,12 @@ export const markShortSkipped = (key: string) => api<{ ok: true }>(`${path(key)}
 /** Experimental server-side trailer playback; the server answers only whether it is configured. */
 export const useShortsNative = (enabled: boolean) => useQuery({
   queryKey: ["shorts-native"], enabled, staleTime: 60_000, retry: false,
-  queryFn: ({ signal }) => api<{ available: boolean }>("/shorts/native", { signal })
+  queryFn: ({ signal }) => api<{ available: boolean; homePrewarm?: boolean }>("/shorts/native", { signal })
 });
 export interface ShortsNativeSubtitle { id: string; label: string; lang: string; auto: boolean; url: string }
 export interface ShortsNativeSession { sessionId: string; url: string; mime: "video/mp4" | "application/vnd.apple.mpegurl"; subtitles?: ShortsNativeSubtitle[] }
-export const prepareShortNative = (key: string, signal: AbortSignal) => api<ShortsNativeSession>(`${path(key)}/native`, { method: "POST", body: {}, signal });
-export const closeShortNative = (sessionId: string) => { api<{ ok: true }>(`/shorts/native/${encodeURIComponent(sessionId)}`, { method: "DELETE", keepalive: true }).catch(() => {}); };
+export const prepareShortNative = (key: string, signal: AbortSignal, ahead = false) => api<ShortsNativeSession>(`${path(key)}/native`, { method: "POST", body: ahead ? { ahead } : {}, signal });
+export const closeShortNative = (sessionId: string, profileId?: string) => { api<{ ok: true }>(`/shorts/native/${encodeURIComponent(sessionId)}`, { method: "DELETE", keepalive: true, profileId }).catch(() => {}); };
 const nativePath = (sessionId: string) => `/shorts/native/${encodeURIComponent(sessionId)}`;
 /** Server-side warm-up of the first media for a prefetched lease; advisory only. */
 export const warmShortNative = (sessionId: string, signal: AbortSignal) => api<{ ready: boolean }>(`${nativePath(sessionId)}/warm`, { method: "POST", body: {}, signal });

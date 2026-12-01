@@ -1,8 +1,9 @@
+import { useQueryClient } from "@tanstack/react-query";
 import type Hls from "hls.js";
 import { AlertCircle, Play } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import type { ShortsNativeSession } from "../../api/shorts";
-import { ApiError } from "../../lib/api";
+import { ApiError, currentProfileId } from "../../lib/api";
 import { useDevicePrefs } from "../../lib/device-prefs";
 import { NativePool } from "./shorts-native-pool";
 import { ShortsCaptions } from "./ShortsCaptions";
@@ -41,6 +42,7 @@ export function ShortsNativePlayer({ itemKey, title, session, pool, ahead, quali
   /** `onPlaying` follows every resume; `onStarted` fires once per attempt (prefetch hangs off it). */
   onPlaying: () => void; onStarted: () => void; onEnded: () => void; onEmbed: () => void;
 }) {
+  const queries = useQueryClient();
   const video = useRef<HTMLVideoElement>(null);
   const seek = useRef<HTMLInputElement>(null);
   const [time, setTime] = useState({ at: 0, duration: 0 });
@@ -152,8 +154,20 @@ export function ShortsNativePlayer({ itemKey, title, session, pool, ahead, quali
       used = true;
       setPhase("loading");
       setPrepared(prepared);
+      pool.prepareNext(aheadRef.current);
       start(prepared).catch(() => fail("error"));
-    }, error => fail(error instanceof ApiError && error.status === 422 ? "unavailable" : "error"));
+    }, error => {
+      if (stopped) return;
+      if (error instanceof ApiError && error.code === "shorts-home-changed") {
+        used = true; // never return a rejected home reservation to the pool
+        window.clearTimeout(prepareTimer);
+        void queries.invalidateQueries({ queryKey: ["shorts", currentProfileId()] }).then(() => {
+          if (!stopped) setRound(value => value + 1);
+        });
+        return;
+      }
+      fail(error instanceof ApiError && error.status === 422 ? "unavailable" : "error");
+    });
     return stop;
   }, [itemKey, round]); // eslint-disable-line react-hooks/exhaustive-deps
 
