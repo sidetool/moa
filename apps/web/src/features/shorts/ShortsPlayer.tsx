@@ -3,11 +3,12 @@ import { useEffect, useRef, useState } from "react";
 import { markShortFailed, markShortSeen, shortsTrailers } from "../../api/shorts";
 import { isVideoUnavailable, loadYouTubeApi, trailerKeys, youtubeEmbedUrl, YOUTUBE_ENDED, YOUTUBE_PLAYING, type YouTubePlayer } from "../../lib/youtube";
 import { Spinner } from "../../components/ui";
+import type { TrailerLists } from "./trailer-lists";
 
 const READY_TIMEOUT = 15_000;
 const LIST_TIMEOUT = 10_000;
 const SEEN_AFTER = 5_000;
-const AUTO_NEXT_DELAY = 1_600;
+const AUTO_NEXT_DELAY = 600; // long enough to read the short notice, short enough not to wait on it
 
 /** Per-feed memory shared by every player of one feed session. */
 export interface ShortsSession {
@@ -60,8 +61,10 @@ type Phase = "list" | "list-error" | "loading" | "ready" | "blocked" | "none" | 
 export interface ShortsControl { play(): void }
 
 /** Mount only while the slide is settled, mostly on screen and the page is visible; unmounting is the stop. */
-export function ShortsPlayer({ itemKey, title, session, control, muted, onMuted, onBlocked, onPlaying, onEnded, autoNext, onAutoNext }: {
+export function ShortsPlayer({ itemKey, title, session, lists, control, muted, onMuted, onBlocked, onPlaying, onEnded, autoNext, onAutoNext }: {
   itemKey: string; title: string; session: ShortsSession; control: React.RefObject<ShortsControl | null>;
+  /** The feed's shared trailer lists; without it the list is asked for on mount. */
+  lists?: TrailerLists;
   muted: boolean; onMuted: (muted: boolean) => void; onBlocked: (blocked: boolean) => void;
   onPlaying: () => void; onEnded: () => void;
   /** Whether an unplayable work may hand over to the next one by itself. */
@@ -80,20 +83,22 @@ export function ShortsPlayer({ itemKey, title, session, control, muted, onMuted,
   const callbacks = useRef({ onMuted, onBlocked, onPlaying, onEnded, onAutoNext });
   callbacks.current = { onMuted, onBlocked, onPlaying, onEnded, onAutoNext };
 
-  // Only the selected work's references are requested.
+  // The selected work's references, from the feed's lists when one is already known or on its way.
+  // The player script loads alongside, so the first visit doesn't wait for the two in turn.
   useEffect(() => {
     let live = true;
     const control = new AbortController();
     const timer = window.setTimeout(() => control.abort(), LIST_TIMEOUT);
     setPhase("list");
-    shortsTrailers(itemKey, control.signal).then(data => {
+    loadYouTubeApi().catch(() => {}); // a failure is retried and shown by the player below
+    (lists ? lists.get(itemKey, control.signal, listRound > 0) : shortsTrailers(itemKey, control.signal)).then(data => {
       if (!live) return;
       const found = trailerKeys({ trailers: Array.isArray(data?.trailers) ? data.trailers : [] });
       setKeys(found); setIndex(0);
       setPhase(found.length ? "loading" : "none");
     }, () => { if (live) setPhase("list-error"); }).finally(() => window.clearTimeout(timer));
     return () => { live = false; window.clearTimeout(timer); control.abort(); };
-  }, [itemKey, listRound]);
+  }, [itemKey, listRound, lists]);
 
   // One player per candidate; `live` drops late events from a replaced or closed player.
   const key = phase === "list" || phase === "list-error" ? undefined : keys[index];
