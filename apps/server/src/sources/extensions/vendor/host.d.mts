@@ -1,3 +1,4 @@
+export function tryBackgroundExtension<T>(task: () => Promise<T>): Promise<T> | undefined;
 export class ExtensionRuntimeError extends Error {
   readonly code: string;
 }

@@ -1,7 +1,8 @@
 import { catalogFreshMs } from '../system/catalog-refresh.js';
 import { ByeDpi } from '../network/byedpi.js';
 import { SourceIdentities } from './identity.js';
-import { SourceQueue, type SourceLane } from './queue.js';
+import { tryBackgroundExtension } from './extensions/vendor/host.mjs';
+import { BackgroundDeferred, SourceQueue, type SourceLane } from './queue.js';
 import { isInlineHls } from '../playback/inline-hls.js';
 import { SourceBrowser } from './browser.js';
 import { CacheStats } from '../system/cache-stats.js';
@@ -152,8 +153,24 @@ export class Sources {
     if (!row || installed && (!row.code || !row.enabled)) throw new ApiFailure(404, 'source-unavailable');
     return row;
   }
-  async serial<T>(id: string, task: () => Promise<T>, lane: SourceLane = 'exclusive'): Promise<T> {
+  private supportsBackground(id: string) {
+    return Boolean(this.db.get(`SELECT 1 FROM source_entries e LEFT JOIN source_network n ON n.source_id=e.id
+      WHERE e.id=? AND e.enabled=1 AND e.code IS NOT NULL AND COALESCE(n.browser,0)=0
+      AND json_extract(COALESCE(e.installed_entry,e.entry),'$.format')='mangayomi-js'`, id));
+  }
+
+  private tryBackground<T>(id: string, task: () => Promise<T>) {
+    if (this.removing.has(id) || !this.queues.idle(id) || !this.supportsBackground(id)) return;
+    return tryBackgroundExtension(() => this.queues.run(id, 'background', task));
+  }
+
+  async serial<T>(id: string, task: () => Promise<T>, lane: SourceLane | 'spare' = 'exclusive'): Promise<T> {
     if (this.removing.has(id)) throw new ApiFailure(409, 'source-removing');
+    if (lane === 'spare') {
+      const work = this.tryBackground(id, task);
+      if (!work) throw new BackgroundDeferred();
+      return work;
+    }
     // APK packages share native worker state and retain their exclusive package lane.
     if (lane !== 'exclusive' && JSON.parse(this.row(id).installed_entry || this.row(id).entry).format === 'aniyomi-apk') lane = 'exclusive';
     try { return await this.queues.run(id, lane, () => { this.abort.signal.throwIfAborted(); return task(); }); }
@@ -534,13 +551,13 @@ export class Sources {
     }
   }
   // Filter positions can change at the source; coalesce concurrent reads but always revalidate.
-  private async schema(id: string): Promise<BrowseSchema> {
+  private async schema(id: string, lowPriority = false): Promise<BrowseSchema> {
     if (this.removing.has(id)) return Promise.reject(new ApiFailure(409, 'source-removing'));
     this.row(id);
     return this.reads.read(id,'schema',{freshMs:0,staleMs:0,background:false,fallback:false,cache:false},current=>this.serial(id,async()=>{
       current();
       const schema = await this.schemaValue(id); current(); return schema;
-    }, 'background'));
+    }, lowPriority ? 'spare' : 'background'));
   }
   private async schemaValue(id:string):Promise<BrowseSchema> {
     const raw=await this.readCall(id,'filters') as {browse:Omit<BrowseSchema,'revision'>};
@@ -570,7 +587,7 @@ export class Sources {
     const ids=result.ids.filter(mid=>this.db.get('SELECT 1 FROM media WHERE id=?',mid));
     return {items:this.catalog.kids.filter(ids.map(id=>({id})),profile).map(({id:mid})=>this.catalog.card(this.db.get('SELECT * FROM media WHERE id=?',mid)!,profile)),page,hasNextPage:result.more,refreshing:result.refreshing, cached:result.cached};
   }
-  private async browsePage(id: string, mode: string, page: number, query: string, selection?: BrowseSelection, preferCached = false) {
+  private async browsePage(id: string, mode: string, page: number, query: string, selection?: BrowseSelection, preferCached = false, lowPriority = false) {
     if (this.removing.has(id)) throw new ApiFailure(409, 'source-removing');
     this.row(id);
     // Validation also shares its schema read. Do it outside the source lane to avoid nested queue waits.
@@ -578,7 +595,7 @@ export class Sources {
     if(query || selection?.filters.length)mode='search';
     const cacheKey='browse:'+key(mode,String(page),query,JSON.stringify(selection||null));
     const cached = this.reads.has(id, cacheKey);
-    const result=await this.reads.read(id,cacheKey,{freshMs:catalogFreshMs(this.db,mode==='search'?6*60*60_000:5*60_000),staleMs:Infinity,empty:value=>!(value as {ids:string[]}).ids.length,operation:mode==='search'?'search':'list'},current=>this.serial(id,async()=>{
+    const result=await this.reads.read(id,cacheKey,{freshMs:catalogFreshMs(this.db,mode==='search'?6*60*60_000:5*60_000),staleMs:Infinity,background:this.supportsBackground(id),empty:value=>!(value as {ids:string[]}).ids.length,operation:mode==='search'?'search':'list'},(current,background)=>this.serial(id,async()=>{
       current();this.row(id);
       // A preference update can enter the lane after the first validation. Check again before using positional values.
       if(selection)await this.checkFilters(id,selection,await this.schemaValue(id));
@@ -591,7 +608,7 @@ export class Sources {
       const ids:string[]=[];
       this.db.transaction(()=>{for(const item of items){const mid=this.putItem(id,item);if(mid&&!ids.includes(mid))ids.push(mid);}});
       return {ids,more:Boolean(raw.hasNextPage)};
-    }, 'background'));
+    }, background || lowPriority ? 'spare' : 'background'));
     this.row(id);
     return {...result, cached, refreshing:this.reads.pending(id,cacheKey)};
   }
@@ -616,13 +633,13 @@ export class Sources {
     this.preloads.set(id, job);
     const signal = AbortSignal.any([job.abort.signal, this.abort.signal]);
     job.work = this.trackRead(id, async () => {
-      const schema = await this.schema(id);
+      const schema = await this.schema(id,true);
       const mode = schema.availableModes.includes('popular') ? 'popular' : schema.availableModes.includes('latest') ? 'latest' : undefined;
       if (!mode) throw new ApiFailure(400, 'source-preload-unavailable');
       const seen = new Set<string>(), started = Date.now();
       for (let page = 1; page <= 500; page++) {
         signal.throwIfAborted();
-        const result = await this.browsePage(id, mode, page, '');
+        const result = await this.browsePage(id, mode, page, '', undefined, false, true);
         signal.throwIfAborted();
         const before = seen.size;
         for (const mid of result.ids) seen.add(mid);
@@ -669,7 +686,7 @@ export class Sources {
     if (mapping.detail_at > 0 || this.db.get('SELECT 1 FROM source_detail_observations WHERE media_id=? AND episode_ids IS NOT NULL', id)) {
       this.reads.prime(mapping.source_id, cacheKey, hasEpisodes, mapping.detail_at);
     }
-    return this.reads.read(mapping.source_id,cacheKey,{freshMs:this.detailFreshMs(id),staleMs:Infinity,emptyStaleMs:Infinity,empty:value=>value===false || value===true && !hasEpisodes,force},(current,background)=>this.serial(mapping.source_id, async () => {
+    return this.reads.read(mapping.source_id,cacheKey,{freshMs:this.detailFreshMs(id),staleMs:Infinity,emptyStaleMs:Infinity,background:this.supportsBackground(mapping.source_id),empty:value=>value===false || value===true && !hasEpisodes,force},(current,background)=>this.serial(mapping.source_id, async () => {
       current();const row = this.row(mapping.source_id);
       const entry = JSON.parse(row.installed_entry || row.entry);
       const title=this.db.get('SELECT title FROM media WHERE id=?',id)?.title||'';
@@ -712,7 +729,7 @@ export class Sources {
         this.db.run('UPDATE source_media SET detail_at=? WHERE media_id=?', Date.now(), id);
       });
       return parsed.length > 0;
-    }, background ? 'background' : lane));
+    }, background || lane === 'background' ? 'spare' : lane));
   }
   remoteEpisode(episodeId: string, includeWithdrawn = false) {
     const episodes = includeWithdrawn ? 'episodes' : 'available_episodes';

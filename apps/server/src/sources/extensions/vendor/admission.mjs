@@ -20,6 +20,21 @@ export class ExtensionAdmission {
     this.queue = [];
   }
 
+  // Reserve synchronously so speculative work never enters a wait queue.
+  reserveIdle() {
+    if (this.active || this.queue.length) return;
+    this.active++;
+    return () => this.release();
+  }
+
+  release() {
+    this.active--;
+    while (this.active < this.concurrency && this.queue.length) {
+      const next = this.queue.shift();
+      if (!next.settled) this.start(next);
+    }
+  }
+
   run(task, signal) {
     if (signal?.aborted) return Promise.reject(new Error('cancelled'));
     if (this.active >= this.concurrency && this.queue.length >= this.queueLimit)
@@ -67,12 +82,6 @@ export class ExtensionAdmission {
         (result) => entry.finish(undefined, result),
         (error) => entry.finish(error),
       )
-      .finally(() => {
-        this.active--;
-        while (this.active < this.concurrency && this.queue.length) {
-          const next = this.queue.shift();
-          if (!next.settled) this.start(next);
-        }
-      });
+      .finally(() => this.release());
   }
 }

@@ -457,6 +457,12 @@ test('HTTP source browse and detail signal ongoing work while retaining the cach
   gate = new Promise(resolve => { release = resolve; });
   const oldLists = await Promise.all(Array.from({ length: 6 }, () => get(browse)));
   assert.ok(oldLists.every(page => page.items[0].title === 'Saved list' && page.refreshing));
+  // A second stale refresh cannot queue behind the first. Its cached title stays usable.
+  assert.equal((await get(detail)).seasons[0].episodes.length, 1);
+  assert.equal(detailCalls, 1);
+  release();
+  await sources['queues'].drain();
+  gate = new Promise(resolve => { release = resolve; });
   const oldDetails = await Promise.all(Array.from({ length: 6 }, () => get(detail)));
   assert.ok(oldDetails.every(title => title.seasons[0].episodes.length === 1 && title.refreshing));
   assert.equal(listCalls, 2);
@@ -513,4 +519,43 @@ test('watchlist checks use completed-title freshness and share the per-minute bu
   assert.equal(started.filter(id => id.startsWith('alice')).length, 10);
   assert.equal(started.filter(id => id.startsWith('bob')).length, 10);
   assert.ok(!started.some(id => id.endsWith('00')), 'stable completed shows are still fresh after two hours');
+});
+
+test('a running background detail never serializes another source’s foreground videos', async t => {
+  const { invokeMangayomi } = await import('../src/sources/extensions/index.js');
+  const dir = await workDirectory();
+  const db = new Store(dir);
+  let entered!: () => void, release!: () => void;
+  const started = new Promise<void>(resolve => { entered = resolve; });
+  const blocked = new Promise<void>(resolve => { release = resolve; });
+  const sources = new Sources(db, new Catalog(db), input => invokeMangayomi(input, async () => {
+    entered();
+    await blocked;
+    return { statusCode: 200, bytes: Buffer.from('ok'), headers: {}, contentType: 'text/plain', url: 'https://fixture.invalid' };
+  }));
+  t.after(async () => { release(); await sources.close(); db.close(); await rm(dir, { recursive: true }); });
+  for (const id of ['one', 'two']) {
+    seedSource(db, id);
+    db.run('UPDATE source_entries SET code=? WHERE id=?', `class DefaultExtension extends MProvider {
+      async getDetail(){if ('${id}'==='one') await new Client().get('https://fixture.invalid');return {name:'One',chapters:[]}}
+      async getVideoList(){return [{quality:'720p',url:'https://fixture.invalid/movie.mp4'}]}
+    }`, id);
+    db.run('INSERT INTO media VALUES(?,NULL,?,\'series\',\'{}\',\'2026\')', id, id);
+    db.run('INSERT INTO source_media VALUES(?,?,?,0)', id, id, '/work');
+  }
+  db.run("INSERT INTO episodes VALUES('episode','two',1,1,'e',0,NULL)");
+  db.run("INSERT INTO source_episodes VALUES('episode','/e')");
+  const refresh = sources.detail('one', true, 'background');
+  try {
+    await Promise.race([started, refresh.then(() => { throw Error('refresh did not reach transport'); })]);
+    const videos = await Promise.race([
+      sources.videos('episode'),
+      setTimeout(6000, undefined, { ref: false }).then(() => { throw Error('foreground waited for blocked refresh'); }),
+    ]);
+    assert.equal(videos.length, 1);
+    const refused = sources.detail('two', true, 'background');
+    const opened = sources.detail('two', true);
+    await assert.rejects(refused, /source-busy/);
+    await opened;
+  } finally { release(); await refresh; }
 });
