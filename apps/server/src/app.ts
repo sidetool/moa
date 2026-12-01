@@ -12,7 +12,7 @@ import { config as makeConfig, type Config } from './config.js';
 import { Store } from './db.js';
 import { registerDownloadRoutes } from './downloads/routes.js';
 import { Downloads } from './downloads/service.js';
-import { params } from './http.js';
+import { params, requestDevice } from './http.js';
 import { registerLibraryRoutes } from './library/routes.js';
 import { Library } from './library/service.js';
 import { AniListClient } from './metadata/anilist-client.js';
@@ -158,6 +158,7 @@ export async function buildApp(overrides: Partial<Config> = {}, logger = true, s
       if (typeof header !== 'string' || !db.get('SELECT id FROM profiles WHERE id=? AND account_id=?', header, req.moaAccount.id)) throw new ApiFailure(401, 'profile-required');
       req.moaProfile = header;
       pins.assert(header, req);
+      if (!sessionAsset && req.method !== 'DELETE') remotePlayback.preparations.profileChanged(req.moaAccount.id, header, requestDevice(req));
     }
     if (sessionAsset) {
       const sessionId = params(req).sessionId;
@@ -186,10 +187,10 @@ export async function buildApp(overrides: Partial<Config> = {}, logger = true, s
   registerTranslationRoutes(app, { jimaku, translations, subtitleLibrary });
 
   app.get('/api/health', async () => ({ ok: true, version: '0.1.0' }));
-  registerSettingsRoutes(app, { db });
+  registerSettingsRoutes(app, { db, onSettingsChange: (account, profile, device) => remotePlayback.preparations.settingsChanged(account, profile, device) });
   registerCatalogRoutes(app, { db, catalog, groups, tmdb, sources, franchises, youtube, pins });
   registerLibraryRoutes(app, { db, cfg, library, playback });
-  registerPlaybackRoutes(app, { db, catalog, sources, playback, remotePlayback, downloads, subtitleLibrary, online, translations, casting, enrichment, generalMarkers });
+  registerPlaybackRoutes(app, { db, pins, catalog, sources, playback, remotePlayback, downloads, subtitleLibrary, online, translations, casting, enrichment, generalMarkers });
   registerSubtitleRoutes(app, { subtitleLibrary, online, playback, remotePlayback });
   registerDownloadRoutes(app, { downloads });
   let web = false;

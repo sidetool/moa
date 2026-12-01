@@ -5,7 +5,7 @@ import type { Catalog } from '../catalog/service.js';
 import type { TitleGroups } from '../catalog/title-groups.js';
 import type { Config } from '../config.js';
 import type { Store } from '../db.js';
-import { idParams, object, pageQuery, params, profile, query, string } from '../http.js';
+import { idParams, object, pageQuery, params, profile, query, requestDevice, string } from '../http.js';
 import type { RemotePlayback } from '../playback/remote.js';
 import type { Playback } from '../playback/service.js';
 import type { Sources } from '../sources/service.js';
@@ -51,11 +51,12 @@ export function registerProfileRoutes(app: FastifyInstance, { db, cfg, pins, onl
     return reply.code(204).send();
   });
   app.get('/api/profiles', async req => db.all('SELECT * FROM profiles WHERE account_id=? ORDER BY created_at,id', req.moaAccount.id).map(toProfile));
-  app.post('/api/profiles/lock', async (req, reply) => { pins.lock(req, reply); return reply.code(204).send(); });
+  app.post('/api/profiles/lock', async (req, reply) => { pins.lock(req, reply); remotePlayback.preparations.profileChanged(req.moaAccount.id, '', requestDevice(req)); return reply.code(204).send(); });
   app.post('/api/profiles/:id/unlock', { schema: { params: idParams(), body: object({ pin: { type: 'string', pattern: '^[0-9]{4,8}$' } }, ['pin']) } }, async (req, reply) => {
     const id = params(req).id;
     if (!db.get('SELECT id FROM profiles WHERE id=? AND account_id=?', id, req.moaAccount.id)) throw new ApiFailure(404, 'profile-not-found');
     await pins.unlock(id, (req.body as { pin: string }).pin, req, reply);
+    remotePlayback.preparations.profileChanged(req.moaAccount.id, id, requestDevice(req));
     return reply.code(204).send();
   });
   app.post('/api/profiles', { schema: { body: object(profileFields, ['name']) } }, async (req, reply) => {

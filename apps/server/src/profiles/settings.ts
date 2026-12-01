@@ -1,7 +1,7 @@
 import { DEFAULT_DEVICE_SETTINGS, isPlayerShortcuts, type DefaultNavigationUpdate, type NavigationTab, type Settings } from '@moa/shared';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import type { Store } from '../db.js';
-import { object, profile } from '../http.js';
+import { object, profile, requestDevice } from '../http.js';
 import { browseSelection } from '../sources/schema.js';
 import { ApiFailure } from '../util.js';
 
@@ -10,8 +10,8 @@ const validateNavigation = (tabs: NavigationTab[] | null | undefined) => {
   if (tabs && (tabs[0]?.id !== 'home' || new Set(tabs.map(t => t.id)).size !== tabs.length)) throw new ApiFailure(400, 'invalid-navigation');
 };
 
-export function registerSettingsRoutes(app: FastifyInstance, { db }: {
-  db: Store;
+export function registerSettingsRoutes(app: FastifyInstance, { db, onSettingsChange }: {
+  db: Store; onSettingsChange: (account: string, profile: string, device?: string) => void;
 }) {
   app.get('/api/admin/default-navigation', async () => ({ navigation: db.defaultNavigation() }));
   app.put('/api/admin/default-navigation', { schema: { body: { oneOf: [
@@ -29,9 +29,9 @@ export function registerSettingsRoutes(app: FastifyInstance, { db }: {
   app.get('/api/settings', async req => db.settings(profile(req)));
   const deviceFields = { experimentalAnime4k: { type: 'boolean' }, playerShortcuts: { type: 'object' }, ...Object.fromEntries(Object.keys(DEFAULT_DEVICE_SETTINGS).filter(key => key in settingsFields).map(key => [key, settingsFields[key as keyof typeof settingsFields]])), shortsScreenFit: { type: ['boolean', 'null'] }, fullscreenOnPlay: { type: 'boolean' }, autoSkip: { type: 'boolean' }, seekStep: { type: 'integer', enum: [5, 10, 15, 30] }, holdSpeed: { type: 'number', enum: [1.25, 1.5, 2, 2.5, 3] }, videoFill: { type: 'boolean' }, seasonSwitcher: { type: 'boolean' }, titleGrouping: { type: 'boolean' } };
   const deviceScope = (req: FastifyRequest) => {
-    const id = req.headers['x-moa-device'];
-    if (typeof id !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(id)) throw new ApiFailure(400, 'invalid-device');
-    return [req.moaAccount.id, profile(req), id.toLowerCase()] as const;
+    const id = requestDevice(req);
+    if (!id) throw new ApiFailure(400, 'invalid-device');
+    return [req.moaAccount.id, profile(req), id] as const;
   };
   app.get('/api/settings/device', async (req, reply) => {
     const row = db.get('SELECT value FROM device_settings WHERE account_id=? AND profile_id=? AND device_id=?', ...deviceScope(req));
@@ -45,6 +45,7 @@ export function registerSettingsRoutes(app: FastifyInstance, { db }: {
     const row = db.get('SELECT value FROM device_settings WHERE account_id=? AND profile_id=? AND device_id=?', ...scope);
     const settings = { ...DEFAULT_DEVICE_SETTINGS, ...JSON.parse(row?.value || '{}'), ...(row && body.migrate ? {} : body.settings) };
     db.run('INSERT OR REPLACE INTO device_settings VALUES(?,?,?,?)', ...scope, JSON.stringify(settings));
+    onSettingsChange(...scope);
     return reply.header('Cache-Control', 'private, no-store').send({ settings });
   });
   app.patch('/api/settings', { preValidation: async req => {
@@ -59,6 +60,7 @@ export function registerSettingsRoutes(app: FastifyInstance, { db }: {
       db.run('INSERT OR REPLACE INTO settings VALUES(?,?)', profile(req), JSON.stringify(updated));
       if (!updated.showResumeScene) db.run('DELETE FROM resume_scenes WHERE profile_id=?', profile(req));
     });
+    onSettingsChange(req.moaAccount.id, profile(req));
     return updated;
   });
 }

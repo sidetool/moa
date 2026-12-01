@@ -1,9 +1,16 @@
+import { ApiFailure } from '../util.js';
+
+export class BackgroundDeferred extends ApiFailure {
+  constructor() { super(429, 'source-busy'); }
+}
+
 export type SourceLane = 'background' | 'interactive' | 'exclusive';
 interface Job { lane: SourceLane; start: () => void }
 interface Queue { jobs: Job[]; active: Set<SourceLane>; idle: (() => void)[] }
 /** One list lane and one reserved page/player lane; management operations exclude both. */
 export class SourceQueue {
   private queues = new Map<string, Queue>();
+  idle(id: string) { return !this.queues.has(id); }
   run<T>(id: string, lane: SourceLane, task: () => Promise<T>): Promise<T> {
     const queue = this.queues.get(id) || { jobs: [], active: new Set<SourceLane>(), idle: [] };
     if (queue.jobs.filter(job => job.lane === lane).length + Number(queue.active.has(lane)) >= 8) return Promise.reject(new Error('source-busy'));

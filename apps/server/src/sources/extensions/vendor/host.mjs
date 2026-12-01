@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import {
@@ -25,12 +26,29 @@ const admission = new ExtensionAdmission();
 // Reserve a process for a user waiting on a title/player, even if both list slots are occupied.
 const interactiveAdmission = new ExtensionAdmission({ concurrency: 1, queueLimit: 8 });
 
+const spareContext = new AsyncLocalStorage();
+
+// Borrow one ordinary slot. The second ordinary slot and the interactive slot
+// stay available, even until an abandoned helper has actually closed.
+export function tryBackgroundExtension(task) {
+  if (interactiveAdmission.active) return;
+  const release = admission.reserveIdle();
+  if (!release) return;
+  try {
+    return Promise.resolve(spareContext.run(true, task)).finally(release);
+  } catch (error) {
+    release();
+    throw error;
+  }
+}
+
 export async function runExtension(input) {
   // Bound retained source bytes before admission; queued invocations must not bypass the source limit.
   if (typeof input?.source !== 'string' || Buffer.byteLength(input.source) > MAX_SOURCE_BYTES)
     throw new ExtensionRuntimeError('invalid_invocation');
   try {
     jsonText(input.input ?? null, invocationJsonLimit(input.profile));
+    if (spareContext.getStore()) return await executeExtension(input);
     const lane = input.profile === 'mangayomi-v1' && ['detail', 'chapters', 'videos'].includes(input.input?.action) ? interactiveAdmission : admission;
     return await lane.run(() => executeExtension(input), input.signal);
   } catch (error) {
