@@ -132,6 +132,13 @@ export function ytDlpExtractor(binary:string):TrailerExtractor {
   };
 }
 
+// Signed media URLs carry Unix seconds in either the query or an HLS path component.
+function signedReuseUntil(value:string){
+  const url=new URL(value);
+  const stamps=[...url.searchParams.getAll('expire'),...Array.from(url.pathname.matchAll(/\/expire\/(\d+)(?=\/|$)/g),match=>match[1])];
+  return Math.min(Infinity,...stamps.filter(stamp=>/^\d+$/.test(stamp)).map(stamp=>Number(stamp)*1000-30_000));
+}
+
 type CachedAsset={body:Buffer;type:string;url:string;start:number;total:number};
 type Asset={url:string;headers:Record<string,string>;playlist:boolean;master?:boolean;cached?:CachedAsset;loading?:Promise<void>};
 type CaptionAsset=Caption & {content?:string;loading?:Promise<string>};
@@ -174,8 +181,7 @@ export class NativeShorts {
       combined.throwIfAborted();
       if(!selected)throw lastError||fail(422,'shorts-native-unavailable');
       if(!this.resolved.has(cacheKey)){
-        const signedExpiry=Number(new URL(selected.url).searchParams.get('expire'))*1000;
-        const expires=Math.min(this.now()+120_000,signedExpiry>0?signedExpiry-30_000:Infinity);
+        const expires=Math.min(this.now()+120_000,signedReuseUntil(selected.url));
         if(expires>this.now()){
           if(this.resolved.size>=64)this.resolved.delete(this.resolved.keys().next().value!);
           this.resolved.set(cacheKey,{value:selected,expires});

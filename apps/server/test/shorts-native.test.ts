@@ -133,6 +133,18 @@ test('prepared references are briefly reused only within the same profile, proxy
   }finally{native.close();}
 });
 
+test('reference reuse stops thirty seconds before the earliest signed query or path expiry',async()=>{
+  for(const suffix of ['?expire=1100','/expire/1100/master','/expire/1100/master?expire=1300','/expire/1300/master?expire=1100']){
+    let now=1_000_000,calls=0;
+    const native=new NativeShorts(async()=>{calls++;return {...selected,url:selected.url+suffix};},undefined,()=>now);
+    try{
+      const prepare=()=>native.prepare('a',[id],new AbortController().signal);
+      await prepare();now=1_069_999;await prepare();assert.equal(calls,1);
+      now++;await prepare();assert.equal(calls,2);
+    }finally{native.close();}
+  }
+});
+
 test('connection and extraction failures are not mislabeled unsupported media',async()=>{
   const {extractorFailure}=await import('../src/shorts/native.js');
   assert.equal(extractorFailure('Video unavailable').statusCode,422);
