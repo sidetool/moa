@@ -43,6 +43,14 @@ test('home resumes unlisted sources while tab discovery, profiles and completion
     assert.equal(resumed.id, 'unlisted');
     assert.equal(resumed.progress.episodeId, 'unlisted-next');
     assert.equal(resumed.progress.ratio, 0.45);
+    assert.equal(resumed.episodePreview.playTarget.episodeId, 'unlisted-next');
+    const fetchCards = async (url: string) => (await app.inject({ url, headers })).json();
+    for (const card of [global.hero[0], (await fetchCards('/api/media')).items.find((c: any) => c.id === 'listed'),
+      (await fetchCards('/api/watchlist')).find((c: any) => c.id === 'listed'),
+      (await fetchCards('/api/search?q=listed')).groups.flatMap((g: any) => g.items).find((c: any) => c.id === 'listed')]) {
+      assert.equal(card.episodePreview.episodes[0].id, 'listed-ep');
+      assert.equal(card.episodePreview.episodes[0].progress.position, 20);
+    }
     assert.deepEqual(global.hero.map((c: any) => c.id), ['listed']);
     assert.deepEqual(ids(global, 'watchlist'), ['listed']);
     assert.deepEqual(ids(await get('providers=source-a'), 'continue'), ['listed']);

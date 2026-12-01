@@ -1,10 +1,11 @@
 import type { Episode, EpisodeProgress, MediaCard, MediaDetail, MetadataCandidate, SearchGroup, HomeResponse, HistoryEntry, MediaType, Page, ProviderRef, Row } from '@moa/shared';
+import { parseSeason } from '../subtitles/korean/index.js';
 import { DetailPolicy } from './detail-policy.js';
 import { KidsPolicy } from '../profiles/kids.js';
 import { Store } from '../db.js';
 import { ApiFailure, normalize } from '../util.js';
 import { continueScenes } from '../profiles/resume-scenes.js';
-import { continueTarget, playTarget, summary } from '../profiles/progress.js';
+import { continueTarget, playTarget, playTargetFromResume, summary } from '../profiles/progress.js';
 import { videoStream, type Probe } from '../playback/probe.js';
 import { overlayCard, overlayDetail } from '../metadata/tmdb.js';
 
@@ -12,46 +13,123 @@ export const LOCAL_PROVIDER: ProviderRef = { id: 'local', name: '로컬 라이�
 export function episodeProgress(row: Record<string, any>): EpisodeProgress {
   return { position: row.position, duration: row.duration, completed: Boolean(row.completed), updatedAt: row.updated_at };
 }
+type Listing = { available: Episode[]; history: Episode[] };
+const emptyListing = (): Listing => ({ available: [], history: [] });
+
+function episodePreview(episodes: Episode[], target: MediaDetail['playTarget']) {
+  if (!target) return undefined;
+  const index = episodes.findIndex(e => e.id === target.episodeId);
+  const season = episodes[index].season;
+  // Only the nearest eleven neighbours on either side could belong to the preview.
+  const first = Math.max(0, index - 11);
+  const window = episodes.slice(first, index + 12).filter(e => e.season === season);
+  const center = window.findIndex(e => e.id === target.episodeId);
+  const start = Math.max(0, Math.min(center - 5, window.length - 12));
+  return { season, episodes: window.slice(start, start + 12), playTarget: target };
+}
+
 export class Catalog {
   /** Set when TMDB is configured; detail responses then report the link state. */
   metadata = false;
+  removingSources?: ReadonlySet<string>;
   kids: KidsPolicy;
   readonly details: DetailPolicy;
   constructor(public db: Store) {
     this.kids = new KidsPolicy(db);
     this.details = new DetailPolicy(db);
   }
-  private episodeListing(id: string, profile: string) {
-    const available: Episode[] = [], history: Episode[] = [];
+  private episodeListings(ids: string[], profile: string) {
+    const listings = new Map<string, Listing>();
     const rows = this.db.all(`SELECT e.*,p.position,p.duration AS progress_duration,p.completed,p.updated_at,w.episode_id AS withdrawn
       FROM episodes e LEFT JOIN progress p ON p.episode_id=e.id AND p.profile_id=?
       LEFT JOIN withdrawn_episodes w ON w.episode_id=e.id
-      WHERE e.media_id=? ORDER BY e.season,e.number,e.id`, profile,id);
+      WHERE e.media_id IN (SELECT value FROM json_each(?)) ORDER BY e.media_id,e.season,e.number,e.id`, profile, JSON.stringify(ids));
     for (const e of rows) {
       const p = e.updated_at !== null ? { ...e, duration: e.progress_duration } : undefined;
       const episode: Episode = { id: e.id, mediaId: e.media_id, season: e.season, number: e.number, title: e.title, duration: e.duration, ...(e.thumb ? { thumb: e.thumb } : {}), ...(p ? { progress: episodeProgress(p) } : {}) };
-      if (!e.withdrawn) available.push(episode);
-      if (episode.progress) history.push(episode);
+      const listing = listings.get(e.media_id) ?? emptyListing();
+      listings.set(e.media_id, listing);
+      if (!e.withdrawn) listing.available.push(episode);
+      if (episode.progress) listing.history.push(episode);
     }
-    return { available, history };
+    return listings;
+  }
+  private episodeListing(id: string, profile: string) {
+    return this.episodeListings([id], profile).get(id) ?? emptyListing();
   }
   episodes(id: string, profile: string) { return this.episodeListing(id, profile).available; }
-  card(row: Record<string, any>, profile: string, listing = this.episodeListing(row.id, profile)): MediaCard {
+  cardsById(ids: string[], profile: string, listings?: Map<string, Listing>): MediaCard[] {
+    // Library/search requests can cover thousands of titles. Release full episode lists between batches.
+    if (ids.length > 64) {
+      const cards: MediaCard[] = [];
+      for (let offset = 0; offset < ids.length; offset += 64) cards.push(...this.cardsById(ids.slice(offset, offset + 64), profile, listings));
+      return cards;
+    }
+    if (!ids.length) return [];
+    const selected = JSON.stringify([...new Set(ids)]);
+    const sources = this.db.get("SELECT 1 FROM sqlite_master WHERE name='source_media'");
+    const rows = this.kids.filter(this.db.all(`SELECT m.*,l.kind,l.tmdb_id,l.season,t.card,
+      w.media_id IS NOT NULL AS saved,
+      (SELECT json_group_object(season,title) FROM media_titles WHERE media_id=m.id AND original_title=m.title) AS titles
+      ${sources ? `,json_extract(p.entry,'$.lang') AS provider_lang,json_extract(se.entry,'$.lang') AS source_lang,
+        sm.source_id,se.enabled AND se.code!='' AS source_enabled,p.enabled AND p.code!='' AS provider_enabled` : ''}
+      FROM media m LEFT JOIN watchlist w ON w.media_id=m.id AND w.profile_id=?
+      LEFT JOIN tmdb_links l ON l.media_id=m.id AND l.status IN ('auto','manual')
+      LEFT JOIN tmdb_titles t ON t.kind=l.kind AND t.tmdb_id=l.tmdb_id
+      ${sources ? `LEFT JOIN source_media sm ON sm.media_id=m.id LEFT JOIN source_entries se ON se.id=sm.source_id
+        LEFT JOIN source_entries p ON p.id=json_extract(m.metadata,'$.provider.id')` : ''}
+      WHERE m.id IN (SELECT value FROM json_each(?))`, profile, selected), profile);
+    listings ??= this.episodeListings(rows.map(row => row.id), profile);
+    const seasons = new Map<string, [number, number]>();
+    // A resume thumbnail may come from cached TMDB metadata. Load only seasons with partial progress.
+    for (const row of rows) {
+      if (!row.card || row.kind !== 'tv') continue;
+      const local = (JSON.parse(row.metadata).provider?.kind ?? 'local') === 'local';
+      for (const episode of listings.get(row.id)?.history ?? []) {
+        if (episode.progress!.completed || !episode.progress!.position || episode.thumb) continue;
+        const season = (!local && row.season != null) ? row.season : episode.season;
+        seasons.set(`${row.tmdb_id}:${season}`, [row.tmdb_id, season]);
+      }
+    }
+    const cachedSeasons = new Map<string, string>();
+    if (seasons.size) {
+      for (const row of this.db.all(`SELECT s.* FROM json_each(?) k JOIN tmdb_seasons s
+        ON s.tmdb_id=json_extract(k.value,'$[0]') AND s.season=json_extract(k.value,'$[1]')`, JSON.stringify([...seasons.values()])))
+        cachedSeasons.set(`${row.tmdb_id}:${row.season}`, row.payload);
+    }
+    const cards = new Map(rows.map(row => [row.id, this.card(row, profile, listings.get(row.id) ?? emptyListing(), cachedSeasons)]));
+    return ids.flatMap(id => cards.has(id) ? [cards.get(id)!] : []);
+  }
+  card(row: Record<string, any>, profile: string, listing?: Listing, cachedSeasons?: Map<string,string>): MediaCard {
+    if (!listing) {
+      const card = this.cardsById([row.id], profile)[0];
+      if (!card) throw new ApiFailure(404, 'media-not-found');
+      return card;
+    }
     const { poster, backdrop, year, genres, provider, live } = JSON.parse(row.metadata);
     const episodes = listing.available;
-    const resume = !live ? continueTarget(episodes, row.type === 'movie', listing.history) : null;
+    const continued = continueTarget(episodes, row.type === 'movie', listing.history);
+    const resume = live ? null : continued;
     const current = resume && episodes.find(e => e.id === resume.episodeId);
-    return overlayCard(this.db, { id: row.id, title: this.db.displayTitle(row.id, row.title), type: row.type, provider: provider || LOCAL_PROVIDER, ...(live ? { badge: "LIVE" } : {}), addedAt: row.added_at,
+    const titles = cachedSeasons ? JSON.parse(row.titles) : {};
+    const titleSeason = parseSeason(row.title) ?? Math.max(...Object.keys(titles).map(Number));
+    const local = !provider || provider.kind === 'local';
+    const sourceVisible = (!row.source_id || row.source_enabled) && (local || row.provider_enabled) && !this.removingSources?.has(row.source_id ?? provider?.id);
+    const preview = cachedSeasons && sourceVisible
+      ? episodePreview(episodes, playTargetFromResume(episodes, continued)) : undefined;
+    return overlayCard(this.db, { id: row.id, title: cachedSeasons ? titles[titleSeason] || row.title : this.db.displayTitle(row.id, row.title), type: row.type, provider: provider || LOCAL_PROVIDER, ...(live ? { badge: "LIVE" } : {}), addedAt: row.added_at,
       ...(poster ? { poster } : {}), ...(backdrop ? { backdrop } : {}), ...(year ? { year } : {}), ...(genres?.length ? { genres } : {}),
       ...(row.type !== 'movie' ? { episodeCount: episodes.length } : {}),
-      inWatchlist: Boolean(this.db.get('SELECT 1 FROM watchlist WHERE profile_id=? AND media_id=?', profile, row.id)),
+      inWatchlist: cachedSeasons ? Boolean(row.saved) : Boolean(this.db.get('SELECT 1 FROM watchlist WHERE profile_id=? AND media_id=?', profile, row.id)),
+      ...(preview ? { episodePreview: preview } : {}),
       ...(resume ? { resume } : {}),
       ...(current?.progress && !current.progress.completed && current.progress.position > 0
         ? { progress: summary(current, current.progress, row.type === 'movie') } : {}),
-    }, !provider || provider.kind === 'local', episodes);
+    }, local, episodes, cachedSeasons ? { link: row.card ? row : undefined, original: row.title,
+      lang: row.provider_lang, sourceLang: row.source_lang, seasons: cachedSeasons } : undefined);
   }
   cards(profile: string, type?: MediaType): MediaCard[] {
-    return this.kids.filter(this.db.all(`SELECT * FROM media ${type ? 'WHERE type=?' : ''} ORDER BY added_at DESC,id`, ...(type ? [type] : [])), profile).map(m => this.card(m, profile));
+    return this.cardsById(this.db.all(`SELECT id FROM media ${type ? 'WHERE type=?' : ''} ORDER BY added_at DESC,id`, ...(type ? [type] : [])).map(m => m.id), profile);
   }
   detail(id: string, profile: string): MediaDetail {
     const row = this.db.get('SELECT * FROM media WHERE id=?', id);
@@ -73,27 +151,28 @@ export class Catalog {
     return detail;
   }
   watchlist(profile: string): MediaCard[] {
-    return this.kids.filter(this.db.all('SELECT m.* FROM media m JOIN watchlist w ON w.media_id=m.id WHERE w.profile_id=? ORDER BY w.added_at DESC', profile), profile).map(m => this.card(m, profile));
+    return this.cardsById(this.db.all('SELECT media_id FROM watchlist WHERE profile_id=? ORDER BY added_at DESC', profile).map(m => m.media_id), profile);
   }
   home(profile: string, type?: MediaType, providers?: string[], continueScope: 'tab' | 'all' = 'tab', watchlistScope: 'tab' | 'all' = 'tab', groupContinue?: (recent: MediaCard[], candidates: Record<string, any>[]) => MediaCard[]): HomeResponse {
     const allowed = (c: MediaCard) => providers ? providers.includes(c.provider.id) : c.provider.kind !== "local";
     const allRows = this.kids.filter(this.db.all(`SELECT * FROM media ${type ? 'WHERE type=?' : ''} ORDER BY added_at DESC,id`, ...(type ? [type] : [])), profile);
     const selectedRows = allRows.filter(row => { const provider = JSON.parse(row.metadata).provider || LOCAL_PROVIDER; return providers ? providers.includes(provider.id) : provider.kind !== 'local'; });
-    const hydrated = new Map<string, MediaCard>();
-    const card = (row: Record<string, any>) => { let value = hydrated.get(row.id); if (!value) { value = this.card(row, profile); hydrated.set(row.id, value); } return value; };
     // A saved title is personal state, independent of which sources populate the main Home tab.
     const watchlist = this.watchlist(profile).filter(c => (!type || c.type === type) && (watchlistScope === 'all' || allowed(c)));
     // Home resume history belongs to the profile, independently of tab discovery sources.
     const resumeRows = new Map((continueScope === 'all' ? allRows : selectedRows).map(row => [row.id, row]));
-    const recent = this.db.all(`SELECT e.media_id,MAX(p.updated_at) AS updated FROM progress p JOIN episodes e ON e.id=p.episode_id WHERE p.profile_id=? AND (p.position>0 OR p.completed=1) AND NOT EXISTS
+    const recentIds = this.db.all(`SELECT e.media_id,MAX(p.updated_at) AS updated FROM progress p JOIN episodes e ON e.id=p.episode_id WHERE p.profile_id=? AND (p.position>0 OR p.completed=1) AND NOT EXISTS
       (SELECT 1 FROM hidden_continue h WHERE h.profile_id=p.profile_id AND h.media_id=e.media_id)
       GROUP BY e.media_id ORDER BY updated DESC,e.media_id`, profile)
-      .flatMap(p => {
-        const row = resumeRows.get(p.media_id);
-        return row ? [card(row)] : [];
-      });
+      .map(p => p.media_id as string).filter(id => resumeRows.has(id));
+    const localIds = selectedRows.filter(row => { const provider = JSON.parse(row.metadata).provider; return !provider || provider.kind === 'local'; }).map(row => row.id);
+    const backdrops = new Set(this.db.all("SELECT l.media_id FROM tmdb_links l JOIN tmdb_titles t ON t.kind=l.kind AND t.tmdb_id=l.tmdb_id WHERE l.status IN ('auto','manual') AND json_extract(t.card,'$.backdrop') IS NOT NULL").map(row => row.media_id));
+    const heroIds = selectedRows.filter(row => JSON.parse(row.metadata).backdrop || backdrops.has(row.id)).slice(0, 5).map(row => row.id);
+    const hydrated = new Map(this.cardsById([...new Set([...recentIds, ...localIds, ...heroIds])], profile).map(card => [card.id, card]));
+    const select = (ids: string[]) => ids.map(id => hydrated.get(id)!);
+    const recent = select(recentIds);
     const ongoing = groupContinue ? groupContinue(recent, [...resumeRows.values()]) : recent.filter(card => card.resume);
-    const local = selectedRows.filter(row => { const provider = JSON.parse(row.metadata).provider; return !provider || provider.kind === 'local'; }).map(card);
+    const local = select(localIds);
     const rows: Row[] = [
       { id: 'continue', title: '이어보기', kind: 'continue', layout: 'landscape', items: continueScenes(this.db, profile, ongoing.slice(0, 30)), more: { path: '/history' } },
       { id: 'watchlist', title: '볼 목록', kind: 'watchlist', layout: 'poster', items: watchlist.slice(0, 30), more: { path: '/my-list' } },
@@ -103,8 +182,7 @@ export class Catalog {
       if (!type || type === t) rows.push({ id: t, title, kind: 'media', layout: 'poster', items: local.filter(c => c.type === t).slice(0, 30), more: { path: `/local?type=${t}` } });
     }
     for (const genre of [...new Set(local.flatMap(c => c.genres || []))].sort()) rows.push({ id: `genre:${genre}`, title: genre, kind: 'genre', layout: 'poster', items: local.filter(c => c.genres?.includes(genre)).slice(0, 30), more: { path: `/local/genre/${encodeURIComponent(genre)}` } });
-    const backdrops = new Set(this.db.all("SELECT l.media_id FROM tmdb_links l JOIN tmdb_titles t ON t.kind=l.kind AND t.tmdb_id=l.tmdb_id WHERE l.status IN ('auto','manual') AND json_extract(t.card,'$.backdrop') IS NOT NULL").map(row => row.media_id));
-    return { hero: selectedRows.filter(row => JSON.parse(row.metadata).backdrop || backdrops.has(row.id)).slice(0, 5).map(card), rows: rows.filter(row => row.items.length > 0) };
+    return { hero: select(heroIds), rows: rows.filter(row => row.items.length > 0) };
   }
   page<T>(items: T[], page: number, size = 40): Page<T> { return { items: items.slice((page - 1) * size, page * size), page, hasNextPage: items.length > page * size, total: items.length }; }
   history(profile: string, page: number, grouped = this.db.settings(profile).groupHistory): Page<HistoryEntry> {
@@ -117,16 +195,12 @@ export class Catalog {
       return !grouped || count === 0;
     });
     const paged = this.page(filtered, page);
-    const titles = new Map<string, { media: MediaCard; episodes: Map<string, Episode> }>();
+    const ids = [...new Set<string>(paged.items.map(record => record.media_id))];
+    const listings = this.episodeListings(ids, profile);
+    const cards = new Map(this.cardsById(ids, profile, listings).map(card => [card.id, card]));
+    const episodes = new Map([...listings.values()].flatMap(listing => listing.history.map(ep => [ep.id, ep] as const)));
     const items = paged.items.map(record => {
-      let title = titles.get(record.media_id);
-      if (!title) {
-        const listing = this.episodeListing(record.media_id, profile);
-        const row = this.db.get('SELECT * FROM media WHERE id=?', record.media_id)!;
-        title = { media: this.card(row, profile, listing), episodes: new Map(listing.history.map(episode => [episode.id, episode])) };
-        titles.set(record.media_id, title);
-      }
-      return { media: title.media, episode: title.episodes.get(record.episode_id)!, watchedAt: record.updated_at, ...(grouped ? { groupedCount: counts.get(record.media_id)! } : {}) };
+      return { media: cards.get(record.media_id)!, episode: episodes.get(record.episode_id)!, watchedAt: record.updated_at, ...(grouped ? { groupedCount: counts.get(record.media_id)! } : {}) };
     });
     return { ...paged, items };
   }
@@ -156,13 +230,12 @@ export class Catalog {
     // Keep the existing order of title, alias and confirmed identity matches ahead of genre-only hits.
     const titles = rows.filter(row => titleIds.has(row.id));
     const genres = rows.filter(row => genreIds.has(row.id) && !titleIds.has(row.id));
-    const found = this.kids.filter([...titles, ...genres], profile);
+    const found = this.cardsById([...titles, ...genres].map(row => row.id), profile);
     const groups = new Map<string, SearchGroup>();
     groups.set(LOCAL_PROVIDER.id, { provider: LOCAL_PROVIDER, items: [] });
-    for (const row of found) {
-      const card = this.card(row, profile);
+    for (const card of found) {
       const group = groups.get(card.provider.id) || { provider: card.provider, items: [] };
-      group.items.push(titleIds.has(row.id) ? card : { ...card, genreMatch: true });
+      group.items.push(titleIds.has(card.id) ? card : { ...card, genreMatch: true });
       groups.set(card.provider.id, group);
     }
     return { query, groups: [...groups.values()] };

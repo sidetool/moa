@@ -662,10 +662,13 @@ export function linkInfo(db: Store, id: string, enabled: boolean): MetadataLink 
   return { status: row.status, ...(row.kind ? { kind: row.kind, id: row.tmdb_id } : {}), ...(row.season != null ? { season: row.season } : {}), ...(title ? { title: JSON.parse(title.card).title } : {}) };
 }
 /** Remote titles prefer TMDB artwork; local libraries keep their own files first. */
-export function overlayCard<T extends MediaCard>(db: Store, card: T, local: boolean, episodes?: Episode[]): T {
-  const row = linked(db, card.id);
-  const original = card.originalTitle || db.get('SELECT title FROM media WHERE id=?',card.id)?.title || card.title;
-  if (!local && db.get("SELECT 1 FROM sqlite_master WHERE name='source_entries'")) {
+export function overlayCard<T extends MediaCard>(db: Store, card: T, local: boolean, episodes?: Episode[], batch?: {
+  link?: Record<string, any>; original: string; lang?: string; sourceLang?: string; seasons: Map<string,string>;
+}): T {
+  const row = batch ? batch.link : linked(db, card.id);
+  const original = card.originalTitle || batch?.original || db.get('SELECT title FROM media WHERE id=?',card.id)?.title || card.title;
+  if (!local && batch?.lang) card = { ...card, provider: { ...card.provider, lang: batch.lang } };
+  if (!local && !batch && db.get("SELECT 1 FROM sqlite_master WHERE name='source_entries'")) {
     const entry = db.get('SELECT entry FROM source_entries WHERE id=?', card.provider.id);
     const lang = entry && JSON.parse(entry.entry).lang;
     if (lang) card = { ...card, provider: { ...card.provider, lang } };
@@ -681,7 +684,8 @@ export function overlayCard<T extends MediaCard>(db: Store, card: T, local: bool
     const targetId = resume.episodeId;
     const target = episodes.find(episode => episode.id === targetId);
     if (target) {
-      const cached = cachedSeason(db, row.tmdb_id, !local && row.season != null ? row.season : target.season);
+      const seasonNumber = !local && row.season != null ? row.season : target.season;
+      const cached: EpisodeInfo[] | undefined = batch ? JSON.parse(batch.seasons.get(`${row.tmdb_id}:${seasonNumber}`) ?? 'null') : cachedSeason(db, row.tmdb_id, seasonNumber);
       if (cached?.length) {
         const season = episodes.filter(episode => episode.season === target.season);
         const thumb = matchSeasonEpisodes(season, cached).get(target.number)?.still;
@@ -689,16 +693,17 @@ export function overlayCard<T extends MediaCard>(db: Store, card: T, local: bool
       }
     }
   }
+  const foreign = !local && (batch ? Boolean(batch.sourceLang && !/^ko(?:-|$)/i.test(batch.sourceLang)) : foreignSource(db, card.id).foreign);
   const sourceSeason = parseSeasonInfo(original);
   const inferredSeason = row.kind === 'tv' && !local && !sourceSeason.final ? sourceSeason.season ?? 1 : undefined;
   const parsed = parseSeasonInfo(original, { season: row.season ?? inferredSeason, seasons: Object.keys(info.seasons || {}).map(Number), kind: row.kind });
   return {
     ...card,
     ...(resume ? { resume } : {}),
-    baseTitle: !local && foreignSource(db,card.id).foreign && /[가-힣]/.test(info.title) ? parseSeasonInfo(info.title).baseTitle : parsed.baseTitle,
+    baseTitle: foreign && /[가-힣]/.test(info.title) ? parseSeasonInfo(info.title).baseTitle : parsed.baseTitle,
     seasonInfo: parsed.seasonInfo,
     audio: parsed.audio,
-    ...(!local && foreignSource(db,card.id).foreign && /[가-힣]/.test(info.title) ? { title: localizedTitle(info.title, original), originalTitle: original } : {}),
+    ...(foreign && /[가-힣]/.test(info.title) ? { title: localizedTitle(info.title, original), originalTitle: original } : {}),
     ...(prefer(card.poster, poster) ? { poster: prefer(card.poster, poster) } : {}),
     ...(info.backdrop || card.backdrop ? { backdrop: info.backdrop || card.backdrop } : {}),
     ...(info.logo ? { logo: info.logo } : {}),

@@ -39,6 +39,7 @@ export class Sources {
   private navigationRevision = new Map<string,number>();
   private failedNavigation = new Map<string,{source:string;until:number}>();
   constructor(public db: Store, public catalog: Catalog, private runtime = invokeMangayomi, private fetchCode = fetchExtension, private fetchRegistry = fetchRepository, public apk = new ApkBridge(), private browser = new SourceBrowser(), private byedpi = new ByeDpi()) {
+    catalog.removingSources = this.removing;
     db.db.exec(`CREATE TABLE IF NOT EXISTS server_network(id INTEGER PRIMARY KEY CHECK(id=1),proxy TEXT NOT NULL,revision INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS source_entries(id TEXT PRIMARY KEY,repository TEXT NOT NULL,entry TEXT NOT NULL,installed_entry TEXT,code TEXT,sha256 TEXT,preferences TEXT NOT NULL DEFAULT '{}',enabled INTEGER NOT NULL DEFAULT 0,type TEXT NOT NULL DEFAULT 'series',live INTEGER NOT NULL DEFAULT 0);
       CREATE TABLE IF NOT EXISTS source_network(source_id TEXT PRIMARY KEY REFERENCES source_entries(id) ON DELETE CASCADE,proxy TEXT NOT NULL DEFAULT '',browser INTEGER NOT NULL DEFAULT 0 CHECK(browser IN (0,1)));
@@ -567,8 +568,7 @@ export class Sources {
   }
   private async browseRead(id: string, profile: string, mode: string, page: number, query: string, selection?: BrowseSelection, preferCached = false) {
     const result = await this.browsePage(id, mode, page, query, selection, preferCached);
-    const ids=result.ids.filter(mid=>this.db.get('SELECT 1 FROM media WHERE id=?',mid));
-    return {items:this.catalog.kids.filter(ids.map(id=>({id})),profile).map(({id:mid})=>this.catalog.card(this.db.get('SELECT * FROM media WHERE id=?',mid)!,profile)),page,hasNextPage:result.more,refreshing:result.refreshing, cached:result.cached};
+    return {items:this.catalog.cardsById(result.ids, profile),page,hasNextPage:result.more,refreshing:result.refreshing, cached:result.cached};
   }
   private async browsePage(id: string, mode: string, page: number, query: string, selection?: BrowseSelection, preferCached = false) {
     if (this.removing.has(id)) throw new ApiFailure(409, 'source-removing');
