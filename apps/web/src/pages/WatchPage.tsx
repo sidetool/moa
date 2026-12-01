@@ -1,3 +1,5 @@
+import { preloadEpisodeHls, rememberPlaybackFormat } from '../player/playback/hls-preload';
+import { NextPreparation, useCanPreloadPlayback } from '../player/playback/next-preparation';
 import { mergePlaybackMarkers } from '../player/playback/skip-markers';
 import { nextUpTiming } from '../player/playback/next-up';
 import { Anime4kStatusNote, type Anime4kFailure, type Anime4kStatus } from '../player/playback/Anime4kStatusNote';
@@ -20,7 +22,7 @@ import { subtitlesOffForTitle, rememberSubtitlesOff, useEpisodeSubtitleOffset, s
 import { enterFullscreen } from "../lib/playback-fullscreen";
 import { documentPipSupported, useDocumentPip } from "../player/playback/document-pip";
 import { useDevicePrefs, setDevicePref } from "../lib/device-prefs";
-import { isRemoteMode, type RemotePlayerEvent } from "../lib/remote";
+import { isRemoteMode, remoteKey, type RemotePlayerEvent } from "../lib/remote";
 import { PlaybackSources } from '../features/settings/PlaybackSources';
 import {
   ArrowLeft, Captions, Check, ChevronLeft, ChevronRight, CloudDownload, Download, FileUp, ExternalLink, FastForward, Pencil, Search, ListVideo, Maximize, Minimize, Pause, PictureInPicture2,
@@ -67,7 +69,8 @@ const REVISION_MAX_WAIT = 45_000;
 type PlaybackLocation = "auto" | "source";
 type Session = PlaybackSession & { saved?: boolean; resumeFromHistory?: boolean };
 
-function useSession(episodeId: string, startOverride: number | null, initialLocation: PlaybackLocation, initialResume: boolean) {
+function useSession(episodeId: string, startOverride: number | null, initialLocation: PlaybackLocation, initialResume: boolean, nextPreparation: NextPreparation) {
+  const queryClient = useQueryClient();
   const [session, setSession] = useState<Session | null>(null);
   const [location, setLocation] = useState(initialLocation);
   const [error, setError] = useState<string | null>(null);
@@ -87,16 +90,19 @@ function useSession(episodeId: string, startOverride: number | null, initialLoca
     preparePlayback(async () => {
       if (cancelled) return;
       const resumeFromHistory = initialSession.current && (resumeAt.current === null || initialResume);
+      if (initialSession.current) preloadEpisodeHls(episodeId, queryClient);
+      const prepareId = initialSession.current ? nextPreparation.take(episodeId) : undefined;
       initialSession.current = false;
       const result = await api<Session>("/playback", {
         method: "POST",
-        body: { episodeId, capabilities: detectCapabilities(compatible), audioTrackId, streamId, ...(location !== "auto" ? { location } : {}), ...(resumeAt.current !== null ? { startPosition: resumeAt.current } : {}) }
+        body: { episodeId, prepareId, capabilities: detectCapabilities(compatible), audioTrackId, streamId, ...(location !== "auto" ? { location } : {}), ...(resumeAt.current !== null ? { startPosition: resumeAt.current } : {}) }
       });
       created = result;
       if (cancelled) await retirePlayback(result.sessionId, result.runtimeDependent);
       else {
         // Reopening a stream or switching audio belongs to the current viewing. A later hide still wins.
         if (viewing.current?.episodeId !== episodeId) viewing.current = { episodeId, continueVisibility: result.continueVisibility, watchRevision: result.watchRevision };
+        rememberPlaybackFormat(result);
         setSession({ ...result, ...viewing.current, resumeFromHistory });
       }
     }).catch(e => { if (!cancelled) setError(e instanceof ApiError && e.code === "permission-denied" ? "영상 보기 권한이 없어요. 관리자에게 문의해 주세요." : e instanceof ApiError && e.code === "kids-restricted" ? KIDS_RESTRICTED : e instanceof ApiError && e.code === "apk_playback_capacity" ? "다른 기기에서 재생 중입니다. 재생이 끝난 뒤 다시 시도해 주세요." : e instanceof ApiError && e.code === "no-streams" ? "소스에서 재생할 영상을 찾지 못했습니다." : e instanceof ApiError && ["unsupported-stream-format", "unsupported-inline-hls"].includes(e.code) ? "소스가 반환한 영상 형식을 지원하지 않습니다." : "재생을 준비하지 못했습니다."); });
@@ -104,7 +110,7 @@ function useSession(episodeId: string, startOverride: number | null, initialLoca
       cancelled = true;
       if (created) void retirePlayback(created.sessionId, created.runtimeDependent);
     };
-  }, [episodeId, audioTrackId, streamId, compatible, attempt, location]);
+  }, [episodeId, audioTrackId, streamId, compatible, attempt, location, nextPreparation, queryClient]);
 
   const switchAudio = (id: string, at: number) => { failedStreams.current.clear(); resumeAt.current = at; setSession(null); setAudioTrackId(id); };
   const switchStream = (id: string, at: number) => { failedStreams.current.clear(); resumeAt.current = at; setSession(null); setStreamId(id); };
@@ -151,11 +157,17 @@ export function WatchPage() {
   const [slot] = useState(() => Object.assign(document.createElement("div"), { className: "watch-player-slot" }));
   useLayoutEffect(() => { if (slot.ownerDocument === document) fullscreenHost.current?.append(slot); }, [slot]);
   const pip = useDocumentPip(slot, fullscreenHost);
+  const [nextPreparation] = useState(() => new NextPreparation());
+  useEffect(() => {
+    const cancel = () => nextPreparation.cancel();
+    window.addEventListener('pagehide', cancel);
+    return () => { window.removeEventListener('pagehide', cancel); cancel(); };
+  }, [nextPreparation]);
   // The fullscreen target survives episode changes; only playback state resets.
-  return <div className="watch-fullscreen-host" ref={fullscreenHost}>{createPortal(<WatchPlayer key={episodeId} episodeId={episodeId} speed={speed} onSpeed={rate => setSpeedChoice({ profile, rate })} fullscreenHost={fullscreenHost} pip={pip} />, slot)}</div>;
+  return <div className="watch-fullscreen-host" ref={fullscreenHost}>{createPortal(<WatchPlayer nextPreparation={nextPreparation} key={episodeId} episodeId={episodeId} speed={speed} onSpeed={rate => setSpeedChoice({ profile, rate })} fullscreenHost={fullscreenHost} pip={pip} />, slot)}</div>;
 }
 
-function WatchPlayer({ episodeId, speed, onSpeed, fullscreenHost, pip: documentPip }: { episodeId: string; speed: number; onSpeed: (rate: number) => void; fullscreenHost: RefObject<HTMLDivElement | null>; pip: ReturnType<typeof useDocumentPip> }) {
+function WatchPlayer({ nextPreparation, episodeId, speed, onSpeed, fullscreenHost, pip: documentPip }: { nextPreparation: NextPreparation; episodeId: string; speed: number; onSpeed: (rate: number) => void; fullscreenHost: RefObject<HTMLDivElement | null>; pip: ReturnType<typeof useDocumentPip> }) {
   const pipWindow = documentPip.pipWindow;
   const [params, setParams] = useSearchParams();
   const navigate = useNavigate();
@@ -167,7 +179,7 @@ function WatchPlayer({ episodeId, speed, onSpeed, fullscreenHost, pip: documentP
   const canTranslate = admin || Boolean(account?.permissions?.includes('subtitles.translate'));
   const carried = useLocation().state as { subtitle?: SubtitleTrack } | null;
   const t = params.get("t");
-  const { retry, session, error: sessionError, switchAudio, audioTrackId, switchStream, advanceStream, compatible, switchCompatibility, location: playbackLocation, switchLocation } = useSession(episodeId, t === null ? null : Number(t), params.get("location") === "source" ? "source" : "auto", params.get("resume") === "1");
+  const { retry, session, error: sessionError, switchAudio, audioTrackId, switchStream, advanceStream, compatible, switchCompatibility, location: playbackLocation, switchLocation } = useSession(episodeId, t === null ? null : Number(t), params.get("location") === "source" ? "source" : "auto", params.get("resume") === "1", nextPreparation);
   // Only asked when the viewer chose the source over a saved copy, to offer the way back.
   const savedCopy = useEpisodeDownload(episodeId, playbackLocation === "source").data?.saved;
   const changeLocation = (value: PlaybackLocation) => {
@@ -548,14 +560,10 @@ function WatchPlayer({ episodeId, speed, onSpeed, fullscreenHost, pip: documentP
     };
     // A newer revision keeps its current cues visible while the replacement loads.
     const copyChanged = previous.track?.url.startsWith('blob:') || track?.url.startsWith('blob:');
-    let load: Promise<void>;
-    if (sameId && !sameUrl && !copyChanged && previous.track?.format === track.format) {
-      load = controller.replace(track);
-      if (track.format === 'ass') load = load.catch(() => active() ? controller.show(track) : undefined);
-    } else load = controller.show(track, reportFailure);
-    void load.then(() => {
+    const revision = Boolean(sameId && !sameUrl && !copyChanged && previous.track?.format === track?.format);
+    void controller.select(track, revision, Boolean(airplayMedia), reportFailure).then(() => {
       if (active()) controller.setOffset(airplayMedia ? 0 : subOffsetRef.current);
-    }).catch(reportFailure);
+    });
   }, [renderTrack, session, airplayMedia, subtitleRetry]);
 
   useEffect(() => {
@@ -913,7 +921,15 @@ function WatchPlayer({ episodeId, speed, onSpeed, fullscreenHost, pip: documentP
   const pendingTimer = useRef(0);
   const holdStart = useRef(0);
   const lastNudge = useRef(0);
-  const nudgeSeek = (direction: 1 | -1, held: boolean) => {
+  const pendingKey = useRef<string | null>(null);
+  const commitRemoteSeek = () => {
+    window.clearTimeout(pendingTimer.current);
+    if (pendingSeek.current !== null && video.current) video.current.currentTime = pendingSeek.current;
+    pendingKey.current = null;
+    pendingSeek.current = null;
+    setRemoteSeek(null);
+  };
+  const nudgeSeek = (direction: 1 | -1, held: boolean, key: string) => {
     resumeNextChecked.current = true;
     const v = video.current;
     if (!v || live) return;
@@ -924,17 +940,22 @@ function WatchPlayer({ episodeId, speed, onSpeed, fullscreenHost, pip: documentP
     lastNudge.current = now;
     const delta = direction * step * (now - holdStart.current > 1500 ? 3 : 1);
     const target = Math.max(0, Math.min((v.duration || total) - 0.5, (pendingSeek.current ?? v.currentTime) + delta));
+    pendingKey.current = key;
     pendingSeek.current = target;
     setRemoteSeek(target);
     const offset = Math.round(target - v.currentTime);
     setFlash({ key: Date.now(), side: offset < 0 ? "left" : "right", label: `${offset > 0 ? "+" : ""}${offset}초` });
     window.clearTimeout(pendingTimer.current);
-    pendingTimer.current = window.setTimeout(() => {
-      if (pendingSeek.current !== null && video.current) video.current.currentTime = pendingSeek.current;
-      pendingSeek.current = null; setRemoteSeek(null);
-    }, 500);
+    pendingTimer.current = window.setTimeout(commitRemoteSeek, 500);
   };
-  useEffect(() => () => window.clearTimeout(pendingTimer.current), []);
+  useEffect(() => {
+    setRemoteSeek(null);
+    return () => {
+      window.clearTimeout(pendingTimer.current);
+      pendingKey.current = null;
+      pendingSeek.current = null;
+    };
+  }, [session?.sessionId]);
   const changeVolume = (value: number) => {
     const v = video.current;
     const next = Math.max(0, Math.min(1, value));
@@ -976,8 +997,9 @@ function WatchPlayer({ episodeId, speed, onSpeed, fullscreenHost, pip: documentP
   const goNext = useCallback(() => {
     if (!session?.next) return;
     saveProgress();
+    nextPreparation.transfer(session.next.episodeId);
     navigate(`/watch/${encodeURIComponent(session.next.episodeId)}`, { replace: true });
-  }, [session, navigate, saveProgress]);
+  }, [session, navigate, saveProgress, nextPreparation]);
   const back = () => {
     if (document.fullscreenElement) void document.exitFullscreen();
     if (window.history.state?.idx > 0) navigate(-1);
@@ -1079,6 +1101,17 @@ function WatchPlayer({ episodeId, speed, onSpeed, fullscreenHost, pip: documentP
   // Crossing EOF must not restart a countdown that began just before the end.
   const atEnd = ended || video.current?.ended === true;
   const canCountDown = showNext && autoplay && (!markersPending || atEnd) && !nextCancelled && (playing || atEnd) && !waiting && !panel && !sourcePicker;
+  const preloadAllowed = useCanPreloadPlayback();
+  const nextEpisodeId = session?.next?.episodeId;
+  const countdownAt = markersPending ? total : postCredits ? Math.max(creditsAt, creditsEnd) : creditsAt;
+  const secondsToNext = canCountDown && countdown !== null ? countdown
+    : Math.max(0, countdownAt - time) / (video.current?.playbackRate || speed) + delay;
+  const prepareNext = preloadAllowed && autoplay && !live && duration > 0 && (playing || atEnd)
+    && !nextCancelled && !nextDismissed && !panel && !sourcePicker && !casting && !airplayMedia
+    && !waiting && !fatal && secondsToNext <= 8;
+  useEffect(() => {
+    if (prepareNext && nextEpisodeId) return nextPreparation.start(nextEpisodeId, compatible);
+  }, [prepareNext, session?.sessionId, nextEpisodeId, compatible, nextPreparation]);
   useEffect(() => {
     if (!canCountDown) { setCountdown(null); return; }
     setCountdown(delay);
@@ -1152,8 +1185,8 @@ function WatchPlayer({ episodeId, speed, onSpeed, fullscreenHost, pip: documentP
         if (key === "MediaPlay") void v?.play().catch(()=>{});
         else if (key === "MediaPause") v?.pause();
         else if (key === "MediaPlayPause") togglePlay();
-        else if (key === "MediaFastForward") nudgeSeek(1, event.detail.original.repeat);
-        else if (key === "MediaRewind") nudgeSeek(-1, event.detail.original.repeat);
+        else if (key === "MediaFastForward") nudgeSeek(1, event.detail.original.repeat, key);
+        else if (key === "MediaRewind") nudgeSeek(-1, event.detail.original.repeat, key);
         else if (key === "MediaStop") back();
         else return;
         poke(); handled(); return;
@@ -1172,7 +1205,7 @@ function WatchPlayer({ episodeId, speed, onSpeed, fullscreenHost, pip: documentP
       if (panel || sourcePicker) return;
       const sideways = key === "ArrowLeft" || key === "ArrowRight";
       if (sideways && !live && !inOffer && (active()?.getAttribute("role") === "slider" || !chrome)) {
-        nudgeSeek(key === "ArrowLeft" ? -1 : 1, event.detail.original.repeat); poke();
+        nudgeSeek(key === "ArrowLeft" ? -1 : 1, event.detail.original.repeat, key); poke();
         if (!chrome) requestAnimationFrame(() => bar.current?.focus());
         handled(); return;
       }
@@ -1241,6 +1274,11 @@ function WatchPlayer({ episodeId, speed, onSpeed, fullscreenHost, pip: documentP
       if (showNext && nextCancelled) armNextHide();
     };
     const onKeyUp = (event: KeyboardEvent) => {
+      if (pendingKey.current !== null && remoteKey(event) === pendingKey.current) {
+        commitRemoteSeek();
+        event.preventDefault();
+        return;
+      }
       if (event.code !== 'Space' && event.key !== ' ' || holdOrigin.current !== 'space') return;
       event.preventDefault();
       const wasBoosting = endPress();

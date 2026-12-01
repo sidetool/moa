@@ -93,7 +93,7 @@ try {
   const open = async () => { await page.mouse.move(100, 100); await page.getByRole('button', { name: '자막 및 음성', exact: true }).click(); };
   const close = () => page.getByRole('button', { name: '닫기', exact: true }).click();
   const selected = label => page.waitForFunction(label => [...document.querySelectorAll('.panel-subs .opt.is-active')].some(element => element.textContent.includes(label)), label);
-  const shown = part => page.waitForFunction(part => document.querySelector('track')?.src.includes(part), part);
+  const shown = part => page.waitForFunction(part => document.querySelector('track')?.track.cues?.[0]?.text.includes(part), part);
   const toSource = async otherEpisode => {
     await page.mouse.move(100, 100);
     await page.getByRole('button', { name: '재생 설정', exact: true }).click();
@@ -107,10 +107,11 @@ try {
   };
   await page.goto(`${base}watch/e1`); await ready(); await open();
   await page.getByRole('button', { name: 'English', exact: true }).click(); await shown('english');
-  const previousUrl = await page.locator('track').getAttribute('src');
+  const fixturePath = () => page.locator('track').evaluate(el => el.track.cues[0].text);
+  const previousPath = await fixturePath();
   reordered = true;
   await page.reload(); await ready(); await open(); await selected('English'); await shown('english');
-  assert.notEqual(await page.locator('track').getAttribute('src'), previousUrl);
+  assert.notEqual(await fixturePath(), previousPath);
   await page.getByRole('button', { name: '끄기', exact: true }).click();
   await page.reload(); await ready(); await open(); await selected('끄기');
   await close(); await toSource(false); await open(); await selected('끄기');
@@ -150,7 +151,7 @@ try {
   await other.addInitScript(() => { localStorage.setItem('moa.profile', 'first'); localStorage.setItem('moa.fullscreenOnPlay', '0'); });
   await fixtures(other);
   await other.goto(`${base}watch/e2`);
-  await other.waitForFunction(() => document.querySelector('track')?.src.includes('english'));
+  await other.waitForFunction(() => document.querySelector('track')?.track.cues?.[0]?.text.includes('english'));
   assert.equal(await other.locator('.seek-marker').count(), 2);
   assert.equal(await other.locator('.seek-intro').getAttribute('title'), '오프닝 0:15–1:25');
   await other.mouse.move(100, 100);
@@ -179,7 +180,7 @@ try {
   });
   await other.evaluate(() => localStorage.removeItem('moa.deviceSettings:first'));
   await other.reload();
-  await other.waitForFunction(() => document.querySelector('track')?.src.includes('english'));
+  await other.waitForFunction(() => document.querySelector('track')?.track.cues?.[0]?.text.includes('english'));
   await other.mouse.move(100, 100);
   await other.getByRole('button', { name: '자막 및 음성', exact: true }).click();
   await other.getByRole('button', { name: /자막 설정/, exact: false }).click();

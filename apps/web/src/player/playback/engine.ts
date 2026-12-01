@@ -41,19 +41,28 @@ export interface EngineHandle {
 
 export type FatalHandler = (message: string) => void;
 
+let hlsModule: Promise<typeof import('hls.js')> | undefined;
+export function loadHls() {
+  return hlsModule ??= import('hls.js').catch(error => { hlsModule = undefined; throw error; });
+}
+
+export function isHlsSession(session: Pick<PlaybackSession, 'mime' | 'url'>) {
+  return session.mime === "application/vnd.apple.mpegurl" || /\.m3u8(\?|$)/.test(session.url);
+}
+
 /** Attach a playback session to a <video>. hls.js is loaded only when needed. */
 export async function attach(video: HTMLVideoElement, session: PlaybackSession, start: number, onFatal: FatalHandler, native = false, options: { preferredHeight?: number } = {}): Promise<EngineHandle> {
-  const isHls = session.mime === "application/vnd.apple.mpegurl" || /\.m3u8(\?|$)/.test(session.url);
+  const isHls = isHlsSession(session);
   const nativeError = () => onFatal("영상 데이터를 재생하지 못했습니다.");
   const noop: EngineHandle = { destroy() { video.removeEventListener("error",nativeError); video.removeAttribute("src"); video.load(); }, levels: () => [], level: () => -1, setLevel() {}, setPreferredHeight() {} };
 
-  if (native || !isHls || (!(await hlsSupported()) && video.canPlayType("application/vnd.apple.mpegurl"))) {
+  const HlsClass = !native && isHls ? (await loadHls()).default : undefined;
+  if (!HlsClass || (!HlsClass.isSupported() && video.canPlayType("application/vnd.apple.mpegurl"))) {
     video.addEventListener("error",nativeError);
     video.src = start > 0 ? `${session.url}#t=${start}` : session.url;
     return noop;
   }
 
-  const { default: HlsClass } = await import("hls.js");
   const fragments = !session.live && session.mode === 'direct' ? retainPlaybackFragments(session.sessionId, HlsClass.DefaultConfig.loader) : undefined;
   const hls: Hls = new HlsClass({
     ...(fragments && { fLoader: fragments.fLoader }),
@@ -88,11 +97,6 @@ export async function attach(video: HTMLVideoElement, session: PlaybackSession, 
     setLevel(index) { manualChoice = true; hls.currentLevel = index; },
     setPreferredHeight(height) { if (preferredHeight !== height) { preferredHeight = height; applyPreference(); } }
   };
-}
-
-async function hlsSupported() {
-  const { default: HlsClass } = await import("hls.js");
-  return HlsClass.isSupported();
 }
 
 /* ---------- Subtitles ---------- */
@@ -226,6 +230,55 @@ export class SubtitleController {
     document.fonts?.addEventListener("loadingdone", this.refreshVtt);
     if (typeof ResizeObserver !== "undefined") { this.resizeObserver = new ResizeObserver(this.refreshVtt); this.resizeObserver.observe(video); }
     if (typeof MutationObserver !== "undefined") { this.videoObserver = new MutationObserver(this.refreshVtt); this.videoObserver.observe(video, { attributes: true, attributeFilter: ["style", "class"] }); }
+  }
+
+  private download?: AbortController;
+  private subtitleUrl?: string;
+
+  private releaseSubtitleUrl() {
+    if (this.subtitleUrl) URL.revokeObjectURL(this.subtitleUrl);
+    this.subtitleUrl = undefined;
+  }
+
+  /** A default, showing native track can hold back the video's first playing event. */
+  async select(track: SubtitleTrack | null, revision: boolean, receiver: boolean, onError: () => void) {
+    this.download?.abort();
+    this.revision++;
+    if (!revision) {
+      this.clear();
+      this.releaseSubtitleUrl();
+    }
+    if (!track) return;
+    const request = new AbortController();
+    this.download = request;
+    let url: string | undefined;
+    try {
+      // An AirPlay receiver must be able to fetch the original network URL itself.
+      if (!receiver && !track.url.startsWith('blob:') && !track.url.startsWith('data:')) {
+        const response = await fetch(track.url, { signal: request.signal });
+        if (!response.ok) throw new Error('subtitle-load');
+        const blob = await response.blob();
+        if (request.signal.aborted) return;
+        url = URL.createObjectURL(blob.slice(0, blob.size, track.format === 'vtt' ? 'text/vtt' : 'text/plain'));
+      }
+      const source = url ? { ...track, url } : track;
+      if (revision) {
+        try { await this.replace(source); }
+        catch (error) {
+          if (source.format !== 'ass' || request.signal.aborted) throw error;
+          await this.show(source, onError);
+        }
+      } else await this.show(source, onError);
+      if (request.signal.aborted) return;
+      this.releaseSubtitleUrl();
+      this.subtitleUrl = url;
+      url = undefined;
+    } catch {
+      if (!request.signal.aborted) onError();
+    } finally {
+      if (url) URL.revokeObjectURL(url);
+      if (this.download === request) this.download = undefined;
+    }
   }
 
   async show(track: SubtitleTrack | null, onVttError?: () => void) {
@@ -462,7 +515,9 @@ export class SubtitleController {
   }
 
   destroy() {
+    this.download?.abort();
     this.clear();
+    this.releaseSubtitleUrl();
     this.resizeObserver?.disconnect();
     this.videoObserver?.disconnect();
     document.fonts?.removeEventListener("loadingdone", this.refreshVtt);
