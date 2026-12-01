@@ -142,11 +142,12 @@ function signedReuseUntil(value:string){
 type CachedAsset={body:Buffer;type:string;url:string;start:number;total:number};
 type Asset={url:string;headers:Record<string,string>;playlist:boolean;master?:boolean;cached?:CachedAsset;loading?:Promise<void>};
 type CaptionAsset=Caption & {content?:string;loading?:Promise<string>};
-type Session={captions:Map<string,CaptionAsset>;title:string;videoId:string;cleanups:Map<string,()=>void>;profile:string;expires:number;proxy?:string;abort:AbortController;assets:Map<string,Asset>;bytes:number;active:number;cacheKey:string;warming?:Promise<{ready:boolean}>};
+type Extraction={abort:AbortController;result:Promise<NativeTrailer>;users:number;foreground:number};
+type Session={spare:boolean;captions:Map<string,CaptionAsset>;title:string;videoId:string;cleanups:Map<string,()=>void>;profile:string;expires:number;proxy?:string;abort:AbortController;assets:Map<string,Asset>;bytes:number;active:number;cacheKey:string;warming?:Promise<{ready:boolean}>};
 /** Bounded, memory-only media leases. Neither URLs nor extraction metadata go to clients or persistent caches. */
 export class NativeShorts {
   private sessions=new Map<string,Session>();
-  private pending=new Set<AbortController>();
+  private pending=new Map<string,Extraction>();
   private resolved=new Map<string,{value:NativeTrailer;expires:number}>();
   private sweep:ReturnType<typeof setInterval>;
   private closed=false;
@@ -165,42 +166,95 @@ export class NativeShorts {
     if(s.assets.size>=1024)throw fail();
     const key=token();s.assets.set(key,asset);return `/api/playback/${id}/shorts/${key}`;
   }
-  async prepare(profile:string,ids:string[],signal:AbortSignal,proxy?:string){
+  private async extract(key:string,ids:string[],signal:AbortSignal,proxy?:string){
+    let lastError:ApiFailure|undefined;
+    for(const candidate of ids.slice(0,2)){
+      signal.throwIfAborted();
+      let selected:NativeTrailer;
+      try{selected=await this.extractor!(candidate,signal,proxy);}
+      catch(error){
+        signal.throwIfAborted();
+        if(error instanceof ApiFailure){if(error.error==='shorts-native-unconfigured')throw error;if(error.statusCode!==422)lastError=error;}
+        else lastError=fail();
+        continue;
+      }
+      signal.throwIfAborted();
+      const expires=Math.min(this.now()+120_000,signedReuseUntil(selected.url));
+      if(expires>this.now()){
+        if(this.resolved.size>=64)this.resolved.delete(this.resolved.keys().next().value!);
+        this.resolved.set(key,{value:selected,expires});
+      }
+      return selected;
+    }
+    throw lastError||fail(422,'shorts-native-unavailable');
+  }
+  private async reference(key:string,ids:string[],signal:AbortSignal,proxy:string|undefined,spare:boolean):Promise<NativeTrailer>{
+    signal.throwIfAborted();
     if(!this.available)throw fail(503,'shorts-native-unconfigured');
-    if(this.pending.size>=2)throw fail(503,'shorts-native-busy');
-    const abort=new AbortController();this.pending.add(abort);
-    const combined=AbortSignal.any([signal,abort.signal]);
-    try{
-      const cacheKey=createHash('sha256').update(JSON.stringify([profile,proxy||'',ids.slice(0,2)])).digest('hex');
-      for(const [key,row] of this.resolved)if(row.expires<=this.now())this.resolved.delete(key);
-      let selected=this.resolved.get(cacheKey)?.value,lastError:ApiFailure|undefined;
-      for(const candidate of selected?[]:ids.slice(0,2)){
-        combined.throwIfAborted();
-        try{selected=await this.extractor!(candidate,combined,proxy);break;}catch(error){combined.throwIfAborted();if(error instanceof ApiFailure){if(error.error==='shorts-native-unconfigured')throw error;if(error.statusCode!==422)lastError=error;}else lastError=fail();}
-      }
-      combined.throwIfAborted();
-      if(!selected)throw lastError||fail(422,'shorts-native-unavailable');
-      if(!this.resolved.has(cacheKey)){
-        const expires=Math.min(this.now()+120_000,signedReuseUntil(selected.url));
-        if(expires>this.now()){
-          if(this.resolved.size>=64)this.resolved.delete(this.resolved.keys().next().value!);
-          this.resolved.set(cacheKey,{value:selected,expires});
-        }
-      }
-      for(const [id,s] of this.sessions)if(s.expires<=this.now())this.release(id);
-      if(this.sessions.size>=32)throw fail(503,'shorts-native-busy');
-      const own=[...this.sessions.entries()].filter(([,s])=>s.profile===profile);
-      // Current playback plus two prepared next works; old leases are retired in order.
-      while(own.length>=3)this.release(own.shift()![0]);
-      const id=token(),s:Session={profile,expires:this.now()+TTL,proxy,abort:new AbortController(),assets:new Map(),bytes:0,active:0,cacheKey,title:selected.title||'Trailer',videoId:selected.videoId||ids[0],captions:new Map(),cleanups:new Map()};
-      const url=this.asset(id,s,{...selected,playlist:selected.mime!=='video/mp4'});
-      this.sessions.set(id,s);
-      const subtitles=(selected.subtitles||[]).map(caption=>{
-        const key=token();s.captions.set(key,{...caption});
-        return {id:key,label:caption.label,lang:caption.lang,auto:caption.auto,url:`/api/playback/${id}/shorts-captions/${key}`};
-      });
-      return {sessionId:id,url,mime:selected.mime,subtitles};
-    }finally{this.pending.delete(abort);}
+    const cached=this.resolved.get(key);
+    if(cached&&cached.expires>this.now())return cached.value;
+    let work=this.pending.get(key);
+    if(!work&&spare&&this.pending.size>=1)throw fail(503,'shorts-native-deferred');
+    if(!work&&this.pending.size>=2){
+      const background=[...this.pending.values()].find(job=>!job.foreground);
+      if(!background)throw fail(503,'shorts-native-busy');
+      background.abort.abort(fail(503,'shorts-native-deferred'));
+      await background.result.catch(()=>{});
+      return this.reference(key,ids,signal,proxy,spare);
+    }
+    if(work?.abort.signal.aborted){
+      await work.result.catch(()=>{});
+      return this.reference(key,ids,signal,proxy,spare);
+    }
+    if(!work){
+      const abort=new AbortController();
+      const result=this.extract(key,ids,abort.signal,proxy).finally(()=>this.pending.delete(key));
+      work={abort,result,users:0,foreground:0};
+      this.pending.set(key,work);
+    }
+    const job=work;
+    job.users++;if(!spare)job.foreground++;
+    return new Promise<NativeTrailer>((resolve,reject)=>{
+      let done=false;
+      const finish=()=>{
+        if(done)return false;
+        done=true;signal.removeEventListener('abort',cancel);
+        job.users--;if(!spare)job.foreground--;
+        return true;
+      };
+      const cancel=()=>{
+        if(!finish())return;
+        if(!job.users)job.abort.abort();
+        reject(signal.reason);
+      };
+      signal.addEventListener('abort',cancel,{once:true});
+      job.result.then(value=>{if(finish())resolve(value);},error=>{if(finish())reject(error);});
+      if(signal.aborted)cancel();
+    });
+  }
+  async prepare(profile:string,ids:string[],signal:AbortSignal,proxy?:string,spare=false){
+    const cacheKey=createHash('sha256').update(JSON.stringify([profile,proxy||'',ids.slice(0,2)])).digest('hex');
+    const selected=await this.reference(cacheKey,ids,signal,proxy,spare);
+    signal.throwIfAborted();if(!this.available)throw fail(503,'shorts-native-unconfigured');
+    for(const [id,s] of this.sessions)if(s.expires<=this.now())this.release(id);
+    const own=[...this.sessions].filter(([,s])=>s.profile===profile);
+    if(own.length>=3){
+      if(spare)throw fail(503,'shorts-native-deferred');
+      this.release((own.find(([,s])=>s.spare)??own[0])[0]);
+    }
+    if(this.sessions.size>=32){
+      const idle=[...this.sessions].find(([,s])=>s.spare);
+      if(spare||!idle)throw fail(503,spare?'shorts-native-deferred':'shorts-native-busy');
+      this.release(idle[0]);
+    }
+    const id=token(),s:Session={spare,profile,expires:this.now()+TTL,proxy,abort:new AbortController(),assets:new Map(),bytes:0,active:0,cacheKey,title:selected.title||'Trailer',videoId:selected.videoId||ids[0],captions:new Map(),cleanups:new Map()};
+    const url=this.asset(id,s,{...selected,playlist:selected.mime!=='video/mp4'});
+    this.sessions.set(id,s);
+    const subtitles=(selected.subtitles||[]).map(caption=>{
+      const key=token();s.captions.set(key,{...caption});
+      return {id:key,label:caption.label,lang:caption.lang,auto:caption.auto,url:`/api/playback/${id}/shorts-captions/${key}`};
+    });
+    return {sessionId:id,url,mime:selected.mime,subtitles};
   }
   private current(id:string,profile?:string){
     const s=this.sessions.get(id);
@@ -340,7 +394,7 @@ export class NativeShorts {
     if(s.active>=8||[...this.sessions.values()].reduce((n,row)=>n+row.active,0)>=32)throw fail(429,'shorts-native-busy');
     if(req.headers.range&&!/^bytes=\d{0,15}-\d{0,15}$/.test(req.headers.range))return reply.code(416).send();
     const abort=new AbortController(),signal=AbortSignal.any([s.abort.signal,abort.signal,AbortSignal.timeout(60_000)]);
-    const close=()=>abort.abort();reply.raw.once('close',close);s.active++;
+    const close=()=>abort.abort();reply.raw.once('close',close);s.active++;s.spare=false;
     let cleaned=false;
     const clean=()=>{if(cleaned)return;cleaned=true;s.active--;reply.raw.off('close',close);};
     try{
@@ -373,5 +427,5 @@ export class NativeShorts {
       return reply.code(status).type(asset.playlist?'application/vnd.apple.mpegurl':/^(video|audio)\//.test(type)?type:'application/octet-stream').send(response);
     }catch(error){clean();abort.abort();if(error instanceof ApiFailure)throw error;throw fail();}
   }
-  close(){this.closed=true;this.resolved.clear();clearInterval(this.sweep);for(const c of this.pending)c.abort();for(const id of this.sessions.keys())this.release(id);}
+  close(){this.closed=true;this.resolved.clear();clearInterval(this.sweep);for(const job of this.pending.values())job.abort.abort();for(const id of this.sessions.keys())this.release(id);}
 }

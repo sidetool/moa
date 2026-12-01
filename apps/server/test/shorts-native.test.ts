@@ -46,6 +46,33 @@ test('aborted preparations do not create leases; shutdown aborts workers and pre
   await assert.rejects(pending2);assert.equal(childSignal.aborted,true);
   await assert.rejects(native.prepare('a',[id],new AbortController().signal),{error:'shorts-native-unconfigured'});
 });
+test('sharing extraction preserves each caller’s cancellation and reserves foreground capacity',async()=>{
+  let calls=0,active=0,peak=0;
+  const finish=new Map<string,()=>void>();
+  const native=new NativeShorts(async(key,signal)=>{
+    calls++;active++;peak=Math.max(peak,active);
+    try{
+      await new Promise<void>((resolve,reject)=>{
+        finish.set(key,resolve);signal.addEventListener('abort',()=>reject(signal.reason),{once:true});
+      });
+      return selected;
+    }finally{active--;}
+  });
+  const prepare=(key:string,spare=false,control=new AbortController())=>native.prepare('a',[key],control.signal,undefined,spare);
+  try{
+    const first=new AbortController(),one=prepare(id,true,first),two=prepare(id);
+    first.abort();await assert.rejects(one);assert.equal(calls,1);finish.get(id)!();await two;
+    const background=prepare('b',true);
+    await assert.rejects(prepare('c',true),{error:'shorts-native-deferred'});
+    const front=prepare('d'),other=prepare('e');
+    await assert.rejects(background,{error:'shorts-native-deferred'});
+    await new Promise(resolve=>setImmediate(resolve));
+    finish.get('d')!();finish.get('e')!();
+    await Promise.all([front,other]);assert.equal(peak,2);
+    await assert.rejects(prepare(id,true),{error:'shorts-native-deferred'});
+  }finally{native.close();}
+});
+
 function reply(){
   const raw=new EventEmitter();let sent:any,code=200;const headers:Record<string,unknown>={};
   const reply:any={raw,header:(k:string,v:unknown)=>{headers[k]=v;return reply;},type:(v:string)=>{headers['content-type']=v;return reply;},code:(v:number)=>{code=v;return reply;},send:(v:unknown)=>{sent=v;return reply;}};

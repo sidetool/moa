@@ -152,6 +152,7 @@ export function ShortsNativePlayer({ itemKey, title, session, pool, ahead, quali
       used = true;
       setPhase("loading");
       setPrepared(prepared);
+      pool.prepareNext(aheadRef.current);
       start(prepared).catch(() => fail("error"));
     }, error => fail(error instanceof ApiError && error.status === 422 ? "unavailable" : "error"));
     return stop;

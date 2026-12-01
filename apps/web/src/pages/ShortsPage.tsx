@@ -152,6 +152,14 @@ function ShortsReel({ items, feed, replay, fit, onFit, fitError, native, quality
   useEffect(() => { if (!visible || !native) pool.current?.release(); }, [visible, native]);
   useEffect(() => { pool.current?.open(); return () => pool.current?.dispose(); }, []);
 
+  const firstKey = items[0]?.key;
+  useEffect(() => {
+    if (!native || !firstKey || activeRef.current !== 0) return;
+    let live = true;
+    queueMicrotask(() => { if (live && document.visibilityState === "visible") pool.current?.prime(firstKey, aheadOf(0)); });
+    return () => { live = false; };
+  }, [firstKey, native]); // eslint-disable-line react-hooks/exhaustive-deps
+
   // Mid-scroll the player goes as soon as its stage is half off screen, before the slide itself is.
   useEffect(() => {
     const stage = scroller.current?.querySelector(".shorts-slide.is-active .shorts-stage");

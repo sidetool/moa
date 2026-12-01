@@ -49,7 +49,7 @@ export const useShortsNative = (enabled: boolean) => useQuery({
 });
 export interface ShortsNativeSubtitle { id: string; label: string; lang: string; auto: boolean; url: string }
 export interface ShortsNativeSession { sessionId: string; url: string; mime: "video/mp4" | "application/vnd.apple.mpegurl"; subtitles?: ShortsNativeSubtitle[] }
-export const prepareShortNative = (key: string, signal: AbortSignal) => api<ShortsNativeSession>(`${path(key)}/native`, { method: "POST", body: {}, signal });
+export const prepareShortNative = (key: string, signal: AbortSignal, ahead = false) => api<ShortsNativeSession>(`${path(key)}/native`, { method: "POST", body: ahead ? { ahead } : {}, signal });
 export const closeShortNative = (sessionId: string) => { api<{ ok: true }>(`/shorts/native/${encodeURIComponent(sessionId)}`, { method: "DELETE", keepalive: true }).catch(() => {}); };
 const nativePath = (sessionId: string) => `/shorts/native/${encodeURIComponent(sessionId)}`;
 /** Server-side warm-up of the first media for a prefetched lease; advisory only. */

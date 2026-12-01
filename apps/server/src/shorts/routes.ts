@@ -17,7 +17,7 @@ export function registerShortsRoutes(app: FastifyInstance, { db, shorts, nativeS
   app.get('/api/shorts/:key/trailers', {schema:{params:shortsKey}}, async (req,reply) =>
     reply.header('Cache-Control','private, no-store').send(await shorts.trailers(profile(req),(req.params as {key:string}).key)));
   app.get('/api/shorts/native',async (_req,reply)=>reply.header('Cache-Control','private, no-store').send({available:nativeShorts.available}));
-  app.post('/api/shorts/:key/native',{schema:{params:shortsKey,body:object({})}},async(req,reply)=>{
+  app.post('/api/shorts/:key/native',{schema:{params:shortsKey,body:object({ahead:{type:'boolean'}})}},async(req,reply)=>{
     const owner=profile(req),abort=new AbortController();
     if(!req.moaAccount.permissions.includes('video.watch'))throw new ApiFailure(403,'permission-denied');
     if(db.settings(owner).shortsPlayback!=='native')throw new ApiFailure(403,'shorts-native-disabled');
@@ -28,7 +28,7 @@ export function registerShortsRoutes(app: FastifyInstance, { db, shorts, nativeS
     try{
       const {trailers}=await shorts.trailers(owner,params(req).key);
       abort.signal.throwIfAborted();
-      const prepared=await nativeShorts.prepare(owner,trailers,abort.signal,sources.proxy());lease=prepared.sessionId;
+      const prepared=await nativeShorts.prepare(owner,trailers,abort.signal,sources.proxy(),(req.body as {ahead?:boolean}).ahead===true);lease=prepared.sessionId;
       const row=db.get('SELECT kids,account_id FROM profiles WHERE id=?',owner),settings=db.settings(owner);
       if(!row||row.kids||row.account_id!==req.moaAccount.id||!settings.shortsEnabled||settings.shortsPlayback!=='native')throw new ApiFailure(403,'shorts-native-disabled');
       pins.assert(owner,req);abort.signal.throwIfAborted();
