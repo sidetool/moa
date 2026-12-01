@@ -1,5 +1,6 @@
 import { Readable } from 'node:stream';
-import { spawn } from 'node:child_process';
+import { ExtractorPool, type ExtractorOptions } from './extractor.js';
+export { extractorFailure } from './extractor.js';
 import { createHash, randomBytes } from 'node:crypto';
 import { publicStream } from '../sources/extensions/index.js';
 import type { FastifyReply, FastifyRequest } from 'fastify';
@@ -97,39 +98,14 @@ export function selectTrailerMaster(body:string):string {
     ...media.filter(line=>{const a=attr(line);return a.TYPE==='AUDIO'&&groups.has(a['GROUP-ID']);}),...variants,''].join('\n');
 }
 
-/** Classify only; raw stderr can contain credentials or signed URLs and must never leave the process. */
-export function extractorFailure(stderr:string):ApiFailure {
-  if(/sign in to confirm|confirm your age|age.restricted|login required|cookies are no longer valid/i.test(stderr))return fail(502,'shorts-native-auth-required');
-  if(/timed? out|timeout/i.test(stderr))return fail(504,'shorts-native-timeout');
-  if(/video unavailable|video is unavailable|private video|has been removed|not available in your country|requested format is not available/i.test(stderr))return fail(422,'shorts-native-unsupported');
-  return fail();
-}
-
-/** Fixed executable + fixed URL, no shell/config/plugins/account cookies. Child trees die on timeout, abort or exit. */
-export function ytDlpExtractor(binary:string):TrailerExtractor {
-  return async(id,signal,proxy)=>{
-    if(!/^[A-Za-z0-9_-]{11}$/.test(id))throw fail(400,'invalid-trailer');
-    signal.throwIfAborted();
-    const args=['--ignore-config','--no-plugin-dirs','--no-cache-dir','--no-playlist','--no-warnings','--no-progress',
-      '--use-extractors','^youtube$','--no-remote-components','--no-js-runtimes','--js-runtimes',`node:${process.execPath}`,
-      '--extractor-args','youtube:skip=translated_subs','--socket-timeout','12','--retries','0','--extractor-retries','0','--print','%(.{id,title,duration,is_live,has_drm,formats,http_headers,subtitles,automatic_captions})j','--skip-download',
-      '--proxy',proxy||'','--',`https://www.youtube.com/watch?v=${id}`];
-    const raw=await new Promise<string>((resolve,reject)=>{
-      const child=spawn(binary,args,{detached:process.platform!=='win32',stdio:['ignore','pipe','pipe'],env:{PATH:process.env.PATH,LANG:'C.UTF-8'}});
-      let text='',stderr='',size=0,done=false;
-      const kill=()=>{try{if(child.pid&&process.platform!=='win32')process.kill(-child.pid,'SIGKILL');else child.kill('SIGKILL');}catch{}};
-      const finish=(error?:Error)=>{if(done)return;done=true;clearTimeout(timer);signal.removeEventListener('abort',abort);kill();error?reject(error):resolve(text);};
-      const abort=()=>finish(fail(499,'shorts-native-cancelled'));
-      const timer=setTimeout(()=>finish(fail(504,'shorts-native-timeout')),40_000);timer.unref();
-      signal.addEventListener('abort',abort,{once:true});
-      child.stdout.on('data',(chunk:Buffer)=>{size+=chunk.length;if(size>4*1024*1024)finish(fail());else text+=chunk.toString('utf8');});
-      child.stderr.on('data',(chunk:Buffer)=>{stderr=(stderr+chunk.toString('utf8')).slice(-16_384);});
-      child.once('error',()=>finish(fail(503,'shorts-native-unconfigured')));
-      child.once('close',code=>finish(code===0?undefined:extractorFailure(stderr)));
-      if(signal.aborted)abort();
-    });
-    try{return selectNativeTrailer(JSON.parse(raw),id);}catch(e){if(e instanceof ApiFailure)throw e;throw fail();}
+export function ytDlpExtractor(binary: string, options?: ExtractorOptions) {
+  const pool = new ExtractorPool(binary, options);
+  const extract: TrailerExtractor = async (id, signal, proxy) => {
+    const raw = await pool.extract(id, signal, proxy);
+    try { return selectNativeTrailer(raw, id); }
+    catch (error) { if (error instanceof ApiFailure) throw error; throw fail(); }
   };
+  return Object.assign(extract, { close: () => pool.close() });
 }
 
 type CachedAsset={body:Buffer;type:string;url:string;start:number;total:number};
@@ -145,7 +121,7 @@ export class NativeShorts {
   private closed=false;
   private warming=0;
   private captionLoads=0;
-  constructor(private extractor:TrailerExtractor|undefined,private transport=publicStream,private now=Date.now){
+  constructor(private extractor:(TrailerExtractor & {close?:()=>void})|undefined,private transport=publicStream,private now=Date.now){
     this.sweep=setInterval(()=>{for(const [id,s] of this.sessions)if(s.expires<=this.now())this.release(id);},30_000);this.sweep.unref();
   }
   get available(){return Boolean(this.extractor)&&!this.closed;}
@@ -367,5 +343,5 @@ export class NativeShorts {
       return reply.code(status).type(asset.playlist?'application/vnd.apple.mpegurl':/^(video|audio)\//.test(type)?type:'application/octet-stream').send(response);
     }catch(error){clean();abort.abort();if(error instanceof ApiFailure)throw error;throw fail();}
   }
-  close(){this.closed=true;this.resolved.clear();clearInterval(this.sweep);for(const c of this.pending)c.abort();for(const id of this.sessions.keys())this.release(id);}
+  close(){this.closed=true;this.extractor?.close?.();this.resolved.clear();clearInterval(this.sweep);for(const c of this.pending)c.abort();for(const id of this.sessions.keys())this.release(id);}
 }
