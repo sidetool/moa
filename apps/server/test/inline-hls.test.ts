@@ -143,17 +143,17 @@ test('rejected APK formats release their lease; accepted mixed results keep the 
   const { Sources } = await import('../src/sources/service.js');
   const released:string[]=[];
   const videos:any=Object.assign([{url:'data:text/html;base64,Zml4dHVyZQ=='}],{apkLease:'fixture-lease'});
-  const source:any={
+  const source=Object.assign(Object.create(Sources.prototype), {
     remoteEpisode:()=>({source_id:'s',url:'episode'}),
     serial:(_id:string,task:()=>Promise<unknown>)=>task(),
     navigationCall:async()=>({result:videos,url:'episode',current:()=>{}}),
     apk:{release:(lease:string)=>{released.push(lease);}},
-  };
-  await assert.rejects(Sources.prototype.videos.call(source,'e'),/unsupported-stream-format/);
+  });
+  await assert.rejects(source.videos('e'),/unsupported-stream-format/);
   assert.deepEqual(released,['fixture-lease']);
   released.length=0;
   videos.push({url:'https://media.example.com/video.mp4'});
-  const result=await Sources.prototype.videos.call(source,'e');
+  const result=await source.videos('e');
   assert.equal(result.length,1);assert.equal(result.apkLease,'fixture-lease');
   assert.deepEqual(released,[]);
 });

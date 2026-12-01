@@ -1,3 +1,5 @@
+import { PlaybackPreparations } from './preparations.js';
+import type { ExtractedVideos } from '../sources/apk-bridge.js';
 import { parseInlineHls } from './inline-hls.js';
 import { preferredSourceIndex, sourceVideoHeight } from './quality.js';
 import { APK_RELAY } from '../sources/apk-bridge.js';
@@ -37,8 +39,10 @@ export function rewritePlaylist(body: string, base: string, map: (url: string) =
 }
 export class RemotePlayback {
   sessions = new Map<string,RemoteSession>();
+  readonly preparations: PlaybackPreparations;
   private timer: NodeJS.Timeout;
   constructor(private db: Store, private catalog: Catalog, private sources: Sources, private transport = publicStream, private online?: OnlineSubtitles, private clock = Date.now) {
+    this.preparations = new PlaybackPreparations(db,sources,clock);
     this.timer = setInterval(() => { void this.maintain(); }, 15_000); this.timer.unref();
   }
   async maintain() {
@@ -65,7 +69,7 @@ export class RemotePlayback {
   }
   get(id: string, profile?: string) { const s = this.sessions.get(id); if (!s) throw new ApiFailure(404, 'session-expired'); if (profile && profile !== s.profile) throw new ApiFailure(403, 'session-forbidden'); s.touched = this.clock(); return s; }
   remove(id: string) { const s = this.sessions.get(id); s?.abort.abort(); this.sessions.delete(id); return this.sources.apk?.release(s?.apkLease); }
-  close() { clearInterval(this.timer); for (const id of this.sessions.keys()) this.remove(id); }
+  close() { this.preparations.close(); clearInterval(this.timer); for (const id of this.sessions.keys()) this.remove(id); }
   private asset(id: string, s: RemoteSession, asset: Asset) {
     const u = new URL(asset.url);
     if (u.protocol !== 'https:' || u.username || u.password) throw new ApiFailure(502, 'unsupported-stream-url');
@@ -120,11 +124,11 @@ export class RemotePlayback {
     }
     return playlist(edlMaster(media(streams[0]), audio));
   }
-  async create(profile: string, episodeId: string, startOverride?: number, requestedStream?: string): Promise<PlaybackSession> {
+  async create(profile: string, episodeId: string, startOverride?: number, requestedStream?: string, prepared?: () => ExtractedVideos | undefined): Promise<PlaybackSession> {
     const mapping = this.sources.remoteEpisode(episodeId);
     if (!mapping) throw new ApiFailure(404, 'episode-not-found');
     if ([...this.sessions.values()].filter(s => s.profile === profile).length >= 6) throw new ApiFailure(429, 'too-many-playback-sessions');
-    const videos = await this.sources.videos(episodeId);
+    const videos = prepared?.() ?? await this.sources.videos(episodeId);
     try {
     if (!videos.length) throw new ApiFailure(502, 'no-streams');
     const heights = videos.map(video => sourceVideoHeight(video.quality));

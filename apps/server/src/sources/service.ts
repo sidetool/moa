@@ -19,6 +19,8 @@ import { ApiFailure, now } from '../util.js';
 const key = (...parts: string[]) => createHash('sha256').update(JSON.stringify(parts)).digest('hex').slice(0, 40);
 const text = (value: unknown, max = 500) => typeof value === 'string' ? value.slice(0, max) : '';
 const webUrl = (value: unknown, base: string) => { try { if (!text(value, 8192)) return undefined; const u = new URL(text(value, 8192), base || undefined); return /^https?:$/.test(u.protocol) && !u.username && !u.password ? u.href : undefined; } catch { return undefined; } };
+interface SpeculativeRead { signal: AbortSignal; writes: (() => void)[] }
+export interface PreparedVideos { videos: ExtractedVideos; commit(): void }
 type ImageBatch = { urls: Map<string,((bytes?: Buffer) => void)[]>; timer?: NodeJS.Timeout };
 const hostPreference = (key: string) => key === '__moa_proxy' || key === '__moa_browser';
 const guestPreferences = (values: Record<string, unknown>) => Object.fromEntries(Object.entries(values).filter(([key]) => !hostPreference(key))) as PreferenceValues;
@@ -342,9 +344,12 @@ export class Sources {
     if (values.enabled === false) this.browser.clear(id);
     this.invalidate(id); return this.list().find(s => s.id === id)!;
   }
-  private async call(id: string, action: string, params: Record<string, unknown> = {}) {
+  private async call(id: string, action: string, params: Record<string, unknown> = {}, read?: SpeculativeRead) {
     const r = this.row(id), preferences = guestPreferences(JSON.parse(r.preferences));
     const entry = JSON.parse(r.installed_entry || r.entry);
+    if (read && (entry.format !== 'mangayomi-js' || !this.supportsBackground(id))) {
+      throw new ApiFailure(409, 'source-changed');
+    }
     const operation = action === 'list' ? (params.mode === 'search' || params.query ? 'search' : 'list') : action === 'detail' || action === 'videos' || action === 'filters' ? action : undefined;
     if (entry.format === 'aniyomi-apk') return this.serial('apk:'+r.repository+':'+entry.package.pkg, async () => {
       const mapping = this.db.get('SELECT package_id FROM source_apk WHERE source_id=?',id);
@@ -355,16 +360,18 @@ export class Sources {
     let result;
     const proxy = this.proxy(id);
     const browser = ['metadata','preferences'].includes(action) ? {} : this.browserInvocation(r.id,proxy);
-    try { if(operation)this.stats.external(id,operation); result = await this.runtime({ entry: JSON.parse(r.installed_entry), source: r.code, preferences, action, params, outboundProxy: proxy, signal: this.abort.signal, ...browser }); } catch(error) {this.recordHealth(id,false,action,error);throw error;}
-    if(['list','detail','videos'].includes(action)) this.recordHealth(id,true,action);
+    try { if(operation)this.stats.external(id,operation); result = await this.runtime({ entry: JSON.parse(r.installed_entry), source: r.code, preferences, action, params, outboundProxy: proxy, signal: read?.signal ?? this.abort.signal, ...browser }); } catch(error) {if (!read) this.recordHealth(id,false,action,error);throw error;}
+    read?.signal.throwIfAborted();
     // Calls have independent guest processes. Commit only their delta against current storage;
     // another lane may have finished since this invocation read its preferences snapshot.
-    this.db.transaction(() => {
+    const publish = () => {
+      if (['list','detail','videos'].includes(action)) this.recordHealth(id,true,action);
       const latest = guestPreferences(JSON.parse(this.row(id).preferences)), changes = guestPreferences(result.changes ?? {});
       const updated = trimPreferenceState({ ...latest, ...changes }, Object.keys(changes));
       validatePreferenceState(updated);
       this.db.run('UPDATE source_entries SET preferences=? WHERE id=?', JSON.stringify(updated), id);
-    });
+    };
+    if (read) read.writes.push(publish); else this.db.transaction(publish);
     return result.result;
   }
   async preferences(id: string, changes?: Record<string, unknown>): Promise<SourcePreference[]> {
@@ -510,11 +517,11 @@ export class Sources {
     this.db.run('INSERT INTO source_media(media_id,source_id,url) VALUES(?,?,?) ON CONFLICT(media_id) DO UPDATE SET url=excluded.url', id, sourceId, url);
     return id;
   }
-  private async navigationCall(id: string, action: 'detail'|'videos', url: string, params: Record<string,unknown> = {}) {
+  private async navigationCall(id: string, action: 'detail'|'videos', url: string, params: Record<string,unknown> = {}, read?: SpeculativeRead) {
     const row=this.row(id), entry=JSON.parse(row.installed_entry || row.entry);
     const revision=this.navigationRevision.get(id)||0;
     const current=()=>{
-      this.abort.signal.throwIfAborted();
+      (read?.signal ?? this.abort.signal).throwIfAborted();
       if(this.removing.has(id) || (this.navigationRevision.get(id)||0)!==revision)throw new ApiFailure(409,'source-changed');
       const latest=this.row(id);
       if(latest.installed_entry!==row.installed_entry || latest.sha256!==row.sha256)throw new ApiFailure(409,'source-changed');
@@ -523,7 +530,7 @@ export class Sources {
     const field=action==='detail'?'workUrl':'episodeUrl', failureKey=key(id,action,url,resolved);
     const invoke=async(value:string)=>{
       current();
-      const result=await (action==='detail'?this.readCall(id,action,{...params,[field]:value}):this.call(id,action,{...params,[field]:value}));
+      const result=await (action==='detail'?this.readCall(id,action,{...params,[field]:value}):this.call(id,action,{...params,[field]:value},read));
       try { current(); } catch(error) { if(action==='videos')void this.apk.release((result as ExtractedVideos)?.apkLease);throw error; }
       return result;
     };
@@ -534,6 +541,8 @@ export class Sources {
         if(valid)return {result,url:resolved,current};
         if(action==='videos')void this.apk.release((result as ExtractedVideos)?.apkLease);
       } catch(error) { current(); }
+      // Leave alias recovery and its guest storage changes to a real playback.
+      if (read) throw new Error('source-navigation-changed');
       // Bound both retry count and repeated failures without storing raw signed URLs.
       if(this.failedNavigation.size>=1024)this.failedNavigation.delete(this.failedNavigation.keys().next().value!);
       this.failedNavigation.set(failureKey,{source:id,until:Date.now()+5*60_000});
@@ -736,28 +745,58 @@ export class Sources {
     return this.db.get(`SELECT s.source_id,s.media_id,e.url FROM source_episodes e JOIN ${episodes} ep ON ep.id=e.episode_id
       JOIN source_media s ON s.media_id=ep.media_id WHERE e.episode_id=?`, episodeId);
   }
+  videoPreparationKey(episodeId: string) {
+    const mapping = this.remoteEpisode(episodeId);
+    if (!mapping || this.removing.has(mapping.source_id)) return;
+    if (!this.supportsBackground(mapping.source_id)) return;
+    const row = this.db.get('SELECT sha256,preferences FROM source_entries WHERE id=? AND live=0', mapping.source_id);
+    if (!row) return;
+    return key(mapping.source_id, mapping.media_id, mapping.url, row.sha256, row.preferences,
+      String(this.navigationRevision.get(mapping.source_id) ?? 0), this.proxy(mapping.source_id) ?? '');
+  }
+
+  tryPrepareVideos(episodeId: string, cancel: AbortSignal) {
+    const mapping = this.remoteEpisode(episodeId);
+    if (!mapping || !this.videoPreparationKey(episodeId)) return;
+    const read: SpeculativeRead = { signal: AbortSignal.any([this.abort.signal, cancel]), writes: [] };
+    return this.tryBackground(mapping.source_id, async (): Promise<PreparedVideos> => {
+      read.signal.throwIfAborted();
+      const videos = await this.extractVideos(episodeId, read);
+      return { videos, commit: () => {
+        read.signal.throwIfAborted();
+        this.db.transaction(() => { for (const write of read.writes) write(); });
+      } };
+    });
+  }
+
   async videos(episodeId: string) {
-    const source = this.remoteEpisode(episodeId); if (!source) throw new ApiFailure(404, 'episode-not-found');
-    return this.serial(source.source_id, async () => {
-      const mapping=this.remoteEpisode(episodeId); if(!mapping)throw new ApiFailure(404,'episode-not-found');
-      const navigation=await this.navigationCall(mapping.source_id,'videos',mapping.url);
-      const videos = navigation.result as ExtractedVideos;
-      try { navigation.current(); } catch(error) { void this.apk.release(videos?.apkLease);throw error; }
-      if (!Array.isArray(videos)) throw new ApiFailure(502, 'source-invalid-response');
-      const filtered: ExtractedVideos = videos.filter(v => v && typeof v.url === 'string' && (v.url.startsWith('edl://') || webUrl(v.url, '') || isInlineHls(v.url))).slice(0, 32);
-      if (videos.length && !filtered.length) {
-        // No playback session will own this lease when all returned formats are rejected.
-        if (videos.apkLease) void this.apk.release(videos.apkLease);
-        throw new ApiFailure(502, 'unsupported-stream-format');
-      }
-      if(filtered.length && navigation.url!==mapping.url)this.db.transaction(()=>{
+    const source = this.remoteEpisode(episodeId);
+    if (!source) throw new ApiFailure(404, 'episode-not-found');
+    return this.serial(source.source_id, () => this.extractVideos(episodeId), 'interactive');
+  }
+
+  private async extractVideos(episodeId: string, read?: SpeculativeRead) {
+    const mapping=this.remoteEpisode(episodeId); if(!mapping)throw new ApiFailure(404,'episode-not-found');
+    const navigation=await this.navigationCall(mapping.source_id,'videos',mapping.url,{},read);
+    const videos = navigation.result as ExtractedVideos;
+    try { navigation.current(); } catch(error) { void this.apk.release(videos?.apkLease);throw error; }
+    if (!Array.isArray(videos)) throw new ApiFailure(502, 'source-invalid-response');
+    const filtered: ExtractedVideos = videos.filter(v => v && typeof v.url === 'string' && (v.url.startsWith('edl://') || webUrl(v.url, '') || isInlineHls(v.url))).slice(0, 32);
+    if (videos.length && !filtered.length) {
+      // No playback session will own this lease when all returned formats are rejected.
+      if (videos.apkLease) void this.apk.release(videos.apkLease);
+      throw new ApiFailure(502, 'unsupported-stream-format');
+    }
+    if(filtered.length && navigation.url!==mapping.url) {
+      const publish = () => {
         const entry=JSON.parse(this.row(mapping.source_id).installed_entry);
         this.identities.episode(mapping.media_id,episodeId,mapping.url,entry.baseUrl,false);
         this.identities.episode(mapping.media_id,episodeId,navigation.url,entry.baseUrl,false);
         this.db.run('UPDATE source_episodes SET url=? WHERE episode_id=? AND url=?',navigation.url,episodeId,mapping.url);
-      });
-      filtered.apkLease = videos.apkLease; return filtered;
-    }, 'interactive');
+      };
+      if (read) read.writes.push(publish); else this.db.transaction(publish);
+    }
+    filtered.apkLease = videos.apkLease; return filtered;
   }
   async close() { this.abort.abort(); this.browser.close(); await Promise.allSettled([...this.reading.values()].flatMap(readers=>[...readers])); await this.reads.drain(); await this.queues.drain(); await this.networkSaving.catch(() => {}); await this.byedpi.stop(); }
 }
