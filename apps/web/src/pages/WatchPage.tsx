@@ -560,14 +560,10 @@ function WatchPlayer({ nextPreparation, episodeId, speed, onSpeed, fullscreenHos
     };
     // A newer revision keeps its current cues visible while the replacement loads.
     const copyChanged = previous.track?.url.startsWith('blob:') || track?.url.startsWith('blob:');
-    let load: Promise<void>;
-    if (sameId && !sameUrl && !copyChanged && previous.track?.format === track.format) {
-      load = controller.replace(track);
-      if (track.format === 'ass') load = load.catch(() => active() ? controller.show(track) : undefined);
-    } else load = controller.show(track, reportFailure);
-    void load.then(() => {
+    const revision = Boolean(sameId && !sameUrl && !copyChanged && previous.track?.format === track?.format);
+    void controller.select(track, revision, Boolean(airplayMedia), reportFailure).then(() => {
       if (active()) controller.setOffset(airplayMedia ? 0 : subOffsetRef.current);
-    }).catch(reportFailure);
+    });
   }, [renderTrack, session, airplayMedia, subtitleRetry]);
 
   useEffect(() => {

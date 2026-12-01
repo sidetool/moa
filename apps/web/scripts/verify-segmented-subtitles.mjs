@@ -72,7 +72,8 @@ try {
       };
       URL.createObjectURL = blob => {
         const url = create(blob);
-        if (/^text\/(plain|vtt)/.test(blob.type)) window.copies.push(url);
+        // The sync worker emits a UTF-8 render copy. The player also holds unmodified download blobs.
+        if (/^text\/(plain|vtt);charset=utf-8$/.test(blob.type)) window.copies.push(url);
         return url;
       };
     }, Boolean(interrupt || mismatch));
@@ -148,8 +149,9 @@ try {
         }
         await referenceRequested;
         if (interrupt === 'episode') {
+          const nextSession = page.waitForRequest(req => req.url().endsWith('/api/playback') && req.method() === 'POST' && req.postDataJSON().episodeId === 'e2');
           await page.evaluate(() => window.testNavigate('/watch/e2'));
-          await page.waitForFunction(() => document.querySelector('track')?.label === 'English');
+          await nextSession;
         } else if (interrupt === 'track') {
           await page.getByRole('button', { name: '자막 설정', exact: true }).click();
           await page.getByRole('button', { name: 'English', exact: true }).click();

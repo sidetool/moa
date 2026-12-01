@@ -38,7 +38,11 @@ async function fixture(options = {}) {
   let device = { subtitleSize: 'medium', subtitleScale: 100, subtitleHeight: options.ass ? 30 : 0, subtitleBackground: 'original', subtitleShadow: null, subtitleOutline: null, subtitlePadding: 6, holdSpeed: options.holdSpeed ?? 2 };
   let releaseSearch, alternateAudio = false;
   const searchGate = options.searchGate ? new Promise(resolve => { releaseSearch = resolve; }) : Promise.resolve();
-  await context.route('**/fixture/**', route => {
+  let releaseSubtitle, subtitleRequested;
+  const subtitleRequest = new Promise(resolve => { subtitleRequested = resolve; });
+  const subtitleGate = options.gateSubtitle && new Promise(resolve => { releaseSubtitle = resolve; });
+  await context.route('**/fixture/**', async route => {
+    if (subtitleGate && /\.(vtt|ass)$/.test(route.request().url())) { subtitleRequested(); await subtitleGate; }
     if (route.request().url().endsWith('/master.m3u8')) return route.fulfill({ contentType: 'application/vnd.apple.mpegurl', body: '#EXTM3U\n' + options.qualities.map(height => `#EXT-X-STREAM-INF:BANDWIDTH=${height * 1000},RESOLUTION=${Math.round(height * 16 / 9)}x${height},CODECS="avc1.42e01e"\n${height}.m3u8\n`).join('') });
     if (route.request().url().endsWith('.m3u8')) return new Promise(() => {});
     if (route.request().url().endsWith('.vtt')) {
@@ -88,7 +92,7 @@ async function fixture(options = {}) {
   await page.goto(new URL('tests/fixtures/player.html', base).href);
   if (levelsReady) { await levelsReady; await page.locator('.player-video').dispatchEvent('loadedmetadata'); }
   else await page.waitForFunction(() => document.querySelector('.player-video')?.readyState >= 2);
-  return { page, calls, releaseSearch, close: async () => { releaseSearch?.(); await context.close(); } };
+  return { page, calls, releaseSearch, releaseSubtitle, subtitleRequest, close: async () => { releaseSearch?.(); await context.close(); } };
 }
 async function waitFor(check, message) {
   for (let attempt = 0; attempt < 60; attempt++) { if (check()) return; await new Promise(resolve => setTimeout(resolve, 100)); }
@@ -99,6 +103,17 @@ async function openSubs(page) {
   await page.getByRole('dialog', { name: '자막 및 음성', exact: true }).waitFor();
 }
 try {
+  for (const format of ['vtt', 'ass']) {
+    const f = await fixture({ interactive: true, ass: format === 'ass', gateSubtitle: true });
+    try {
+      await Promise.race([f.subtitleRequest, f.page.waitForTimeout(10000).then(() => { throw Error('subtitle request missing'); })]);
+      await f.page.waitForFunction(() => document.querySelector('video')?.currentTime > 1.2 && !document.querySelector('video').paused);
+      assert.equal(await f.page.locator('video track, canvas.JASSUB, .player-loading').count(), 0);
+      f.releaseSubtitle();
+      await f.page.waitForFunction(() => document.querySelector('video track')?.readyState === 2 || document.querySelector('canvas.JASSUB'));
+      results.push(`Video plays while the ${format} response is held, then attaches the subtitle`);
+    } finally { f.releaseSubtitle(); await f.close(); }
+  }
   if (!process.argv.includes('--subtitles-only')) {
   for (const width of [1280, 390, 320]) {
     const f = await fixture({ interactive: true, width, qualities: [240, 360, 480, 720, 1080, 1440, 2160] }), page = f.page;
@@ -363,7 +378,7 @@ try {
     await waitFor(() => f.calls.applies.length === 1, `${source}: missing remembered track blocked automatic search`);
     assert.equal(f.calls.searches.length, 1);
     assert.equal(f.calls.translations, 0);
-    await f.page.waitForFunction(() => document.querySelector('track')?.src.includes('subtitle.vtt'));
+    await f.page.waitForFunction(() => document.querySelector('track')?.readyState === 2);
     await f.close(); results.push(`Missing ${source} subtitle falls back to online Korean`);
   }
   {
@@ -408,10 +423,11 @@ try {
     await f.page.waitForFunction(() => document.querySelector('video track')?.readyState === 2);
     await openSubs(f.page);
     await f.page.getByRole('button', { name: '대체 음성', exact: true }).click();
-    await f.page.waitForFunction(url => {
+    await waitFor(() => f.calls.vtt.includes(replacement.url), 'Replacement subtitle requested');
+    await f.page.waitForFunction(label => {
       const track = document.querySelector('video track');
-      return track?.src.endsWith(url) && track.readyState === 2;
-    }, replacement.url);
+      return track?.label === label && track.readyState === 2;
+    }, replacement.label);
     assert.deepEqual(f.calls.vtt, [own.url, replacement.url]);
     await f.close(); results.push('Switching audio restores the remembered language when the new session reuses its old ID for a different track');
   }
@@ -423,10 +439,10 @@ try {
     const menu = page.getByRole('dialog', { name: '자막 및 음성' });
     assert.match(await menu.getByRole('button', { name: own.label, exact: true }).getAttribute('class'), /is-active/);
     await menu.getByRole('button', { name: choice.label, exact: true }).click();
-    await page.waitForFunction(url => {
+    await page.waitForFunction(label => {
       const video = document.querySelector('.player-video'), el = video?.querySelector('track');
-      return !video?.paused && el?.src.endsWith(url) && el.readyState === 2 && el.track.cues?.length === 1;
-    }, choice.url);
+      return !video?.paused && el?.label === label && el.readyState === 2 && el.track.cues?.length === 1;
+    }, choice.label);
     const loaded = await page.locator('video track').elementHandle();
     await menu.getByRole('button', { name: choice.label, exact: true }).click();
     assert.equal(await loaded.evaluate(el => el === document.querySelector('video track')), true);
