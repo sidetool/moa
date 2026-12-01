@@ -373,3 +373,32 @@ test('new profiles get native mode when bundled without replacing navigation or 
   assert.equal(db.settings('old').shortsPlayback,'embed');
   assert.deepEqual(db.settings(response.json().id).navigation,db.availableNavigation(db.defaultNavigation()!));
 });
+
+test('captured masters prime just matching track playlists in parallel and expire before the earliest signature',async t=>{
+  const {capturedMasters}=await import('../src/shorts/extractor.js');
+  const url='https://example.googlevideo.com/root.m3u8';
+  const media='#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",URI="audio.m3u8?expire=1200"\n';
+  const body=media+[360,720].map(h=>`#EXT-X-STREAM-INF:BANDWIDTH=100000,RESOLUTION=960x${h},CODECS="avc1.42,mp4a.40",AUDIO="a"\n${h}.m3u8\n`).join('');
+  const raw=data([{...format,protocol:'m3u8_native',acodec:'none',manifest_url:url}]);
+  const choose=(doc:string,source=url)=>selectNativeTrailer({...raw,[capturedMasters]:{[source]:doc}},id);
+  for(const invalid of [body.replace('audio.m3u8','https://foreign.invalid/audio.m3u8'),body+'#EXT-X-SESSION-KEY:METHOD=AES-128',body+'x'.repeat(512*1024)])
+    assert.equal(choose(invalid).snapshot,undefined);
+  assert.equal(choose(body,url+'?other').snapshot,undefined);
+  const selected=choose(body),calls:string[]=[];
+  let now=1_000_000,unblock!:()=>void;
+  const gate=new Promise<void>(resolve=>unblock=resolve);
+  const native=new NativeShorts(async()=>selected,async(target,_headers,_signal,proxy)=>{
+    assert.equal(proxy,'http://proxy.invalid');
+    calls.push(new URL(target).pathname);
+    await gate;
+    const doc=target===url?body:'#EXTM3U\n#EXTINF:4,\nfirst.ts\n';
+    return {url:target,response:Object.assign(Readable.from([Buffer.from(doc)]),{statusCode:200,headers:{'content-type':'application/vnd.apple.mpegurl'}})} as any;
+  },()=>now);
+  t.after(()=>native.close());
+  const lease=await native.prepare('p',[id],new AbortController().signal,'http://proxy.invalid',false,'720p');
+  const root=async()=>{const out=reply();await native.stream({headers:{}} as any,out.reply,lease.sessionId,lease.url.split('/').at(-1)!);return out.sent();};
+  assert.deepEqual(calls,['/720.m3u8','/audio.m3u8']);
+  assert.doesNotMatch(await root(),/googlevideo|audio\.m3u8/);
+  unblock();now=1_170_000;
+  await root();assert.equal(calls.filter(path=>path==='/root.m3u8').length,1);
+});

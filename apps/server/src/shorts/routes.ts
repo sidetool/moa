@@ -42,7 +42,7 @@ export function registerShortsRoutes(app: FastifyInstance, { db, shorts, nativeS
       }
       const {trailers}=await shorts.trailers(owner,params(req).key);
       abort.signal.throwIfAborted();
-      const prepared=await nativeShorts.prepare(owner,trailers,abort.signal,sources.proxy(),Boolean(ahead||home));lease=prepared.sessionId;
+      const prepared=await nativeShorts.prepare(owner,trailers,abort.signal,sources.proxy(),Boolean(ahead||home),db.settings(owner).shortsQuality);lease=prepared.sessionId;
       const row=db.get('SELECT kids,account_id FROM profiles WHERE id=?',owner),settings=db.settings(owner);
       if(!row||row.kids||row.account_id!==req.moaAccount.id||!settings.shortsEnabled||settings.shortsPlayback!=='native')throw new ApiFailure(403,'shorts-native-disabled');
       pins.assert(owner,req);abort.signal.throwIfAborted();

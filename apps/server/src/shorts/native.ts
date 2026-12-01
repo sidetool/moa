@@ -1,5 +1,5 @@
 import { Readable } from 'node:stream';
-import { ExtractorPool, type ExtractorOptions } from './extractor.js';
+import { capturedMasters, ExtractorPool, type ExtractorOptions } from './extractor.js';
 export { extractorFailure } from './extractor.js';
 import { createHash, randomBytes } from 'node:crypto';
 import { publicStream } from '../sources/extensions/index.js';
@@ -9,7 +9,7 @@ import { subtitleDocument } from '../translation/subtitle.js';
 import { rewritePlaylist } from '../playback/remote.js';
 
 type Caption={url:string;lang:string;label:string;auto:boolean};
-export type NativeTrailer = { videoId?:string; title?:string; subtitles?:Caption[]; url:string; mime:'video/mp4'|'application/vnd.apple.mpegurl'; headers:Record<string,string>; master?:boolean };
+export type NativeTrailer = { videoId?:string; title?:string; subtitles?:Caption[]; url:string; mime:'video/mp4'|'application/vnd.apple.mpegurl'; headers:Record<string,string>; master?:boolean; snapshot?:CachedAsset };
 export type TrailerExtractor = (id:string,signal:AbortSignal,proxy?:string)=>Promise<NativeTrailer>;
 const fail = (status=502,code='shorts-native-unavailable')=>new ApiFailure(status,code);
 const token=()=>randomBytes(24).toString('base64url');
@@ -70,7 +70,7 @@ export function selectNativeTrailer(value:any,id:string):NativeTrailer {
         const url=trailerMediaUrl(f.manifest_url),headers:Record<string,string>={};
         for(const [key,v] of Object.entries({...value.http_headers,...f.http_headers}))
           if(/^(user-agent|referer|origin|accept-language)$/i.test(key)&&typeof v==='string'&&v.length<=2048&&!/[\r\n]/.test(v))headers[key]=v;
-        return {videoId:id,title:typeof value.title==='string'?value.title.slice(0,300):'Trailer',subtitles:captions(value),url,headers,mime:'application/vnd.apple.mpegurl',master:true};
+        return {videoId:id,title:typeof value.title==='string'?value.title.slice(0,300):'Trailer',subtitles:captions(value),url,headers,mime:'application/vnd.apple.mpegurl',master:true,snapshot:masterSnapshot(url,value[capturedMasters]?.[url])};
       }catch{/* no usable master */}
     }
   }
@@ -115,12 +115,27 @@ function signedReuseUntil(value:string){
   return Math.min(Infinity,...stamps.filter(stamp=>/^\d+$/.test(stamp)).map(stamp=>Number(stamp)*1000-30_000));
 }
 
-type CachedAsset={body:Buffer;type:string;url:string;start:number;total:number};
+function masterSnapshot(url:string,raw:unknown):CachedAsset|undefined {
+  if(typeof raw!=='string'||Buffer.byteLength(raw)>512*1024||/#EXT-X-(?:(?:SESSION-)?KEY:|DEFINE:)|\{\$/.test(raw))return;
+  try{
+    const filtered=selectTrailerMaster(raw);
+    let until=signedReuseUntil(url);
+    rewritePlaylist(filtered,url,child=>{
+      until=Math.min(until,signedReuseUntil(trailerMediaUrl(child)));
+      return child;
+    });
+    const body=Buffer.from(filtered);
+    return {body,type:'application/vnd.apple.mpegurl',url,start:0,total:body.length,until};
+  }catch{return undefined;}
+}
+
+type Quality='auto'|'360p'|'480p'|'720p';
+type CachedAsset={body:Buffer;type:string;url:string;start:number;total:number;until?:number};
 type Asset={url:string;headers:Record<string,string>;playlist:boolean;master?:boolean;cached?:CachedAsset;loading?:Promise<void>};
 type CaptionAsset=Caption & {content?:string;loading?:Promise<string>};
 type Extraction={abort:AbortController;result:Promise<NativeTrailer>;users:number;foreground:number};
 type HomeReservation={key:string;policy:string;leaseExpires:number};
-type Session={home?:HomeReservation;spare:boolean;captions:Map<string,CaptionAsset>;title:string;videoId:string;cleanups:Map<string,()=>void>;profile:string;expires:number;proxy?:string;abort:AbortController;assets:Map<string,Asset>;bytes:number;active:number;cacheKey:string;warming?:Promise<{ready:boolean}>};
+type Session={home?:HomeReservation;spare:boolean;captions:Map<string,CaptionAsset>;title:string;videoId:string;cleanups:Map<string,()=>void>;profile:string;expires:number;proxy?:string;abort:AbortController;assets:Map<string,Asset>;bytes:number;active:number;cacheKey:string;priming?:Promise<{ready:boolean}>;warming?:Promise<{ready:boolean}>};
 /** Bounded, memory-only media leases. Neither URLs nor extraction metadata go to clients or persistent caches. */
 export class NativeShorts {
   private sessions=new Map<string,Session>();
@@ -160,7 +175,8 @@ export class NativeShorts {
       const expires=Math.min(this.now()+120_000,signedReuseUntil(selected.url));
       if(expires>this.now()){
         if(this.resolved.size>=64)this.resolved.delete(this.resolved.keys().next().value!);
-        this.resolved.set(key,{value:selected,expires});
+        const {snapshot,...metadata}=selected;
+        this.resolved.set(key,{value:metadata,expires});
       }
       return selected;
     }
@@ -210,7 +226,7 @@ export class NativeShorts {
       if(signal.aborted)cancel();
     });
   }
-  async prepare(profile:string,ids:string[],signal:AbortSignal,proxy?:string,spare=false){
+  async prepare(profile:string,ids:string[],signal:AbortSignal,proxy?:string,spare=false,quality:Quality='auto'){
     const cacheKey=createHash('sha256').update(JSON.stringify([profile,proxy||'',ids.slice(0,2)])).digest('hex');
     const selected=await this.reference(cacheKey,ids,signal,proxy,spare);
     signal.throwIfAborted();if(!this.available)throw fail(503,'shorts-native-unconfigured');
@@ -226,8 +242,12 @@ export class NativeShorts {
       this.release(idle[0]);
     }
     const id=token(),s:Session={spare,profile,expires:this.now()+TTL,proxy,abort:new AbortController(),assets:new Map(),bytes:0,active:0,cacheKey,title:selected.title||'Trailer',videoId:selected.videoId||ids[0],captions:new Map(),cleanups:new Map()};
-    const url=this.asset(id,s,{...selected,playlist:selected.mime!=='video/mp4'});
+    const {snapshot}=selected;
+    const cached=snapshot&&(snapshot.until??Infinity)>this.now()&&this.cacheFits(snapshot.body.length)?snapshot:undefined;
+    const url=this.asset(id,s,{url:selected.url,headers:selected.headers,master:selected.master,playlist:selected.mime!=='video/mp4',cached});
     this.sessions.set(id,s);
+    // Speculative leases keep their existing explicit warm policy.
+    if(cached&&!spare)s.priming=this.prefetch(id,s,signal,quality,true);
     const subtitles=(selected.subtitles||[]).map(caption=>{
       const key=token();s.captions.set(key,{...caption});
       return {id:key,label:caption.label,lang:caption.lang,auto:caption.auto,url:`/api/playback/${id}/shorts-captions/${key}`};
@@ -244,7 +264,7 @@ export class NativeShorts {
     if([...this.sessions.values()].some(other=>other.profile===profile&&other.home&&other.expires>this.now()))throw fail(503,'shorts-native-deferred');
     s.home={key,policy,leaseExpires:s.expires};
     const root=s.assets.values().next().value!;
-    s.expires=Math.min(s.expires,this.now()+120_000,signedReuseUntil(root.url));
+    s.expires=Math.min(s.expires,this.now()+120_000,signedReuseUntil(root.url),root.cached?.until??Infinity);
     if(s.expires<=this.now())throw fail(410,'shorts-native-expired');
     return s.expires-this.now();
   }
@@ -298,15 +318,28 @@ export class NativeShorts {
     signal.throwIfAborted();this.current(id,profile);
     return {content:caption.content!,format:'vtt',sourceLabel:caption.label,sourceLanguage:caption.lang,title:s.title,videoId:s.videoId};
   }
+  private cacheFits(bytes:number){
+    const used=[...this.sessions.values()].reduce((n,row)=>n+[...row.assets.values()].reduce((m,a)=>m+(a.cached?.body.length||0),0),0);
+    return used+bytes<=32*1024*1024;
+  }
+  private expireSnapshot(asset:Asset){
+    if(asset.cached?.until!==undefined&&asset.cached.until<=this.now())asset.cached=undefined;
+  }
   /** Initial bytes only, no playback. A cancelled warmer never cancels foreground media. */
-  async warm(id:string,profile:string,signal:AbortSignal,quality:'auto'|'360p'|'480p'|'720p'='auto'):Promise<{ready:boolean}>{
+  async warm(id:string,profile:string,signal:AbortSignal,quality:Quality='auto'):Promise<{ready:boolean}>{
     const s=this.current(id,profile,true);
+    if(s.priming)await s.priming;
     if(s.warming)return s.warming;
+    if(this.warming>=2)return {ready:false};
+    return s.warming=this.prefetch(id,s,signal,quality,false);
+  }
+  private async prefetch(id:string,s:Session,signal:AbortSignal,quality:Quality,playlistsOnly:boolean){
     if(this.warming>=2)return {ready:false};
     this.warming++;
     const combined=AbortSignal.any([signal,s.abort.signal,AbortSignal.timeout(12_000)]);
     let received=0;
     const load=async(asset:Asset,range?:string)=>{
+      this.expireSnapshot(asset);
       if(asset.cached)return;
       if(asset.loading)return asset.loading;
       const pending=(async()=>{
@@ -323,8 +356,7 @@ export class NativeShorts {
           combined.throwIfAborted();
           const contentRange=/^bytes (\d+)-(\d+)\/(\d+)$/.exec(String(response.headers['content-range']||''));
           if(response.statusCode===206&&!contentRange)throw fail();
-          const used=[...this.sessions.values()].reduce((n,row)=>n+[...row.assets.values()].reduce((m,a)=>m+(a.cached?.body.length||0),0),0);
-          if(used+bytes>32*1024*1024)throw fail();
+          if(!this.cacheFits(bytes))throw fail();
           asset.cached={body:Buffer.concat(chunks),type,url:out.url,start:contentRange?Number(contentRange[1]):0,total:contentRange?Number(contentRange[3]):bytes};
         }finally{response.destroy();}
       })();
@@ -355,28 +387,28 @@ export class NativeShorts {
       if(map)await load(child(asset,map,false));
       for(const url of urls)await load(child(asset,url,false));
     };
-    s.warming=(async()=>{
-      try{
-        const root=s.assets.values().next().value!;
-        if(!root.playlist){await load(root,'bytes=0-524287');return {ready:true};}
-        await load(root);
-        if(!root.master){await segment(root);return {ready:true};}
-        const body=selectTrailerMaster(root.cached!.body.toString('utf8')),lines=body.split('\n');
-        const variants=lines.flatMap((line,i)=>{const h=Number(/RESOLUTION=\d+x(\d+)/.exec(line)?.[1]);return line.startsWith('#EXT-X-STREAM-INF:')&&h?[{height:h,url:lines[i+1],audio:/AUDIO="([^"]+)"/.exec(line)?.[1]}]:[];}).sort((a,b)=>a.height-b.height);
-        const height=(variants.filter(v=>v.height<=(quality==='auto'?360:parseInt(quality,10))).at(-1)||variants[0])?.height;
-        const picked=variants.find(v=>v.height===height);if(!picked)throw fail();
-        // Match the player's initial quality; auto begins at 360p.
-        const audio=lines.find(line=>line.startsWith('#EXT-X-MEDIA:')&&line.includes('TYPE=AUDIO')&&line.includes(`GROUP-ID="${picked.audio}"`));
-        const audioUrl=audio&&/URI="([^"]+)"/.exec(audio)?.[1];
-        // At most two tracks per warmer, two warmers globally; wait for both before freeing capacity.
-        const tracks=await Promise.allSettled([segment(child(root,picked.url,true)),...(audioUrl?[segment(child(root,audioUrl,true))]:[])]);
-        if(tracks.some(r=>r.status==='rejected'))return {ready:false};
-        return {ready:true};
-      }catch{return {ready:false};}finally{this.warming--;}
-    })();
-    return s.warming;
+    try{
+      const root=s.assets.values().next().value!;
+      if(!root.playlist){await load(root,'bytes=0-524287');return {ready:true};}
+      await load(root);
+      if(!root.master){await segment(root);return {ready:true};}
+      const body=selectTrailerMaster(root.cached!.body.toString('utf8')),lines=body.split('\n');
+      const variants=lines.flatMap((line,i)=>{const h=Number(/RESOLUTION=\d+x(\d+)/.exec(line)?.[1]);return line.startsWith('#EXT-X-STREAM-INF:')&&h?[{height:h,url:lines[i+1],audio:/AUDIO="([^"]+)"/.exec(line)?.[1]}]:[];}).sort((a,b)=>a.height-b.height);
+      const height=(variants.filter(v=>v.height<=(quality==='auto'?360:parseInt(quality,10))).at(-1)||variants[0])?.height;
+      const picked=variants.find(v=>v.height===height);if(!picked)throw fail();
+      // Match the player's initial quality; auto begins at 360p.
+      const audio=lines.find(line=>line.startsWith('#EXT-X-MEDIA:')&&line.includes('TYPE=AUDIO')&&line.includes(`GROUP-ID="${picked.audio}"`));
+      const audioUrl=audio&&/URI="([^"]+)"/.exec(audio)?.[1];
+      // At most two tracks per warmer, two warmers globally; wait for both before freeing capacity.
+      const fetchTrack=playlistsOnly?load:segment;
+      const assets=[child(root,picked.url,true),...(audioUrl?[child(root,audioUrl,true)]:[])];
+      const tracks=await Promise.allSettled(assets.map(asset=>fetchTrack(asset)));
+      if(tracks.some(r=>r.status==='rejected'))return {ready:false};
+      return {ready:true};
+    }catch{return {ready:false};}finally{this.warming--;}
   }
   private cachedResponse(asset:Asset,range?:string){
+    this.expireSnapshot(asset);
     const cache=asset.cached;if(!cache)return;
     let start=0,end=cache.total-1,status=200;
     if(range){const m=/^bytes=(\d*)-(\d*)$/.exec(range);if(!m||!m[1]&&!m[2])return;

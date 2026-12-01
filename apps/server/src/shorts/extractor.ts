@@ -2,6 +2,8 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { ApiFailure } from '../util.js';
 
+// Only private worker frames can attach captured responses to the CLI projection.
+export const capturedMasters = Symbol('captured HLS masters');
 const LIMIT = 4 * 1024 * 1024;
 const childOptions = { detached: process.platform !== 'win32', env: { PATH: process.env.PATH, LANG: 'C.UTF-8' } };
 const workerFile = fileURLToPath(new URL('./extractor-worker.py', import.meta.url));
@@ -122,7 +124,11 @@ class Worker {
     catch { return this.stop(); }
     if (!frame || typeof frame.retire !== 'boolean' || (!('result' in frame) && typeof frame.error !== 'string')) return this.stop();
     this.pending = undefined;
-    if ('result' in frame) call.resolve(frame.result);
+    if ('result' in frame) {
+      if (frame.result && typeof frame.result === 'object' && frame.masters && typeof frame.masters === 'object')
+        frame.result[capturedMasters] = frame.masters;
+      call.resolve(frame.result);
+    }
     else call.reject(extractorFailure(frame.error));
     if (++this.jobs >= 64 || frame.retire) this.stop();
   }
