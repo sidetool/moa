@@ -14,18 +14,20 @@ export function episodeProgress(row: Record<string, any>): EpisodeProgress {
   return { position: row.position, duration: row.duration, completed: Boolean(row.completed), updatedAt: row.updated_at };
 }
 type Listing = { available: Episode[]; history: Episode[] };
+export type EpisodePreviewSize = 1 | 12;
+type CardOptions = { listings?: Map<string, Listing>; previewSize?: EpisodePreviewSize };
 const emptyListing = (): Listing => ({ available: [], history: [] });
 
-function episodePreview(episodes: Episode[], target: MediaDetail['playTarget']) {
+function episodePreview(episodes: Episode[], target: MediaDetail['playTarget'], size: EpisodePreviewSize) {
   if (!target) return undefined;
   const index = episodes.findIndex(e => e.id === target.episodeId);
   const season = episodes[index].season;
-  // Only the nearest eleven neighbours on either side could belong to the preview.
-  const first = Math.max(0, index - 11);
-  const window = episodes.slice(first, index + 12).filter(e => e.season === season);
+  // The window ends at a season boundary even when the target is its first or last episode.
+  const first = Math.max(0, index - (size - 1));
+  const window = episodes.slice(first, index + size).filter(e => e.season === season);
   const center = window.findIndex(e => e.id === target.episodeId);
-  const start = Math.max(0, Math.min(center - 5, window.length - 12));
-  const previewEpisodes = window.slice(start, start + 12).map(({ id, mediaId, season, number, title, duration, thumb, progress, name }) =>
+  const start = Math.max(0, Math.min(center - Math.floor((size - 1) / 2), window.length - size));
+  const previewEpisodes = window.slice(start, start + size).map(({ id, mediaId, season, number, title, duration, thumb, progress, name }) =>
     ({ id, mediaId, season, number, title, duration, thumb, progress, name }));
   return { season, episodes: previewEpisodes, playTarget: target };
 }
@@ -60,11 +62,11 @@ export class Catalog {
     return this.episodeListings([id], profile).get(id) ?? emptyListing();
   }
   episodes(id: string, profile: string) { return this.episodeListing(id, profile).available; }
-  cardsById(ids: string[], profile: string, listings?: Map<string, Listing>): MediaCard[] {
+  cardsById(ids: string[], profile: string, options: CardOptions = {}): MediaCard[] {
     // Library/search requests can cover thousands of titles. Release full episode lists between batches.
     if (ids.length > 64) {
       const cards: MediaCard[] = [];
-      for (let offset = 0; offset < ids.length; offset += 64) cards.push(...this.cardsById(ids.slice(offset, offset + 64), profile, listings));
+      for (let offset = 0; offset < ids.length; offset += 64) cards.push(...this.cardsById(ids.slice(offset, offset + 64), profile, options));
       return cards;
     }
     if (!ids.length) return [];
@@ -81,7 +83,7 @@ export class Catalog {
       ${sources ? `LEFT JOIN source_media sm ON sm.media_id=m.id LEFT JOIN source_entries se ON se.id=sm.source_id
         LEFT JOIN source_entries p ON p.id=json_extract(m.metadata,'$.provider.id')` : ''}
       WHERE m.id IN (SELECT value FROM json_each(?))`, profile, selected), profile);
-    listings ??= this.episodeListings(rows.map(row => row.id), profile);
+    const listings = options.listings ?? this.episodeListings(rows.map(row => row.id), profile);
     const seasons = new Map<string, [number, number]>();
     // A resume thumbnail may come from cached TMDB metadata. Load only seasons with partial progress.
     for (const row of rows) {
@@ -99,12 +101,12 @@ export class Catalog {
         ON s.tmdb_id=json_extract(k.value,'$[0]') AND s.season=json_extract(k.value,'$[1]')`, JSON.stringify([...seasons.values()])))
         cachedSeasons.set(`${row.tmdb_id}:${row.season}`, row.payload);
     }
-    const cards = new Map(rows.map(row => [row.id, this.card(row, profile, listings.get(row.id) ?? emptyListing(), cachedSeasons)]));
+    const cards = new Map(rows.map(row => [row.id, this.card(row, profile, listings.get(row.id) ?? emptyListing(), cachedSeasons, options.previewSize)]));
     return ids.flatMap(id => cards.has(id) ? [cards.get(id)!] : []);
   }
-  card(row: Record<string, any>, profile: string, listing?: Listing, cachedSeasons?: Map<string,string>): MediaCard {
+  card(row: Record<string, any>, profile: string, listing?: Listing, cachedSeasons?: Map<string,string>, previewSize: EpisodePreviewSize = 12): MediaCard {
     if (!listing) {
-      const card = this.cardsById([row.id], profile)[0];
+      const card = this.cardsById([row.id], profile, { previewSize })[0];
       if (!card) throw new ApiFailure(404, 'media-not-found');
       return card;
     }
@@ -118,7 +120,7 @@ export class Catalog {
     const local = !provider || provider.kind === 'local';
     const sourceVisible = (!row.source_id || row.source_enabled) && (local || row.provider_enabled) && !this.removingSources?.has(row.source_id ?? provider?.id);
     const preview = cachedSeasons && sourceVisible
-      ? episodePreview(episodes, playTargetFromResume(episodes, continued)) : undefined;
+      ? episodePreview(episodes, playTargetFromResume(episodes, continued), previewSize) : undefined;
     return overlayCard(this.db, { id: row.id, title: cachedSeasons ? titles[titleSeason] || row.title : this.db.displayTitle(row.id, row.title), type: row.type, provider: provider || LOCAL_PROVIDER, ...(live ? { badge: "LIVE" } : {}), addedAt: row.added_at,
       ...(poster ? { poster } : {}), ...(backdrop ? { backdrop } : {}), ...(year ? { year } : {}), ...(genres?.length ? { genres } : {}),
       ...(row.type !== 'movie' ? { episodeCount: episodes.length } : {}),
@@ -152,15 +154,15 @@ export class Catalog {
     if (detail.similar) detail.similar = this.kids.candidates(detail.similar, profile);
     return detail;
   }
-  watchlist(profile: string): MediaCard[] {
-    return this.cardsById(this.db.all('SELECT media_id FROM watchlist WHERE profile_id=? ORDER BY added_at DESC', profile).map(m => m.media_id), profile);
+  watchlist(profile: string, previewSize: EpisodePreviewSize = 12): MediaCard[] {
+    return this.cardsById(this.db.all('SELECT media_id FROM watchlist WHERE profile_id=? ORDER BY added_at DESC', profile).map(m => m.media_id), profile, { previewSize });
   }
   home(profile: string, type?: MediaType, providers?: string[], continueScope: 'tab' | 'all' = 'tab', watchlistScope: 'tab' | 'all' = 'tab', groupContinue?: (recent: MediaCard[], candidates: Record<string, any>[]) => MediaCard[]): HomeResponse {
     const allowed = (c: MediaCard) => providers ? providers.includes(c.provider.id) : c.provider.kind !== "local";
     const allRows = this.kids.filter(this.db.all(`SELECT * FROM media ${type ? 'WHERE type=?' : ''} ORDER BY added_at DESC,id`, ...(type ? [type] : [])), profile);
     const selectedRows = allRows.filter(row => { const provider = JSON.parse(row.metadata).provider || LOCAL_PROVIDER; return providers ? providers.includes(provider.id) : provider.kind !== 'local'; });
     // A saved title is personal state, independent of which sources populate the main Home tab.
-    const watchlist = this.watchlist(profile).filter(c => (!type || c.type === type) && (watchlistScope === 'all' || allowed(c)));
+    const watchlist = this.watchlist(profile, 1).filter(c => (!type || c.type === type) && (watchlistScope === 'all' || allowed(c)));
     // Home resume history belongs to the profile, independently of tab discovery sources.
     const resumeRows = new Map((continueScope === 'all' ? allRows : selectedRows).map(row => [row.id, row]));
     const recentIds = this.db.all(`SELECT e.media_id,MAX(p.updated_at) AS updated FROM progress p JOIN episodes e ON e.id=p.episode_id WHERE p.profile_id=? AND (p.position>0 OR p.completed=1) AND NOT EXISTS
@@ -170,7 +172,7 @@ export class Catalog {
     const localIds = selectedRows.filter(row => { const provider = JSON.parse(row.metadata).provider; return !provider || provider.kind === 'local'; }).map(row => row.id);
     const backdrops = new Set(this.db.all("SELECT l.media_id FROM tmdb_links l JOIN tmdb_titles t ON t.kind=l.kind AND t.tmdb_id=l.tmdb_id WHERE l.status IN ('auto','manual') AND json_extract(t.card,'$.backdrop') IS NOT NULL").map(row => row.media_id));
     const heroIds = selectedRows.filter(row => JSON.parse(row.metadata).backdrop || backdrops.has(row.id)).slice(0, 5).map(row => row.id);
-    const hydrated = new Map(this.cardsById([...new Set([...recentIds, ...localIds, ...heroIds])], profile).map(card => [card.id, card]));
+    const hydrated = new Map(this.cardsById([...new Set([...recentIds, ...localIds, ...heroIds])], profile, { previewSize: 1 }).map(card => [card.id, card]));
     const select = (ids: string[]) => ids.map(id => hydrated.get(id)!);
     const recent = select(recentIds);
     const ongoing = groupContinue ? groupContinue(recent, [...resumeRows.values()]) : recent.filter(card => card.resume);
@@ -199,7 +201,7 @@ export class Catalog {
     const paged = this.page(filtered, page);
     const ids = [...new Set<string>(paged.items.map(record => record.media_id))];
     const listings = this.episodeListings(ids, profile);
-    const cards = new Map(this.cardsById(ids, profile, listings).map(card => [card.id, card]));
+    const cards = new Map(this.cardsById(ids, profile, { listings }).map(card => [card.id, card]));
     const episodes = new Map([...listings.values()].flatMap(listing => listing.history.map(ep => [ep.id, ep] as const)));
     const items = paged.items.map(record => {
       return { media: cards.get(record.media_id)!, episode: episodes.get(record.episode_id)!, watchedAt: record.updated_at, ...(grouped ? { groupedCount: counts.get(record.media_id)! } : {}) };

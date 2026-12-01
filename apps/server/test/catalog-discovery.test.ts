@@ -38,7 +38,7 @@ test('grouped continue keeps the representative card and the latest source progr
     assert.equal(cards.length, 1); assert.equal(cards[0].id, 'a'); assert.equal(cards[0].sourceCount, 2);
     assert.equal(cards[0].episodePreview.playTarget.episodeId, 'b1');
     assert.equal(cards[0].episodePreview.playTarget.position, 360);
-    assert.deepEqual(cards[0].episodePreview.episodes.map((episode: { id: string }) => episode.id), ['b1','b2']);
+    assert.deepEqual(cards[0].episodePreview.episodes.map((episode: { id: string }) => episode.id), ['b1']);
     assert.equal(cards[0].resume.episodeId, 'b1'); assert.equal(cards[0].resume.position, 360); assert.equal(cards[0].progress.ratio, 0.3);
     assert.equal(cards[0].resume.thumb, '/art/cached-first', 'a grouped card uses the cached still for the watched edition');
     assert.equal(cards[0].resume.updatedAt, '2026-10-02');

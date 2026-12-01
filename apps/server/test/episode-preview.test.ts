@@ -81,7 +81,7 @@ test('preview episodes retain display and progress fields when their listing con
   assert.equal(episode.overview, '회차 줄거리');
   assert.equal(episode.airDate, '2026-01-01');
   const listings = new Map([['show', { available: [Object.freeze(episode)], history: [episode] }]]);
-  const preview = catalog.cardsById(['show'], 'viewer', listings)[0].episodePreview!;
+  const preview = catalog.cardsById(['show'], 'viewer', { listings })[0].episodePreview!;
   assert.deepEqual(preview.episodes, [{
     id: 'ep', mediaId: 'show', season: 2, number: 1, title: '1화', name: '첫 장면', thumb: '/art/ep', duration: 1200,
     progress: { position: 180, duration: 1200, completed: false, updatedAt: '2026' },

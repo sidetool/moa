@@ -2,7 +2,7 @@ import { parseSeasonInfo, seasonIdentity, searchRelevance } from './season-info.
 import { createHash, randomUUID } from 'node:crypto';
 import { parseSeason } from '../subtitles/korean/index.js';
 import type { MediaCard, TitleGroup } from '@moa/shared';
-import { Catalog } from './service.js';
+import { Catalog, type EpisodePreviewSize } from './service.js';
 import { ApiFailure, normalize } from '../util.js';
 import { subtitleQuery } from '../subtitles/query.js';
 
@@ -208,8 +208,8 @@ export class TitleGroups {
     const watched = this.latestWatchedMembers(profile, mapping, new Set(representatives.keys()));
     return [...representatives].map(([group, saved]) => ({ group, saved: saved.id, watched: watched.get(group) }));
   }
-  saved(profile: string, ids = this.savedIds(profile)) {
-    return this.resolveMapped(ids, profile, this.mapping(profile), undefined, true)
+  saved(profile: string, ids = this.savedIds(profile), previewSize: EpisodePreviewSize = 12) {
+    return this.resolveMapped(ids, profile, this.mapping(profile), { withHistory: true, previewSize })
       .map(card => ({ ...card, watchlistMediaId: card.id }));
   }
   savedMembers(profile: string, detailId: string, savedEdition: string) {
@@ -220,12 +220,14 @@ export class TitleGroups {
     return this.savedIds(profile).filter(id => mapping.get(id) === group);
   }
   resolve(ids: string[], profile: string, query?: string): MediaCard[] {
-    return this.resolveMapped(ids,profile,this.mapping(profile),query);
+    return this.resolveMapped(ids,profile,this.mapping(profile), { query });
   }
-  private resolveMapped(ids:string[],profile:string,map:Map<string,string>,query?:string,withHistory = query !== undefined):MediaCard[]{
+  private resolveMapped(ids:string[],profile:string,map:Map<string,string>, {
+    query, withHistory = query !== undefined, previewSize = 12,
+  }: { query?: string; withHistory?: boolean; previewSize?: EpisodePreviewSize } = {}):MediaCard[]{
     const selected = [...new Set(ids)].filter(id => map.has(id));
     const watched = withHistory ? this.latestWatchedMembers(profile, map, new Set(selected.map(id => map.get(id)!))) : undefined;
-    const hydrated = new Map(this.catalog.cardsById([...new Set([...selected, ...(watched?.values() ?? [])])], profile).map(card => [card.id, card]));
+    const hydrated = new Map(this.catalog.cardsById([...new Set([...selected, ...(watched?.values() ?? [])])], profile, { previewSize }).map(card => [card.id, card]));
     const groups = new Map<string,MediaCard[]>();
     for (const id of selected) {
       const key = map.get(id)!, card = hydrated.get(id);
@@ -254,7 +256,7 @@ export class TitleGroups {
     }
     const needed = new Set(recent.filter(card => card.resume).map(card => mapping.get(card.id) ?? card.id));
     const ids = [...needed].flatMap(key => members.get(key)!.map(row => row.id));
-    const hydrated = new Map(this.catalog.cardsById(ids, profile).map(card => [card.id, card]));
+    const hydrated = new Map(this.catalog.cardsById(ids, profile, { previewSize: 1 }).map(card => [card.id, card]));
     return recent.flatMap(card => {
       const key = mapping.get(card.id) ?? card.id;
       if (seen.has(key)) return [];
@@ -263,7 +265,7 @@ export class TitleGroups {
       const group = members.get(key)!.map(row => hydrated.get(row.id)!);
       const rank = (item: MediaCard) => item.provider.lang === 'ko' ? 0 : item.provider.lang === 'all' || item.provider.kind === 'local' ? 1 : 2;
       const representative = group.reduce((best, item) => rank(item) < rank(best) ? item : best);
-      return [{ ...representative, groupId: mapping.get(card.id), resumeMediaId: card.id, resume: card.resume, progress: card.progress, episodePreview: card.episodePreview,
+      return [{ ...representative, groupId: mapping.get(card.id), resumeMediaId: card.id, resume: card.resume, progress: card.progress, episodePreview: hydrated.get(card.id)?.episodePreview,
         sourceCount: new Set(group.map(item => item.provider.id)).size,
         langs: [...new Set(group.flatMap(item => item.provider.lang ? [item.provider.lang] : []))].sort() }];
     });
