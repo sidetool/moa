@@ -9,6 +9,7 @@ import { sceneSessionState, subscribeResumeScenes } from "../player/playback/res
 import { ProgressBar, Skeleton } from "./ui";
 import { TYPE_LABEL, cx } from "../lib/format";
 import { foreignLang, resumeTarget, seasonInfo } from "../features/catalog/card-meta";
+import { cardState } from "../features/title/card-preview";
 
 function metaLine(card: MediaCard) {
   return [card.rating ? `★ ${card.rating.toFixed(1)}` : null, card.year, TYPE_LABEL[card.type], card.episodeCount && card.type !== "movie" ? `${card.episodeCount}화` : null].filter(Boolean).join(" · ");
@@ -20,7 +21,7 @@ export function PosterCard({ card, eager, identity, showUnseen }: { card: MediaC
   const savedEdition = card.watchlistMediaId ? `?savedEdition=${encodeURIComponent(card.watchlistMediaId)}` : "";
   const unseen = showUnseen && card.unseenEpisodeCount ? `안 본 회차 ${card.unseenEpisodeCount}개` : undefined;
   return (
-    <Link to={`/title/${encodeURIComponent(card.resumeMediaId ?? card.id)}${savedEdition}`} data-remote-id={identity} className="card poster-card" aria-label={card.title} aria-describedby={unseen ? description : undefined}>
+    <Link to={`/title/${encodeURIComponent(card.resumeMediaId ?? card.id)}${savedEdition}`} state={cardState(card)} data-remote-id={identity} className="card poster-card" aria-label={card.title} aria-describedby={unseen ? description : undefined}>
       <div className="card-frame">
         <Artwork src={card.poster} fallbackSrc={card.backdrop} title={card.title} ratio="poster" width={342} eager={eager} />
         {(card.badge || (card.sourceCount || 0) > 1) && <span className="card-badge">{card.badge || `소스 ${card.sourceCount}개`}</span>}
@@ -41,7 +42,7 @@ export function PosterCard({ card, eager, identity, showUnseen }: { card: MediaC
 /** TOP 10 card: an outlined rank numeral tucked behind the poster. */
 export function RankCard({ card, rank, eager }: { card: MediaCard; rank: number; eager?: boolean }) {
   return (
-    <Link to={`/title/${encodeURIComponent(card.id)}`} className="card rank-card" aria-label={`${rank}위 ${card.title}`}>
+    <Link to={`/title/${encodeURIComponent(card.id)}`} state={cardState(card)} className="card rank-card" aria-label={`${rank}위 ${card.title}`}>
       <span className="rank-num" aria-hidden="true">{rank}</span>
       <div className="card-frame">
         <Artwork src={card.poster} fallbackSrc={card.backdrop} title={card.title} ratio="poster" width={342} eager={eager} />
@@ -91,7 +92,7 @@ export function LandscapeCard({ card, eager, resumeAccountId, showResumeScene = 
   const action = resume?.kind === "next" ? "다음 회차 보기" : resume ? "이어보기" : "";
   return (
     <div className={cx("card landscape-card", card.badge === "LIVE" && "live-card")}>
-      <Link ref={anchor} to={resume?.path ?? `/title/${encodeURIComponent(card.id)}`} className="card-frame" aria-label={[card.title, resume?.label, action].filter(Boolean).join(" · ")}>
+      <Link ref={anchor} to={resume?.path ?? `/title/${encodeURIComponent(card.id)}`} state={resume ? undefined : cardState(card)} className="card-frame" aria-label={[card.title, resume?.label, action].filter(Boolean).join(" · ")}>
         {scene && profile && resumeAccountId
           ? <ResumeArtwork key={JSON.stringify([resumeAccountId, profile, target?.episodeId, target?.updatedAt, target?.position, scene])} path={scene} profile={profile} card={card} anchor={anchor} eager={eager} />
           : <Artwork src={card.backdrop} fallbackSrc={card.poster} labelFallback={showResumeScene || !card.backdrop} title={card.title} ratio="landscape" width={640} eager={eager} />}
@@ -105,7 +106,7 @@ export function LandscapeCard({ card, eager, resumeAccountId, showResumeScene = 
           <span className="card-title">{card.title}</span>
           {resume && <span className="card-sub">{resume.label}</span>}
         </div>
-        {onContinueAction ? <ContinueActions card={card} onAction={onContinueAction} /> : <button className="icon-btn icon-btn-s" data-remote-secondary aria-label={`${card.title} 상세 정보`} title="상세 정보" onClick={() => navigate(`/title/${encodeURIComponent(card.id)}`)}>
+        {onContinueAction ? <ContinueActions card={card} onAction={onContinueAction} /> : <button className="icon-btn icon-btn-s" data-remote-secondary aria-label={`${card.title} 상세 정보`} title="상세 정보" onClick={() => navigate(`/title/${encodeURIComponent(card.id)}`, { state: cardState(card) })}>
           <Info size={18} />
         </button>}
       </div>
