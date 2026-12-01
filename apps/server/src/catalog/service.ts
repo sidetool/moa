@@ -25,7 +25,9 @@ function episodePreview(episodes: Episode[], target: MediaDetail['playTarget']) 
   const window = episodes.slice(first, index + 12).filter(e => e.season === season);
   const center = window.findIndex(e => e.id === target.episodeId);
   const start = Math.max(0, Math.min(center - 5, window.length - 12));
-  return { season, episodes: window.slice(start, start + 12), playTarget: target };
+  const previewEpisodes = window.slice(start, start + 12).map(({ id, mediaId, season, number, title, duration, thumb, progress, name }) =>
+    ({ id, mediaId, season, number, title, duration, thumb, progress, name }));
+  return { season, episodes: previewEpisodes, playTarget: target };
 }
 
 export class Catalog {

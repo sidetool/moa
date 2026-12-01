@@ -64,3 +64,26 @@ test('card previews use the visible edition, profile and play-target season with
   assert.equal(preview('viewer').playTarget!.episodeId, episode(251));
   assert.ok(preview('viewer').episodes.every(e => e.id !== episode(250)));
 });
+
+test('preview episodes retain display and progress fields when their listing contains full detail metadata', async t => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'moa-preview-fields-'));
+  const db = new Store(dir, new DatabaseSync(':memory:')), catalog = new Catalog(db);
+  t.after(async () => { db.close(); await rm(dir, { recursive: true, force: true }); });
+  db.run("INSERT INTO profiles(id,name,color,kids,created_at) VALUES('viewer','Viewer','blue',0,'2026')");
+  db.run("INSERT INTO media VALUES('show',NULL,'합성 작품','series','{}','2026')");
+  db.run("INSERT INTO episodes VALUES('ep','show',2,1,'1화',1200,'/art/ep')");
+  db.run("INSERT INTO progress VALUES('viewer','ep',180,1200,0,'2026')");
+  db.run("INSERT INTO tmdb_links(media_id,kind,tmdb_id,status,checked_at) VALUES('show','tv',1,'manual',1)");
+  db.run("INSERT INTO tmdb_titles VALUES('tv',1,?,?,1)", JSON.stringify({ title: '합성 작품' }), JSON.stringify({ people: [], similar: [] }));
+  db.run('INSERT INTO tmdb_seasons VALUES(1,2,?,1)', JSON.stringify([{ number: 1, name: '첫 장면', overview: '회차 줄거리', airDate: '2026-01-01' }]));
+
+  const [episode] = catalog.detail('show', 'viewer').seasons[0].episodes;
+  assert.equal(episode.overview, '회차 줄거리');
+  assert.equal(episode.airDate, '2026-01-01');
+  const listings = new Map([['show', { available: [Object.freeze(episode)], history: [episode] }]]);
+  const preview = catalog.cardsById(['show'], 'viewer', listings)[0].episodePreview!;
+  assert.deepEqual(preview.episodes, [{
+    id: 'ep', mediaId: 'show', season: 2, number: 1, title: '1화', name: '첫 장면', thumb: '/art/ep', duration: 1200,
+    progress: { position: 180, duration: 1200, completed: false, updatedAt: '2026' },
+  }]);
+});
