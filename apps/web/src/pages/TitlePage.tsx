@@ -5,7 +5,7 @@ import { TitleReviews } from '../features/title/TitleReviews';
 import { TitleSources } from '../features/title/TitleSources';
 import { InlinePlugins } from '../features/plugins/WebsitePlugins';
 import { ArrowDownUp, ArrowLeft, Check, CircleAlert, Clapperboard, Play, Plus, RotateCcw, ShieldCheck } from "lucide-react";
-import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Link, useLocation, useNavigate, useParams } from "react-router-dom";
 import type { DownloadBatchResult, DownloadQuality, Episode, MediaDetail } from "@moa/shared";
 import { useGroupWatchlist, useMe, useMedia, useWatchlistChange, watchlistFailureText } from "../api/queries";
@@ -60,7 +60,11 @@ function EpisodeItem({ episode, highlight, save, status, actions }: { episode: E
 
 const RANGE = 50;
 
-function Episodes({ media, saves }: { media: MediaDetail; saves?: ServerSaves }) {
+const episodeSkeletons = <div aria-hidden="true">{Array.from({ length: 4 }, (_, i) => <div key={i} className="sk-episode"><Skeleton className="sk-episode-thumb" /><div><Skeleton className="sk-text" /><Skeleton className="sk-text sk-short" /></div></div>)}</div>;
+
+/** `partial`: only the card's few episodes are known. The same list stays mounted when the whole title
+ *  arrives, so a focused episode keeps focus and stays where it was on screen. */
+function Episodes({ media, saves, partial }: { media: MediaDetail; saves?: ServerSaves; partial?: boolean }) {
   const refresh = useEpisodeRefresh(media.id);
   const canRefresh = media.badge !== "LIVE";
   const target = media.playTarget?.episodeId;
@@ -79,6 +83,9 @@ function Episodes({ media, saves }: { media: MediaDetail; saves?: ServerSaves })
   const targetIndex = Math.max(0, episodes.findIndex(episode => episode.id === target));
   const rangeCount = Math.ceil(episodes.length / RANGE);
   const [selectedRange, setRange] = useState(Math.floor(targetIndex / RANGE));
+  // The whole list arriving opens on the target's range in the same render, so it is on screen to anchor.
+  const [wasPartial, setWasPartial] = useState(partial);
+  if (wasPartial !== partial) { setWasPartial(partial); setRange(Math.floor(targetIndex / RANGE)); }
   // A refresh of the current source can remove the selected page.
   const range = Math.min(selectedRange, Math.max(0, rangeCount - 1));
   if (selectedRange !== range) setRange(range);
@@ -97,7 +104,25 @@ function Episodes({ media, saves }: { media: MediaDetail; saves?: ServerSaves })
 
   useEffect(() => { setRange(Math.floor(Math.max(0, episodes.findIndex(episode => episode.id === target)) / RANGE)); setBatchResult(null); setMissing(null); }, [seasonNumber]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  if (!season && (!canRefresh || media.provider.kind === "local")) return null;
+  // Keep the focused (else the target) episode where it was when the full list replaces the preview.
+  const anchor = useRef<{ id: string; top: number } | null>(null);
+  useLayoutEffect(() => {
+    const items = list.current;
+    if (!items) return;
+    const held = anchor.current;
+    if (held && !partial) {
+      anchor.current = null;
+      const row = items.querySelector<HTMLElement>(`[data-episode="${CSS.escape(held.id)}"]`);
+      if (row) window.scrollBy(0, row.getBoundingClientRect().top + window.scrollY - held.top);
+      return;
+    }
+    if (!partial) return;
+    const focused = (document.activeElement as HTMLElement | null)?.closest<HTMLElement>("[data-episode]");
+    const row = focused && items.contains(focused) ? focused : target ? items.querySelector<HTMLElement>(`[data-episode="${CSS.escape(target)}"]`) : null;
+    anchor.current = row ? { id: row.dataset.episode!, top: row.getBoundingClientRect().top + window.scrollY } : null;
+  });
+
+  if (!season && !partial && (!canRefresh || media.provider.kind === "local")) return null;
   // Newest-first also flips the ranges: 1–49 · 50–99 becomes 50–99 · 1–49 and starts at the newest.
   const ranges = Array.from({ length: rangeCount }, (_, i) => descending ? rangeCount - 1 - i : i);
   const slice = long ? episodes.slice(range * RANGE, range * RANGE + RANGE) : episodes;
@@ -141,10 +166,10 @@ function Episodes({ media, saves }: { media: MediaDetail; saves?: ServerSaves })
   };
 
   return (
-    <section className="episodes" aria-labelledby="episodes-title" ref={section}>
+    <section className="episodes" aria-labelledby="episodes-title" aria-busy={partial || undefined} ref={section}>
       <header className="episodes-head">
         <h2 id="episodes-title">회차</h2>
-        <div className="episodes-tools">
+        {partial ? <p className="episodes-loading" role="status"><Spinner size={14} />전체 회차를 불러오는 중</p> : <div className="episodes-tools">
           {long && (
             <form className="episode-jump" onSubmit={goTo}>
               <input inputMode="numeric" pattern="[0-9]*" value={jump} placeholder="회차 번호" aria-label="회차 번호로 이동" aria-invalid={missing ? true : undefined} aria-describedby={missing ? jumpNote : undefined}
@@ -161,11 +186,11 @@ function Episodes({ media, saves }: { media: MediaDetail; saves?: ServerSaves })
               label={media.seasons.length > 1 ? `${season.title} 전체` : "전체 회차"} quality={saves.quality} onDone={setBatchResult} />
           )}
           <SeasonPicker choices={choices} count={episodes.length} onPick={pick} />
-        </div>
+        </div>}
       </header>
       {long && missing && <p id={jumpNote} className="episode-jump-note" role="status">{missing}</p>}
       {refresh.error && <p role="alert" className="settings-error">{refresh.error}</p>}
-      {!episodes.length && canRefresh && <p className="settings-hint">아직 제공된 회차가 없습니다.</p>}
+      {!episodes.length && (partial ? episodeSkeletons : canRefresh && <p className="settings-hint">아직 제공된 회차가 없습니다.</p>)}
       {saves && batchResult && <BatchDownloadResultLine result={batchResult} />}
       {long && (
         <div className="range-tabs no-scrollbar" role="tablist" aria-label="회차 구간">
@@ -180,26 +205,9 @@ function Episodes({ media, saves }: { media: MediaDetail; saves?: ServerSaves })
         {shown.map(episode => <EpisodeItem key={episode.id} episode={episode} highlight={episode.id === highlight}
           save={saves && <EpisodeDownloadButton entry={saves.entry(episode.id)} title={episode.name ? `${episode.number}화 ${episode.name}` : episodeTitle(episode.title)} onStart={() => saves.start(episode.id)} />}
           status={saves && <DownloadStatusLine entry={saves.entry(episode.id)} />}
-          actions={season && media.badge !== "LIVE" && <EpisodeActions mediaId={media.id} episode={episode} season={season.number} seasonEpisodes={episodes}
+          actions={!partial && season && media.badge !== "LIVE" && <EpisodeActions mediaId={media.id} episode={episode} season={season.number} seasonEpisodes={episodes}
             seasonLabel={seasonScope} />} />)}
       </ol>
-    </section>
-  );
-}
-
-/** The card's few known episodes while the full list loads; no counts or tools until the list is whole. */
-function PreviewEpisodes({ media }: { media: MediaDetail }) {
-  const episodes = media.seasons[0]?.episodes ?? [];
-  const target = media.playTarget?.episodeId;
-  return (
-    <section className="episodes is-preview" aria-labelledby="episodes-title" aria-busy="true">
-      <header className="episodes-head">
-        <h2 id="episodes-title">회차</h2>
-        <p className="episodes-loading" role="status"><Spinner size={14} />전체 회차를 불러오는 중</p>
-      </header>
-      {episodes.length
-        ? <ol className="episode-list">{episodes.map(episode => <EpisodeItem key={episode.id} episode={episode} highlight={episode.id === target} />)}</ol>
-        : <div aria-hidden="true">{Array.from({ length: 4 }, (_, i) => <div key={i} className="sk-episode"><Skeleton className="sk-episode-thumb" /><div><Skeleton className="sk-text" /><Skeleton className="sk-text sk-short" /></div></div>)}</div>}
     </section>
   );
 }
@@ -352,7 +360,7 @@ export function TitlePage() {
         <InlinePlugins key={`plugins:${m.id}`} placement="detail" />
         <TitleReviews mediaId={m.id} />
         <TitleSources key={m.id} id={m.id} title={m.title}/>
-        {!isMovie && (partial ? <PreviewEpisodes media={m} /> : <Episodes key={`${currentProfileId()}:${m.id}`} media={m} saves={saves} />)}
+        {!isMovie && <Episodes key={`${currentProfileId()}:${m.id}`} media={m} saves={saves} partial={partial} />}
         {!partial && <PeopleRow key={`people:${m.id}`} people={m.people ?? []} mediaId={m.id} linked={Boolean(m.metadata?.id)} />}
         {!!m.similar?.length && <SimilarRow items={m.similar} />}
         {m.fileInfo && (
