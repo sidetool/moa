@@ -122,6 +122,13 @@ function ShortsReel({ items, feed, replay, fit, onFit, fitError, native, quality
       window.clearTimeout(timer);
       timer = window.setTimeout(settleAt, SETTLE_MS);
     };
+    // Where the browser reports the end of a scroll (snap and momentum included), a slide-aligned stop is
+    // final at once; the quiet timer above stays for browsers without the event and for unaligned stops.
+    const onScrollEnd = () => {
+      if (Math.abs(el.scrollTop - slide() * el.clientHeight) > 2) return;
+      window.clearTimeout(timer);
+      settleAt();
+    };
     const onInput = (event: Event) => {
       const touches = (event as TouchEvent).touches?.length ?? 0;
       if (touches > 1) { multiTouch.current = true; intent.current = null; return; }
@@ -139,13 +146,14 @@ function ShortsReel({ items, feed, replay, fit, onFit, fitError, native, quality
     };
     const onResize = () => { intent.current = null; el.scrollTo({ top: activeRef.current * el.clientHeight }); };
     el.addEventListener("scroll", onScroll, { passive: true });
+    el.addEventListener("scrollend", onScrollEnd);
     for (const name of ["touchstart", "wheel"] as const) el.addEventListener(name, onInput, { passive: true });
     for (const name of ["touchend", "touchcancel"] as const) el.addEventListener(name, onTouchEnd, { passive: true });
     window.addEventListener("resize", onResize);
     document.addEventListener("visibilitychange", onVisibility);
     window.addEventListener("pagehide", onHide);
     window.addEventListener("pageshow", onVisibility);
-    return () => { window.clearTimeout(timer); el.removeEventListener("scroll", onScroll); el.removeEventListener("touchstart", onInput); el.removeEventListener("wheel", onInput); el.removeEventListener("touchend", onTouchEnd); el.removeEventListener("touchcancel", onTouchEnd); window.removeEventListener("resize", onResize); document.removeEventListener("visibilitychange", onVisibility); window.removeEventListener("pagehide", onHide); window.removeEventListener("pageshow", onVisibility); };
+    return () => { window.clearTimeout(timer); el.removeEventListener("scroll", onScroll); el.removeEventListener("scrollend", onScrollEnd); el.removeEventListener("touchstart", onInput); el.removeEventListener("wheel", onInput); el.removeEventListener("touchend", onTouchEnd); el.removeEventListener("touchcancel", onTouchEnd); window.removeEventListener("resize", onResize); document.removeEventListener("visibilitychange", onVisibility); window.removeEventListener("pagehide", onHide); window.removeEventListener("pageshow", onVisibility); };
   }, [markIntent]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // The prepared next work belongs to this feed while it is visible and in direct mode only.
