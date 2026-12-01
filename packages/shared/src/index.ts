@@ -110,9 +110,6 @@ export interface MediaCard {
   /** Age rating, e.g. "15", "ALL". */
   certification?: string;
   overview?: string;
-  /** A few already stored episodes around the play target, so the detail page can offer them before
-   *  its full read. Never the complete list; absent when nothing is stored. */
-  episodePreview?: { season: number; episodes: Episode[]; playTarget: MediaDetail["playTarget"] };
 }
 
 export interface EpisodeProgress { position: number; duration: number; completed: boolean; updatedAt: string }

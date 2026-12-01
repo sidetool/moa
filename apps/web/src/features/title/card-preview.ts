@@ -7,10 +7,11 @@ export interface TitleLinkState { card?: MediaCard; episodes?: boolean; season?:
  *  passed on; an opened group member gets the artwork and words, never another title's episodes. */
 export const cardState = (card: MediaCard): TitleLinkState => ({ card });
 
-/** The card's preview episodes, when they belong to `id` and include the play target. */
-export function cardEpisodes(card: MediaCard | undefined, id: string) {
+/** The card's preview episodes, when they include the play target and (with `id`) belong to that title.
+ *  The preview follows the edition the card opens, which may be a group member rather than `card.id`. */
+export function cardEpisodes(card: MediaCard | undefined, id?: string) {
   const preview = card?.episodePreview;
-  if (!preview?.episodes.length || preview.episodes.some(episode => episode.mediaId !== id)) return undefined;
+  if (!preview?.episodes.length || (id !== undefined && preview.episodes.some(episode => episode.mediaId !== id))) return undefined;
   const target = preview.playTarget && preview.episodes.some(episode => episode.id === preview.playTarget!.episodeId) ? preview.playTarget : null;
   return { season: preview.season, episodes: preview.episodes, playTarget: target };
 }
@@ -31,7 +32,7 @@ export function previewDetail(card: MediaCard | undefined, id: string): MediaDet
 
 /** Where a play button can go without waiting for the detail: the server's resume target, else the
  *  preview's play target. Undefined means only the detail can tell. */
-export function directWatchPath(card: MediaCard, id = card.id) {
-  const target = cardEpisodes(card, id)?.playTarget;
+export function directWatchPath(card: MediaCard) {
+  const target = cardEpisodes(card)?.playTarget;
   return target ? `/watch/${encodeURIComponent(target.episodeId)}` : undefined;
 }

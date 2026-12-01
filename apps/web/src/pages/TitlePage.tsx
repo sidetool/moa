@@ -388,7 +388,7 @@ export function PlayRedirect() {
   const navigate = useNavigate();
   // A card that already knows its play target goes straight to the player; the detail read is only
   // needed when it doesn't.
-  const known = cardEpisodes((useLocation().state as TitleLinkState | null)?.card, id)?.playTarget;
+  const known = cardEpisodes((useLocation().state as TitleLinkState | null)?.card)?.playTarget;
   const media = useMedia(known ? "" : id);
   useEffect(() => {
     if (known) navigate(watchPath(known.episodeId), { replace: true });
