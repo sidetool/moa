@@ -289,7 +289,7 @@ try {
   await wait(2000);
   assert.equal(await activeTitle(page), '준비 실패', 'no automatic advance');
   assert.equal(log.prepare.filter(key => key === 'tv:2').length, 1, 'the failed prefetch is shown, not repeated');
-  assert.deepEqual(log.failures,[{key:'tv:2',reason:'temporary'}], 'active failed work reported once');
+  assert.deepEqual(log.failures, [], 'server congestion does not exclude the active work from future feeds');
   await page.getByRole('button', { name: 'YouTube로 재생' }).click();
   await until(async () => (await yt(page)).live === 1, 'inline fallback player');
   assert.equal(await page.locator('.shorts-slide.is-active.is-native').count(), 0, 'fallback uses the unobscured layout');

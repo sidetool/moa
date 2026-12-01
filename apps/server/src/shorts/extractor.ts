@@ -26,7 +26,13 @@ function killTree(child: ChildProcess) {
     else child.kill('SIGKILL');
   } catch { /* Already exited. */ }
 }
+// A second video on this same outbound route would encounter the same failure.
+export class SharedExtractorFailure extends ApiFailure {}
 export function extractorFailure(stderr: string): ApiFailure {
+  if (/sign in to confirm (?:you(?: are|['’]re)|that you(?: are|['’]re)) not a bot/i.test(stderr))
+    return new SharedExtractorFailure(502, 'shorts-native-auth-required');
+  if (/network is unreachable|unable to connect to proxy|cannot connect to proxy|proxy authentication required/i.test(stderr))
+    return new SharedExtractorFailure(502, 'shorts-native-unavailable');
   if (/sign in to confirm|confirm your age|age.restricted|login required|cookies are no longer valid/i.test(stderr)) return new ApiFailure(502, 'shorts-native-auth-required');
   if (/timed? out|timeout/i.test(stderr)) return new ApiFailure(504, 'shorts-native-timeout');
   if (/video unavailable|video is unavailable|private video|has been removed|not available in your country|requested format is not available/i.test(stderr)) return new ApiFailure(422, 'shorts-native-unsupported');

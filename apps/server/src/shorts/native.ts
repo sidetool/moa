@@ -1,5 +1,5 @@
 import { Readable } from 'node:stream';
-import { capturedMasters, ExtractorPool, type ExtractorOptions } from './extractor.js';
+import { capturedMasters, ExtractorPool, SharedExtractorFailure, type ExtractorOptions } from './extractor.js';
 export { extractorFailure } from './extractor.js';
 import { createHash, randomBytes } from 'node:crypto';
 import { publicStream } from '../sources/extensions/index.js';
@@ -167,8 +167,10 @@ export class NativeShorts {
       try{selected=await this.extractor!(candidate,signal,proxy);}
       catch(error){
         signal.throwIfAborted();
-        if(error instanceof ApiFailure){if(error.error==='shorts-native-unconfigured')throw error;if(error.statusCode!==422)lastError=error;}
-        else lastError=fail();
+        if(error instanceof ApiFailure){
+          if(error instanceof SharedExtractorFailure||error.statusCode===503)throw error;
+          if(error.statusCode!==422)lastError=error;
+        }else lastError=fail();
         continue;
       }
       signal.throwIfAborted();

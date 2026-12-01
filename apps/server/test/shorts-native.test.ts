@@ -402,3 +402,44 @@ test('captured masters prime just matching track playlists in parallel and expir
   unblock();now=1_170_000;
   await root();assert.equal(calls.filter(path=>path==='/root.m3u8').length,1);
 });
+
+test('a cached extraction and a same-key join succeed with both foreground slots occupied',async t=>{
+  const signal=new AbortController().signal;
+  const calls:string[]=[];
+  let release!:()=>void;
+  const gate=new Promise<void>(resolve=>release=resolve);
+  const native=new NativeShorts(async candidate=>{
+    calls.push(candidate);
+    if(candidate!=='cached')await gate;
+    return selected;
+  });
+  t.after(()=>native.close());
+  const prepare=(key:string)=>native.prepare('p',[key],signal);
+  const cached=await prepare('cached');
+  native.release(cached.sessionId);
+  const a=prepare('a'),b=prepare('b'),join=prepare('a');
+  await assert.rejects(prepare('c'),{error:'shorts-native-busy'});
+  const hit=await prepare('cached');
+  assert.ok(hit.sessionId);
+  release();await Promise.all([a,b,join]);
+  assert.deepEqual(calls,['cached','a','b']);
+});
+
+test('skip the fallback video only for definite shared failures',async t=>{
+  const {extractorFailure}=await import('../src/shorts/extractor.js');
+  for(const [message,shared] of [
+    ['Network is unreachable',true],['Unable to connect to proxy',true],['Sign in to confirm you’re not a bot',true],
+    ['Sign in to confirm your age',false],['Video unavailable',false],['Connection timed out',false],
+  ] as const){
+    const calls:string[]=[];
+    const native=new NativeShorts(async candidate=>{
+      calls.push(candidate);
+      if(candidate==='first')throw extractorFailure(message);
+      return selected;
+    });
+    t.after(()=>native.close());
+    const attempt=native.prepare('p',['first','second'],new AbortController().signal);
+    if(shared)await assert.rejects(attempt,{error:extractorFailure(message).error});else await attempt;
+    assert.deepEqual(calls,shared?['first']:['first','second']);
+  }
+});
