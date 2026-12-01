@@ -41,19 +41,28 @@ export interface EngineHandle {
 
 export type FatalHandler = (message: string) => void;
 
+let hlsModule: Promise<typeof import('hls.js')> | undefined;
+export function loadHls() {
+  return hlsModule ??= import('hls.js').catch(error => { hlsModule = undefined; throw error; });
+}
+
+export function isHlsSession(session: Pick<PlaybackSession, 'mime' | 'url'>) {
+  return session.mime === "application/vnd.apple.mpegurl" || /\.m3u8(\?|$)/.test(session.url);
+}
+
 /** Attach a playback session to a <video>. hls.js is loaded only when needed. */
 export async function attach(video: HTMLVideoElement, session: PlaybackSession, start: number, onFatal: FatalHandler, native = false, options: { preferredHeight?: number } = {}): Promise<EngineHandle> {
-  const isHls = session.mime === "application/vnd.apple.mpegurl" || /\.m3u8(\?|$)/.test(session.url);
+  const isHls = isHlsSession(session);
   const nativeError = () => onFatal("영상 데이터를 재생하지 못했습니다.");
   const noop: EngineHandle = { destroy() { video.removeEventListener("error",nativeError); video.removeAttribute("src"); video.load(); }, levels: () => [], level: () => -1, setLevel() {}, setPreferredHeight() {} };
 
-  if (native || !isHls || (!(await hlsSupported()) && video.canPlayType("application/vnd.apple.mpegurl"))) {
+  const HlsClass = !native && isHls ? (await loadHls()).default : undefined;
+  if (!HlsClass || (!HlsClass.isSupported() && video.canPlayType("application/vnd.apple.mpegurl"))) {
     video.addEventListener("error",nativeError);
     video.src = start > 0 ? `${session.url}#t=${start}` : session.url;
     return noop;
   }
 
-  const { default: HlsClass } = await import("hls.js");
   const fragments = !session.live && session.mode === 'direct' ? retainPlaybackFragments(session.sessionId, HlsClass.DefaultConfig.loader) : undefined;
   const hls: Hls = new HlsClass({
     ...(fragments && { fLoader: fragments.fLoader }),
@@ -88,11 +97,6 @@ export async function attach(video: HTMLVideoElement, session: PlaybackSession, 
     setLevel(index) { manualChoice = true; hls.currentLevel = index; },
     setPreferredHeight(height) { if (preferredHeight !== height) { preferredHeight = height; applyPreference(); } }
   };
-}
-
-async function hlsSupported() {
-  const { default: HlsClass } = await import("hls.js");
-  return HlsClass.isSupported();
 }
 
 /* ---------- Subtitles ---------- */

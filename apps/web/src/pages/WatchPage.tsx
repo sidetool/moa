@@ -1,3 +1,4 @@
+import { preloadEpisodeHls, rememberPlaybackFormat } from '../player/playback/hls-preload';
 import { NextPreparation, useCanPreloadPlayback } from '../player/playback/next-preparation';
 import { mergePlaybackMarkers } from '../player/playback/skip-markers';
 import { nextUpTiming } from '../player/playback/next-up';
@@ -69,6 +70,7 @@ type PlaybackLocation = "auto" | "source";
 type Session = PlaybackSession & { saved?: boolean; resumeFromHistory?: boolean };
 
 function useSession(episodeId: string, startOverride: number | null, initialLocation: PlaybackLocation, initialResume: boolean, nextPreparation: NextPreparation) {
+  const queryClient = useQueryClient();
   const [session, setSession] = useState<Session | null>(null);
   const [location, setLocation] = useState(initialLocation);
   const [error, setError] = useState<string | null>(null);
@@ -88,6 +90,7 @@ function useSession(episodeId: string, startOverride: number | null, initialLoca
     preparePlayback(async () => {
       if (cancelled) return;
       const resumeFromHistory = initialSession.current && (resumeAt.current === null || initialResume);
+      if (initialSession.current) preloadEpisodeHls(episodeId, queryClient);
       const prepareId = initialSession.current ? nextPreparation.take(episodeId) : undefined;
       initialSession.current = false;
       const result = await api<Session>("/playback", {
@@ -99,6 +102,7 @@ function useSession(episodeId: string, startOverride: number | null, initialLoca
       else {
         // Reopening a stream or switching audio belongs to the current viewing. A later hide still wins.
         if (viewing.current?.episodeId !== episodeId) viewing.current = { episodeId, continueVisibility: result.continueVisibility, watchRevision: result.watchRevision };
+        rememberPlaybackFormat(result);
         setSession({ ...result, ...viewing.current, resumeFromHistory });
       }
     }).catch(e => { if (!cancelled) setError(e instanceof ApiError && e.code === "permission-denied" ? "영상 보기 권한이 없어요. 관리자에게 문의해 주세요." : e instanceof ApiError && e.code === "kids-restricted" ? KIDS_RESTRICTED : e instanceof ApiError && e.code === "apk_playback_capacity" ? "다른 기기에서 재생 중입니다. 재생이 끝난 뒤 다시 시도해 주세요." : e instanceof ApiError && e.code === "no-streams" ? "소스에서 재생할 영상을 찾지 못했습니다." : e instanceof ApiError && ["unsupported-stream-format", "unsupported-inline-hls"].includes(e.code) ? "소스가 반환한 영상 형식을 지원하지 않습니다." : "재생을 준비하지 못했습니다."); });
@@ -106,7 +110,7 @@ function useSession(episodeId: string, startOverride: number | null, initialLoca
       cancelled = true;
       if (created) void retirePlayback(created.sessionId, created.runtimeDependent);
     };
-  }, [episodeId, audioTrackId, streamId, compatible, attempt, location, nextPreparation]);
+  }, [episodeId, audioTrackId, streamId, compatible, attempt, location, nextPreparation, queryClient]);
 
   const switchAudio = (id: string, at: number) => { failedStreams.current.clear(); resumeAt.current = at; setSession(null); setAudioTrackId(id); };
   const switchStream = (id: string, at: number) => { failedStreams.current.clear(); resumeAt.current = at; setSession(null); setStreamId(id); };
