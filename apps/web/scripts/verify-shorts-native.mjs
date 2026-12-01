@@ -59,7 +59,7 @@ const POOL = [
 const TRAILERS = { 'movie:1': ['okaaaaaaaaa'], 'tv:2': ['okbbbbbbbbb'], 'movie:3': ['okccccccccc'] };
 let nativeAvailable = false, fixture, fixtureType = 'video/webm', busy = true;
 let settings, kids, log;
-const reset = () => { settings = { navigation: [{ id: 'home', name: '홈', sourceIds: [], includeLocal: true }] }; kids = false; log = { feed: [], trailers: [], seen: [], skips: [], failures: [], patches: [], prepare: [], closed: [], media: 0, warm: [], translate: [], cancelled: [] }; };
+const reset = () => { settings = { navigation: [{ id: 'home', name: '홈', sourceIds: [], includeLocal: true }] }; kids = false; log = { feed: [], trailers: [], seen: [], skips: [], failures: [], claims: [], patches: [], prepare: [], closed: [], media: 0, warm: [], translate: [], cancelled: [] }; };
 const route = async context => {
   await context.route(url => !['127.0.0.1', 'localhost'].includes(url.hostname), r => {
     const url = new URL(r.request().url());
@@ -98,7 +98,11 @@ const route = async context => {
       }
       return r.fulfill({ json: { status: 'ready', items: selected, nextCursor: end < pool.length ? String(end) : null } });
     }
-    if (path === '/api/shorts/native') return r.fulfill({ json: { available: nativeAvailable } });
+    if (path === '/api/shorts/native') return r.fulfill({ json: { available: nativeAvailable, homePrewarm: nativeAvailable } });
+    if (path === '/api/shorts/native/s1/claim') {
+      assert.deepEqual(r.request().postDataJSON(), { key: 'movie:1' }); log.claims.push('s1');
+      return r.fulfill({ json: { ok: true } });
+    }
     const closed = /^\/api\/shorts\/native\/([^/]+)$/.exec(path);
     if (closed && method === 'DELETE') { log.closed.push(closed[1]); return r.fulfill({ json: { ok: true } }); }
     if (path.startsWith('/api/playback/')) {
@@ -111,11 +115,12 @@ const route = async context => {
     }
     const prep = /^\/api\/shorts\/([^/]+)\/native$/.exec(path);
     if (prep && method === 'POST') {
+      const home = r.request().postDataJSON().home === true;
       const key = decodeURIComponent(prep[1]); log.prepare.push(key);
       if (key === 'tv:2' && busy) return r.fulfill({ status: 503, json: { error: 'shorts-native-busy' } });
       const id = { 'movie:1': 's1', 'tv:2': 's2', 'movie:3': 's3' }[key];
       const subtitles = key === 'movie:1' ? [{ id: 'en', label: 'English', lang: 'en', auto: false, url: '/api/test-subs/en.vtt' }] : undefined;
-      return new Promise(resolve => setTimeout(resolve, key === 'movie:3' ? 2000 : 300)).then(() => r.fulfill({ json: { sessionId: id, url: `/api/playback/${id}/shorts/a1`, mime: 'video/mp4', subtitles } })).catch(() => {});
+      return new Promise(resolve => setTimeout(resolve, key === 'movie:3' ? 2000 : 300)).then(() => r.fulfill({ json: { sessionId: id, ...(home ? { keepForMs: 120000 } : {}), url: `/api/playback/${id}/shorts/a1`, mime: 'video/mp4', subtitles } })).catch(() => {});
     }
     const m = /^\/api\/shorts\/([^/]+)\/(trailers|seen|skip|failed)$/.exec(path);
     if (m) { const key = decodeURIComponent(m[1]); if (m[2] === 'failed') { assert.equal(method, 'POST'); log.failures.push({key, ...r.request().postDataJSON()}); return r.fulfill({json:{ok:true}}); } if (m[2] !== 'trailers') { assert.equal(method, 'POST'); (m[2] === 'seen' ? log.seen : log.skips).push(key); return r.fulfill({ json: { ok: true } }); } log.trailers.push(key); return r.fulfill({ json: { trailers: TRAILERS[key] ?? [], checked: true } }); }
@@ -332,6 +337,21 @@ try {
   assert.equal(desk.fit, 'contain');
   assert.equal(await page.locator('.shorts-slide.is-active video').evaluate(v => getComputedStyle(v).backgroundColor), 'rgb(0, 0, 0)');
   await page.screenshot({ path: verificationPath('native-desktop-contain.png') });
+  await context.close();
+
+  // Home warms a single lease without loading media. The tab claims that exact lease.
+  reset(); settings.shortsEnabled = true; settings.shortsPlayback = 'native'; nativeAvailable = true;
+  ({ context, page } = await open(390, 844));
+  await page.addInitScript(() => {
+    Object.defineProperty(navigator, 'hardwareConcurrency', { value: 8 });
+    Object.defineProperty(navigator, 'deviceMemory', { value: 8 });
+  });
+  await page.goto(base);
+  await until(() => log.warm.includes('s1'), 'home reserved first work');
+  assert.deepEqual(log.prepare, ['movie:1']); assert.equal(log.media, 0);
+  await page.locator('.tabbar a[href="/shorts"]').click();
+  await until(async () => ((await nativeState(page))?.time ?? 0) > .2, 'home lease playing');
+  assert.deepEqual(log.claims, ['s1']); assert.equal(log.prepare.filter(key => key === 'movie:1').length, 1);
   await context.close();
 
   assert.deepEqual(errors, []);

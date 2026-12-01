@@ -143,7 +143,8 @@ type CachedAsset={body:Buffer;type:string;url:string;start:number;total:number};
 type Asset={url:string;headers:Record<string,string>;playlist:boolean;master?:boolean;cached?:CachedAsset;loading?:Promise<void>};
 type CaptionAsset=Caption & {content?:string;loading?:Promise<string>};
 type Extraction={abort:AbortController;result:Promise<NativeTrailer>;users:number;foreground:number};
-type Session={spare:boolean;captions:Map<string,CaptionAsset>;title:string;videoId:string;cleanups:Map<string,()=>void>;profile:string;expires:number;proxy?:string;abort:AbortController;assets:Map<string,Asset>;bytes:number;active:number;cacheKey:string;warming?:Promise<{ready:boolean}>};
+type HomeReservation={key:string;policy:string;leaseExpires:number};
+type Session={home?:HomeReservation;spare:boolean;captions:Map<string,CaptionAsset>;title:string;videoId:string;cleanups:Map<string,()=>void>;profile:string;expires:number;proxy?:string;abort:AbortController;assets:Map<string,Asset>;bytes:number;active:number;cacheKey:string;warming?:Promise<{ready:boolean}>};
 /** Bounded, memory-only media leases. Neither URLs nor extraction metadata go to clients or persistent caches. */
 export class NativeShorts {
   private sessions=new Map<string,Session>();
@@ -162,6 +163,7 @@ export class NativeShorts {
   release(id:string,profile?:string){const s=this.sessions.get(id);if(s&&(!profile||s.profile===profile)){s.abort.abort();this.sessions.delete(id);for(const cleanup of s.cleanups.values()){try{cleanup();}catch{}}s.cleanups.clear();}}
   private asset(id:string,s:Session,asset:Asset){
     trailerMediaUrl(asset.url);
+    if(s.home)s.expires=Math.min(s.expires,signedReuseUntil(asset.url));
     for(const [key,prior] of s.assets)if(prior.url===asset.url)return `/api/playback/${id}/shorts/${key}`;
     if(s.assets.size>=1024)throw fail();
     const key=token();s.assets.set(key,asset);return `/api/playback/${id}/shorts/${key}`;
@@ -256,10 +258,34 @@ export class NativeShorts {
     });
     return {sessionId:id,url,mime:selected.mime,subtitles};
   }
-  private current(id:string,profile?:string){
+  canReserveHome(profile:string){
+    const live=[...this.sessions.values()].filter(s=>s.expires>this.now());
+    const own=live.filter(s=>s.profile===profile);
+    return this.available&&this.pending.size===0&&live.length<32&&own.length<3&&!own.some(s=>s.home);
+  }
+  reserveHome(id:string,profile:string,key:string,policy:string){
+    const s=this.current(id,profile);
+    if([...this.sessions.values()].some(other=>other.profile===profile&&other.home&&other.expires>this.now()))throw fail(503,'shorts-native-deferred');
+    s.home={key,policy,leaseExpires:s.expires};
+    const root=s.assets.values().next().value!;
+    s.expires=Math.min(s.expires,this.now()+120_000,signedReuseUntil(root.url));
+    if(s.expires<=this.now())throw fail(410,'shorts-native-expired');
+    return s.expires-this.now();
+  }
+  claimHome(id:string,profile:string,key:string,firstKey:string|undefined,policy:string,proxy?:string){
+    const s=this.current(id,profile,true);
+    if(!s.home)throw fail(409,'shorts-home-claimed');
+    if(s.home.key!==key||key!==firstKey||s.home.policy!==policy||s.proxy!==proxy){
+      this.release(id,profile);
+      throw fail(409,'shorts-home-changed');
+    }
+    s.expires=s.home.leaseExpires;s.home=undefined;s.spare=false;
+  }
+  private current(id:string,profile?:string,allowHome=false){
     const s=this.sessions.get(id);
     if(!s||s.expires<=this.now()){this.release(id);throw fail(410,'shorts-native-expired');}
     if(profile&&s.profile!==profile)throw fail(403,'session-profile-mismatch');
+    if(s.home&&!allowHome)throw fail(409,'shorts-home-unclaimed');
     return s;
   }
   onRelease(id:string,profile:string,key:string,cleanup:()=>void){this.current(id,profile).cleanups.set(key,cleanup);}
@@ -298,7 +324,7 @@ export class NativeShorts {
   }
   /** Initial bytes only, no playback. A cancelled warmer never cancels foreground media. */
   async warm(id:string,profile:string,signal:AbortSignal,quality:'auto'|'360p'|'480p'|'720p'='auto'):Promise<{ready:boolean}>{
-    const s=this.current(id,profile);
+    const s=this.current(id,profile,true);
     if(s.warming)return s.warming;
     if(this.warming>=2)return {ready:false};
     this.warming++;
@@ -311,6 +337,7 @@ export class NativeShorts {
         const out=await this.transport(asset.url,{...asset.headers,...(range?{Range:range}:{})},combined,s.proxy);
         const response=out.response,type=String(response.headers['content-type']||'');
         try{
+          if(s.home)s.expires=Math.min(s.expires,signedReuseUntil(out.url));
           if(![200,206].includes(response.statusCode||0)||!/^(video\/|audio\/|application\/(?:octet-stream|[^;]*mpegurl))/i.test(type))throw fail();
           const chunks:Buffer[]=[];let bytes=0;
           for await(const chunk of response){bytes+=chunk.length;received+=chunk.length;s.bytes+=chunk.length;
@@ -387,8 +414,7 @@ export class NativeShorts {
     return {url:cache.url,response};
   }
   async stream(req:FastifyRequest,reply:FastifyReply,id:string,assetId:string){
-    const s=this.sessions.get(id);
-    if(!s||s.expires<=this.now()){this.release(id);throw fail(410,'shorts-native-expired');}
+    const s=this.current(id);
     if(req.moaProfile&&req.moaProfile!==s.profile)throw fail(403,'session-profile-mismatch');
     const asset=s.assets.get(assetId);if(!asset)throw fail(404,'asset-not-found');
     if(s.active>=8||[...this.sessions.values()].reduce((n,row)=>n+row.active,0)>=32)throw fail(429,'shorts-native-busy');

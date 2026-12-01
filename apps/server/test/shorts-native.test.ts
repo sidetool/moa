@@ -147,6 +147,41 @@ test('prepared media checks its account and PIN even when a video tag supplies n
   assert.equal((await app.inject({url:lease.url,headers:account})).statusCode,410);
 });
 
+test('home handoff rechecks account permission, PIN, kids, direct settings and the fresh first feed item',async t=>{
+  const dir=await mkdtemp(path.join(tmpdir(),'moa-home-short-')),binary=path.join(dir,'extractor');
+  await writeFile(binary,`#!${process.execPath}\nconsole.log(${JSON.stringify(JSON.stringify(data([format])))})\n`,{mode:0o700});
+  const {app,db}=await buildApp({dataDir:dir,mediaRoot:dir,webDir:path.join(dir,'web'),requireAccount:true,shortsExtractor:binary},false,{
+    tmdb:{token:'fixture',fetch:async url=>Response.json(String(url).includes('/discover/')?{results:[{id:1,title:'First',adult:false,genre_ids:[18]}]}:{adult:false,videos:{results:[{site:'YouTube',type:'Trailer',key:id}]}})},youtube:{}
+  });
+  t.after(async()=>{await app.close();await rm(dir,{recursive:true,force:true});});
+  const headers={'x-moa-account':'owner','x-moa-role':'admin','x-moa-profile':'p'};
+  await app.inject({url:'/api/me',headers:{'x-moa-account':'owner','x-moa-role':'admin'}});
+  db.run("INSERT INTO profiles(id,name,color,kids,created_at,account_id) VALUES('p','P','blue',0,'2026','owner')");
+  const patch=(payload:object)=>app.inject({method:'PATCH',url:'/api/settings',headers,payload});
+  await patch({shortsEnabled:true,shortsPlayback:'native',shortsCategories:['movie']});
+  const reserve=async()=>{
+    const reply=await app.inject({method:'POST',url:'/api/shorts/movie:1/native',headers,payload:{home:true}});
+    assert.equal(reply.statusCode,200,reply.body);return reply.json().sessionId;
+  };
+  const claim=(sid:string,who:Record<string,string>=headers)=>app.inject({method:'POST',url:`/api/shorts/native/${sid}/claim`,headers:who,payload:{key:'movie:1'}});
+  let sid=await reserve();
+  assert.equal((await claim(sid,{...headers,'x-moa-role':'member','x-moa-permissions':''})).statusCode,403);
+  db.run("UPDATE profiles SET pin_hash='locked' WHERE id='p'");
+  assert.equal((await claim(sid)).statusCode,401);
+  db.run("UPDATE profiles SET pin_hash=NULL WHERE id='p'");
+  assert.equal((await claim(sid)).statusCode,200);
+  sid=await reserve();await patch({shortsQuality:'480p'});
+  assert.equal((await claim(sid)).statusCode,409);
+  sid=await reserve();db.run("UPDATE profiles SET kids=1 WHERE id='p'");
+  assert.equal((await claim(sid)).statusCode,403);
+  db.run("UPDATE profiles SET kids=0 WHERE id='p'");
+  sid=await reserve();await app.inject({method:'POST',url:'/api/shorts/movie:1/skip',headers,payload:{}});
+  assert.equal((await claim(sid)).statusCode,409);
+  await app.inject({method:'DELETE',url:'/api/shorts/seen',headers});
+  sid=await reserve();await patch({shortsPlayback:'embed'});
+  assert.equal((await claim(sid)).statusCode,403);
+});
+
 test('prepared references are briefly reused only within the same profile, proxy and candidate list',async()=>{
   let now=1,calls=0;
   const native=new NativeShorts(async()=>{calls++;return selected;},undefined,()=>now);
@@ -170,6 +205,35 @@ test('reference reuse stops thirty seconds before the earliest signed query or p
       now++;await prepare();assert.equal(calls,2);
     }finally{native.close();}
   }
+});
+
+test('claim reuses the reserved session and its bytes, with root and redirected asset deadlines',async()=>{
+  let now=1_000_000,requests=0,expiry=1090;
+  const native=new NativeShorts(async()=>({...selected,url:selected.url+'/expire/1100/media'}),async(url)=>{
+    requests++;
+    return {url:String(url)+'?expire='+expiry,response:Object.assign(Readable.from([Buffer.from('clip')]),{
+      statusCode:200,headers:{'content-type':'video/mp4'}
+    })} as any;
+  },()=>now);
+  const signal=new AbortController().signal;
+  const reserve=async()=>{
+    const lease=await native.prepare('p',[id],signal,undefined,true);
+    assert.equal(native.reserveHome(lease.sessionId,'p','movie:1','policy'),70_000);
+    await assert.rejects(native.stream({headers:{}} as any,reply().reply,lease.sessionId,lease.url.split('/').at(-1)!),{error:'shorts-home-unclaimed'});
+    assert.deepEqual(await native.warm(lease.sessionId,'p',signal),{ready:true});
+    return lease;
+  };
+  try{
+    const first=await reserve();
+    native.claimHome(first.sessionId,'p','movie:1','movie:1','policy');
+    const out=reply();await native.stream({headers:{}} as any,out.reply,first.sessionId,first.url.split('/').at(-1)!);
+    for await(const _ of out.sent()){}assert.equal(requests,1);
+    const expired=await reserve();now=1_060_000;
+    assert.throws(()=>native.claimHome(expired.sessionId,'p','movie:1','movie:1','policy'),{statusCode:410});
+    now=1_000_000;expiry=1200;const changed=await reserve();
+    assert.throws(()=>native.claimHome(changed.sessionId,'p','movie:1','movie:2','policy'),{error:'shorts-home-changed'});
+    assert.equal(native.owner(changed.sessionId),undefined);
+  }finally{native.close();}
 });
 
 test('connection and extraction failures are not mislabeled unsupported media',async()=>{

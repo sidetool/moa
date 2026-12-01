@@ -1,4 +1,5 @@
 import { closeShortNative, prepareShortNative, warmShortNative, type ShortsNativeSession } from "../../api/shorts";
+import { homePrewarm } from "./home-prewarm";
 
 const KEEP_MS = 120_000; // a prepared but unused answer is trusted this long (the server lease is longer)
 const AHEAD = 2;
@@ -23,10 +24,17 @@ export class NativePool {
     warmShortNative(ticket.session.sessionId, ticket.abort.signal).catch(() => {});
   }
 
-  private request(key: string, speculative: boolean, warm = speculative): NativeTicket {
+  private request(key: string, mode: "first" | "current" | "next" | "warm"): NativeTicket {
+    const speculative = mode === "next" || mode === "warm";
     const abort = new AbortController();
-    const ticket: NativeTicket = { key, abort, speculative, shouldWarm: warm, promise: undefined as unknown as Promise<ShortsNativeSession> };
-    ticket.promise = prepareShortNative(key, abort.signal, speculative).then(session => {
+    const ticket: NativeTicket = { key, abort, speculative, shouldWarm: mode === "warm", promise: undefined as unknown as Promise<ShortsNativeSession> };
+    const prepare = () => prepareShortNative(key, abort.signal, speculative);
+    const result = mode === "first" ? homePrewarm.take(key, abort.signal).then(session => {
+      if (session) return session; // a dropped ticket still releases a late successful claim
+      abort.signal.throwIfAborted();
+      return prepare();
+    }) : prepare();
+    ticket.promise = result.then(session => {
       ticket.session = session; ticket.settledAt = Date.now();
       if (ticket.dropped) closeShortNative(session.sessionId); // released while still preparing
       else if (ticket.shouldWarm) this.warm(ticket);
@@ -51,7 +59,7 @@ export class NativePool {
   /** The feed knows its first key before its stage is mounted. Only the player can keep its ticket. */
   prime(key: string, ahead: string[]) {
     if (this.disposed || this.slots.has(key)) return;
-    const ticket = this.request(key, false);
+    const ticket = this.request(key, "first");
     this.slots.set(key, ticket);
     ticket.returned = window.setTimeout(() => {
       if (this.slots.get(key) === ticket) this.release();
@@ -65,7 +73,7 @@ export class NativePool {
   prepareNext(ahead: string[]) {
     const first = ahead[0];
     if (this.disposed || !first || this.slots.has(first)) return;
-    this.slots.set(first, this.request(first, true, false));
+    this.slots.set(first, this.request(first, "next"));
   }
   /** Prepare the works after the playing one, in order. Repeated calls with the same keys do nothing. */
   prefetch(keys: string[]) {
@@ -75,13 +83,13 @@ export class NativePool {
     this.keep(next);
     const [first, second] = next;
     if (!first) return;
-    if (!this.slots.has(first)) this.slots.set(first, this.request(first, true));
+    if (!this.slots.has(first)) this.slots.set(first, this.request(first, "warm"));
     this.warm(this.slots.get(first)!);
     if (!second || this.slots.has(second)) return;
     const gate = this.slots.get(first)!;
     const later = () => {
       if (this.disposed || gate.dropped || !this.wanted.includes(second) || this.slots.has(second)) return;
-      this.slots.set(second, this.request(second, true));
+      this.slots.set(second, this.request(second, "warm"));
     };
     gate.promise.then(later, later);
   }
@@ -107,7 +115,7 @@ export class NativePool {
       return slot;
     }
     if (slot) NativePool.drop(slot);
-    return this.request(key, false);
+    return this.request(key, "current");
   }
   /** Hand back a ticket the player never used. Unless taken again right away, it is released. */
   giveBack(ticket: NativeTicket) {
