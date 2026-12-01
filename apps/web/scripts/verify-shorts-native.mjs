@@ -5,11 +5,16 @@ import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { createServer } from 'vite';
+import { verifyStandby } from './shorts-standby-check.mjs';
 import { verificationPath } from './verification-path.mjs';
 
 const { chromium } = createRequire(import.meta.url)(process.env.MOA_PLAYWRIGHT_PATH || 'playwright-core');
 process.env.VITE_MOCK = '0';
-const server = await createServer({ root: fileURLToPath(new URL('..', import.meta.url)), logLevel: 'error', server: { port: 0, open: false } });
+const server = await createServer({ root: fileURLToPath(new URL('..', import.meta.url)), logLevel: 'error', server: { port: 0, open: false },
+  plugins: [{ name: 'routed-api-only', configureServer(vite) {
+    // A media request can outlive the Playwright context that intercepted it.
+    vite.middlewares.use('/api', (_req, res) => { res.statusCode = 503; res.end(); });
+  } }] });
 await server.listen();
 const base = server.resolvedUrls.local[0];
 const browser = await chromium.launch({ executablePath: process.env.MOA_BROWSER_EXECUTABLE });
@@ -58,8 +63,8 @@ const POOL = [
 ];
 const TRAILERS = { 'movie:1': ['okaaaaaaaaa'], 'tv:2': ['okbbbbbbbbb'], 'movie:3': ['okccccccccc'] };
 let nativeAvailable = false, fixture, fixtureType = 'video/webm', busy = true;
-let settings, kids, log;
-const reset = () => { settings = { navigation: [{ id: 'home', name: '홈', sourceIds: [], includeLocal: true }] }; kids = false; log = { feed: [], trailers: [], seen: [], skips: [], failures: [], claims: [], patches: [], prepare: [], closed: [], media: 0, warm: [], translate: [], cancelled: [] }; };
+let settings, kids, log, standbyScenario = false;
+const reset = () => { settings = { navigation: [{ id: 'home', name: '홈', sourceIds: [], includeLocal: true }] }; kids = false; log = { feed: [], trailers: [], seen: [], skips: [], failures: [], claims: [], patches: [], prepare: [], closed: [], media: 0, warm: [], nextCaptions: 0, translate: [], cancelled: [] }; };
 const route = async context => {
   await context.route(url => !['127.0.0.1', 'localhost'].includes(url.hostname), r => {
     const url = new URL(r.request().url());
@@ -68,14 +73,16 @@ const route = async context => {
     return r.abort();
   });
   await context.route(url => url.pathname.startsWith('/mock-art/'), r => r.fulfill({ contentType: 'image/svg+xml', body: poster(Number(new URL(r.request().url()).pathname.match(/(\d+)/)[1])) }));
-  await context.route(url => url.pathname.startsWith('/api/') || url.pathname.startsWith('/__moa/api/'), r => {
+  await context.route(url => url.pathname.startsWith('/api/') || url.pathname.startsWith('/__moa/api/'), async r => {
     const url = new URL(r.request().url()), path = url.pathname, method = r.request().method();
+    if (standbyScenario && (path === '/api/shorts' || path.startsWith('/api/playback/'))) await wait(120);
     if (path === '/api/settings') { if (method === 'PATCH') { log.patches.push(r.request().postDataJSON()); settings = { ...settings, ...r.request().postDataJSON() }; } return r.fulfill({ json: settings }); }
     if (path === '/api/home') return r.fulfill({ json: { hero: [], rows: [] } });
     if (path === '/api/me') return r.fulfill({ json: { id: 'u', username: '테스트', role: 'member', permissions: ['video.watch', 'subtitles.translate'] } });
     if (path === '/api/translation/config') return r.fulfill({ json: { provider: 'openai', baseUrl: '', configured: true, enabled: true, model: 'mock', batchSize: 120, requestIntervalMs: 0, retryCount: 0, keys: [] } });
     const vtt = (text) => `WEBVTT\n\n00:00:00.000 --> 00:01:00.000\n${text}\n`;
     if (path === '/api/test-subs/en.vtt') return r.fulfill({ contentType: 'text/vtt', body: vtt('Mock original caption') });
+    if (path === '/api/test-subs/next.vtt') { log.nextCaptions++; return r.fulfill({ contentType: 'text/vtt', body: vtt('다음 작품 자막') }); }
     if (path === '/api/test-subs/ko.vtt') return r.fulfill({ contentType: 'text/vtt', body: vtt('모의 번역 자막') });
     const job = { id: 'j1', episodeId: 'shorts', state: 'running', partial: true, revision: 1, translatedRanges: [{ start: 0, end: 60 }], done: 1, total: 2, model: 'mock', cached: false, track: { id: 'tr', label: '한국어', lang: 'ko', format: 'vtt', url: '/api/test-subs/ko.vtt', source: 'translation' } };
     const tr = /^\/api\/shorts\/native\/([^/]+)\/subtitles\/([^/]+)\/translate$/.exec(path);
@@ -119,7 +126,8 @@ const route = async context => {
       const key = decodeURIComponent(prep[1]); log.prepare.push(key);
       if (key === 'tv:2' && busy) return r.fulfill({ status: 503, json: { error: 'shorts-native-busy' } });
       const id = { 'movie:1': 's1', 'tv:2': 's2', 'movie:3': 's3' }[key];
-      const subtitles = key === 'movie:1' ? [{ id: 'en', label: 'English', lang: 'en', auto: false, url: '/api/test-subs/en.vtt' }] : undefined;
+      const subtitles = key === 'movie:1' ? [{ id: 'en', label: 'English', lang: 'en', auto: false, url: '/api/test-subs/en.vtt' }]
+        : standbyScenario && key === 'tv:2' ? [{ id: 'ko', label: '한국어', lang: 'ko', auto: false, url: '/api/test-subs/next.vtt' }] : undefined;
       return new Promise(resolve => setTimeout(resolve, key === 'movie:3' ? 2000 : 300)).then(() => r.fulfill({ json: { sessionId: id, ...(home ? { keepForMs: 120000 } : {}), url: `/api/playback/${id}/shorts/a1`, mime: 'video/mp4', subtitles } })).catch(() => {});
     }
     const m = /^\/api\/shorts\/([^/]+)\/(trailers|seen|skip|failed)$/.exec(path);
@@ -162,11 +170,11 @@ const open = async (width, height) => {
 };
 
 // The fixture is recorded in this browser from a canvas: synthetic, local, a few seconds long.
-const makeFixture = async () => {
+const makeFixture = async (fragmented = false) => {
   const page = await browser.newPage();
-  const data = await page.evaluate(async () => {
+  const data = await page.evaluate(async mp4 => {
     const canvas = Object.assign(document.createElement('canvas'), { width: 1280, height: 720 }), g = canvas.getContext('2d');
-    const recorder = new MediaRecorder(canvas.captureStream(30), { mimeType: 'video/webm' }), chunks = [];
+    const recorder = new MediaRecorder(canvas.captureStream(30), { mimeType: mp4 ? 'video/mp4;codecs=avc1.42E01E' : 'video/webm' }), chunks = [];
     recorder.ondataavailable = event => chunks.push(event.data);
     const started = performance.now();
     const draw = () => {
@@ -185,9 +193,9 @@ const makeFixture = async () => {
     const bytes = new Uint8Array(await new Blob(chunks).arrayBuffer());
     let text = ''; for (let i = 0; i < bytes.length; i += 0x8000) text += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
     return btoa(text);
-  });
+  }, fragmented);
   await page.close();
-  return withDuration(Buffer.from(data, 'base64'), 7000);
+  return fragmented ? Buffer.from(data, 'base64') : withDuration(Buffer.from(data, 'base64'), 7000);
 };
 // MediaRecorder WebM has no Duration; add one to the Info element so the seek bar has a finite length.
 function withDuration(buf, ms) {
@@ -319,12 +327,12 @@ try {
   await until(async () => ((await nativeState(page))?.time ?? 0) > .5, 'desktop native playing', 10000);
   await until(() => log.prepare.includes('tv:2'), 'desktop prefetch');
   await wait(500); // let the prefetch answer arrive
-  const mediaBefore = log.media;
   await page.keyboard.press('ArrowDown');
   await until(async () => (await activeTitle(page)) === '준비 실패', 'to prefetched');
   await until(async () => ((await nativeState(page))?.time ?? 0) > .3, 'prefetched plays', 10000);
   assert.equal(log.prepare.filter(key => key === 'tv:2').length, 1, 'prefetched lease reused');
-  assert.ok(log.media > mediaBefore && log.closed.includes('s1') && !log.closed.includes('s2'), 'old released, new kept');
+  assert.ok(await page.locator('.shorts-slide.is-active video').evaluate(v => new URL(v.currentSrc).pathname.startsWith('/api/playback/s2/')));
+  assert.ok(log.closed.includes('s1') && !log.closed.includes('s2'), 'old released, new kept');
   await until(() => log.prepare.includes('movie:3'), 'following prefetch');
   const dropped = [];
   page.on('requestfailed', request => { if (/movie(%3A|:)3\/native$/.test(new URL(request.url()).pathname)) dropped.push(1); });
@@ -353,6 +361,13 @@ try {
   await until(async () => ((await nativeState(page))?.time ?? 0) > .2, 'home lease playing');
   assert.deepEqual(log.claims, ['s1']); assert.equal(log.prepare.filter(key => key === 'movie:1').length, 1);
   await context.close();
+
+  standbyScenario = true;
+  const fragmented = process.env.MOA_FRAGMENTED_FIXTURE ? readFileSync(process.env.MOA_FRAGMENTED_FIXTURE) : await makeFixture(true);
+  await verifyStandby({ base, open, until, fragmented, fixtureType, reset: () => {
+    reset(); settings.shortsEnabled = true; settings.shortsPlayback = 'native'; busy = false;
+    return log;
+  } });
 
   assert.deepEqual(errors, []);
   console.log('native shorts smoke ok', { prepare: log.prepare, closed: log.closed, media: log.media });
