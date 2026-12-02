@@ -60,7 +60,7 @@ function EpisodeItem({ episode, highlight, save, status, actions }: { episode: E
 
 const RANGE = 50;
 
-const episodeSkeletons = <div aria-hidden="true">{Array.from({ length: 4 }, (_, i) => <div key={i} className="sk-episode"><Skeleton className="sk-episode-thumb" /><div><Skeleton className="sk-text" /><Skeleton className="sk-text sk-short" /></div></div>)}</div>;
+const episodeSkeletons = <div className="episode-skeletons" aria-hidden="true">{Array.from({ length: 4 }, (_, i) => <div key={i} className="sk-episode"><Skeleton className="sk-episode-thumb" /><div><Skeleton className="sk-text" /><Skeleton className="sk-text sk-short" /></div></div>)}</div>;
 
 /** `partial`: only the card's few episodes are known. The same list stays mounted when the whole title
  *  arrives, so a focused episode keeps focus and stays where it was on screen. */
