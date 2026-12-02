@@ -125,8 +125,8 @@ try {
       if (scene) {
         assert.ok(supportsResumeScenes, 'legacy progress schemas reject unknown fields');
         assert.equal(scene.second, Math.floor(position));
-        assert.ok(scene.image.startsWith('data:image/jpeg;base64,') && scene.image.length <= 32 * 1024);
-        if (isExitSave(route.request())) assert.ok(route.request().postDataBuffer().length < 64 * 1024);
+        assert.ok(scene.image.startsWith('data:image/jpeg;base64,') && scene.image.length <= 128 * 1024);
+        if (isExitSave(route.request())) assert.ok(scene.image.length <= 44 * 1024 && route.request().postDataBuffer().length < 48 * 1024);
       }
       const image = scene?.image ?? (currentScene?.second === Math.floor(position) && duration === progress.duration ? currentScene.image : undefined);
       progress = { duration, position, completed: false, updatedAt: new Date(Date.UTC(2026, 10, 1) + ++revision).toISOString() };

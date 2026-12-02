@@ -139,7 +139,7 @@ export function registerProfileRoutes(app: FastifyInstance, { db, cfg, pins, onl
     sources.assertDetailAvailable(scene.media_id);
     return reply.type('image/jpeg').send(Buffer.from(scene.jpeg));
   });
-  app.post('/api/progress', { bodyLimit: 64 * 1024, schema: { body: object({ episodeId: string, position: { type: 'number', minimum: 0 }, duration: { type: 'number', exclusiveMinimum: 0 },
+  app.post('/api/progress', { bodyLimit: 160 * 1024, schema: { body: object({ episodeId: string, position: { type: 'number', minimum: 0 }, duration: { type: 'number', exclusiveMinimum: 0 },
     scene: {}, watchRevision: string, continueVisibility: object({ token: string, watchRevision: string, startPosition: { type: 'number', minimum: 0 } }, ['token','startPosition']) }, ['episodeId', 'position', 'duration']) } }, async req => {
     const body = req.body as ProgressUpdate;
     const episode = db.get('SELECT media_id FROM episodes WHERE id=?', body.episodeId);
