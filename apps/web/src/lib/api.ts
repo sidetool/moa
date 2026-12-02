@@ -31,13 +31,16 @@ export const api = <T>(path: string, init: ApiInit = {}) => request<T>(`/api${pa
 export const authApi = <T>(path: string, init: ApiInit = {}) => request<T>(`/__moa/api${path}`, init, true);
 
 // Keep progress small enough to survive pagehide even when another player's exit request is in flight.
+const KEEPALIVE_PROGRESS_BYTES = 48 * 1024;
+/** Exit saves encode their still to this data URL length so it fits the keepalive budget. */
+export const KEEPALIVE_SCENE_LENGTH = 44 * 1024;
 let pendingProgressBytes = 0;
 export async function postProgress(update: ProgressUpdate, keepalive: boolean) {
   const body = { ...update };
   let bytes = 0;
   if (keepalive) {
     bytes = new Blob([JSON.stringify(body)]).size;
-    if (body.scene && pendingProgressBytes + bytes > 48 * 1024) {
+    if (body.scene && pendingProgressBytes + bytes > KEEPALIVE_PROGRESS_BYTES) {
       delete body.scene;
       bytes = new Blob([JSON.stringify(body)]).size;
     }

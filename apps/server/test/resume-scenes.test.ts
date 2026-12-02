@@ -90,10 +90,10 @@ test('absent, invalid and completed captures preserve progress and revoke earlie
   const { app, db, viewer, headers, episode, save, home, get, jpeg, image } = env;
   try {
     episode('m');
-    const oversized = await sharp({ create: { width: 321, height: 8, channels: 3, background: 'white' } }).jpeg().toBuffer();
+    const oversized = await sharp({ create: { width: 641, height: 8, channels: 3, background: 'white' } }).jpeg().toBuffer();
     for (const scene of [
       { second: 101, image }, { second: 102, image: 'https://image.test/still.jpg' },
-      { second: 102, image: 'data:image/jpeg;base64,' + 'a'.repeat(32768) },
+      { second: 102, image: 'data:image/jpeg;base64,' + 'a'.repeat(128 * 1024) },
       { second: 102, image: 'data:image/jpeg;base64,/9j/2Q==' },
       { second: 102, image: 'data:image/jpeg;base64,' + oversized.toString('base64') },
     ]) {

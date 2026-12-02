@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import sharp from 'sharp';
-import { MAX_RESUME_SCENE_LENGTH, type MediaCard, type ResumeSceneUpload } from '@moa/shared';
+import { MAX_RESUME_SCENE_LENGTH, RESUME_SCENE_HEIGHT, RESUME_SCENE_WIDTH, type MediaCard, type ResumeSceneUpload } from '@moa/shared';
 import type { Store } from '../db.js';
 
 const JPEG_PREFIX = 'data:image/jpeg;base64,';
@@ -42,9 +42,9 @@ export function reserveResumeScene(db: Store, profile: string, media: string, ep
 export async function validateResumeScene(db: Store, id: string, bytes: Buffer) {
   let valid = false;
   try {
-    const image = sharp(bytes, { limitInputPixels: 320 * 180, failOn: 'warning' });
+    const image = sharp(bytes, { limitInputPixels: RESUME_SCENE_WIDTH * RESUME_SCENE_HEIGHT, failOn: 'warning' });
     const { format, width, height } = await image.metadata();
-    if (format === 'jpeg' && width <= 320 && height <= 180) {
+    if (format === 'jpeg' && width <= RESUME_SCENE_WIDTH && height <= RESUME_SCENE_HEIGHT) {
       await image.raw().toBuffer(); // Reject invalid scan data as well as malformed headers.
       valid = true;
     }
