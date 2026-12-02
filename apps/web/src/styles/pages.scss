@@ -640,6 +640,9 @@
 .sk-episode { display: grid; grid-template-columns: 220px minmax(0, 1fr); align-items: center; gap: 16px; }
 .sk-episode > div { display: grid; gap: 9px; }
 .sk-episode-thumb { aspect-ratio: 16 / 9; border-radius: var(--radius-m); }
+/* Rows standing in for episodes while the preview loads: same rhythm and thumbnail column as `.episode`. */
+.episode-skeletons .sk-episode { grid-template-columns: clamp(140px, 16vw, 184px) minmax(0, 1fr); padding: 14px 12px 14px 64px; border-bottom: 1px solid var(--hairline); }
+.episode-skeletons .sk-short { width: 55%; }
 @media (max-width: 760px) {
   .title-hero-copy .hero-meta { justify-content: flex-start; }
   .title-skeleton .title-hero-copy { gap: 12px; }
@@ -651,6 +654,7 @@
   .title-skeleton .hero-actions .sk-btn { width: auto; height: 46px; }
   .title-skeleton .hero-actions .sk-btn-primary { grid-column: 1 / -1; }
   .sk-episode { grid-template-columns: 112px minmax(0, 1fr); gap: 12px; }
+  .episode-skeletons .sk-episode { grid-template-columns: 112px minmax(0, 1fr); padding: 10px 0; }
 }
 
 /* ---------- Source management: filters, bulk removal ---------- */
