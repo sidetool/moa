@@ -211,11 +211,11 @@ export class RemotePlayback {
         let body = asset.subtitle ? decodeSubtitleBuffer(buffer, type.match(/charset=["']?([^\s;"']+)/i)?.[1]) : buffer.toString('utf8');
         if (playlist) {
           const tracks: PreviewTrack[] | undefined = rootPlaylist ? [] : undefined;
+          const origin = new URL(url).origin;
+          const redirected = upstream.credentialsStripped || new URL(asset.url).origin !== origin;
+          const publicHeaders = Object.fromEntries(Object.entries(asset.headers).filter(([name]) => !/^(authorization|cookie)$/i.test(name)));
           body = rewritePlaylist(body,url,(target, role) => {
-            const headers = { ...asset.headers };
-            if (upstream.credentialsStripped || new URL(target).origin !== new URL(asset.url).origin || new URL(target).origin !== new URL(url).origin) {
-              for (const key of Object.keys(headers)) if (/^(authorization|cookie)$/i.test(key)) delete headers[key];
-            }
+            const headers = redirected || new URL(target).origin !== origin ? publicHeaders : asset.headers;
             return this.asset(id,s,{ url: target, headers, role });
           }, asset.role, tracks);
           if (tracks) s.previewTracks = tracks;

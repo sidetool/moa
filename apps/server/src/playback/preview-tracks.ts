@@ -90,7 +90,7 @@ const pngSignature = Buffer.from([137,80,78,71,13,10,26,10]);
 function signature(bytes: Buffer) {
   if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return 'image/jpeg';
   if (bytes.subarray(0,8).equals(pngSignature)) return 'image/png';
-  if (bytes.toString('ascii',0,4) === 'RIFF' && bytes.toString('ascii',8,12) === 'WEBP') return 'image/webp';
+  if (bytes.toString('latin1',0,4) === 'RIFF' && bytes.toString('latin1',8,12) === 'WEBP') return 'image/webp';
 }
 
 function imageSuffix(url: string) {
@@ -110,8 +110,9 @@ export async function readPreviewImage(response: IncomingMessage, url: string) {
 
   const range = response.statusCode === 206 ? /^bytes (\d+)-(\d+)\/(\d+|\*)$/i.exec(String(response.headers['content-range'])) : null;
   const start = Number(range?.[1] ?? 0), end = Number(range?.[2] ?? 0);
+  const total = range && range[3] !== '*' ? Number(range[3]) : undefined;
   if (response.statusCode === 206 && (!range || !Number.isSafeInteger(start) || !Number.isSafeInteger(end) || end < start ||
-      (range[3] !== '*' && !(Number(range[3]) > end)))) throw new ApiFailure(502,'invalid-preview-range');
+      (total !== undefined && (!Number.isSafeInteger(total) || total <= end)))) throw new ApiFailure(502,'invalid-preview-range');
   if (range && end - start + 1 > imageLimit) throw new ApiFailure(502,'preview-image-limit');
   const chunks: Buffer[] = [];
   let size = 0;
@@ -124,7 +125,7 @@ export async function readPreviewImage(response: IncomingMessage, url: string) {
   const bytes = Buffer.concat(chunks, size);
   let type = signature(bytes);
   // A byte slice may start inside an image, or end before its complete signature.
-  if (!type && range && (start > 0 || (size < 12 && (range[3] === '*' || end + 1 < Number(range[3]))))) {
+  if (!type && range && (start > 0 || (size < 12 && (total === undefined || end + 1 < total)))) {
     type = imageTypes.has(declared) ? declared : imageSuffix(url);
   }
   if (!type || (imageTypes.has(declared) && type !== declared)) throw new ApiFailure(502,'invalid-preview-image');
