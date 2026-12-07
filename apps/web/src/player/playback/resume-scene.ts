@@ -72,15 +72,22 @@ function encodeStill(canvas: HTMLCanvasElement, maxLength = MAX_RESUME_SCENE_LEN
   }
 }
 
-/** The sharpest still within `maxLength`: lower quality first, then half size for tight (exit) budgets. */
+/** The sharpest still within `maxLength`: lower quality first, then smaller sizes for tight (exit)
+ *  budgets. Detailed or grainy frames often need the second step on exit; 3/4 size still beats 1/2. */
 function encodeResumeStill(canvas: HTMLCanvasElement, maxLength: number) {
-  const image = encodeStill(canvas, maxLength, [0.75, 0.6, 0.45]);
+  const image = encodeStill(canvas, maxLength, [0.75, 0.6, 0.45, 0.35]);
   if (image) return image;
-  const half = document.createElement('canvas');
-  half.width = Math.max(1, Math.round(canvas.width / 2));
-  half.height = Math.max(1, Math.round(canvas.height / 2));
-  half.getContext('2d')?.drawImage(canvas, 0, 0, half.width, half.height);
-  return encodeStill(half, maxLength);
+  for (const [scale, qualities] of [[0.75, [0.6, 0.45, 0.35]], [0.5, [0.65, 0.4]]] as const) {
+    const smaller = document.createElement('canvas');
+    smaller.width = Math.max(1, Math.round(canvas.width * scale));
+    smaller.height = Math.max(1, Math.round(canvas.height * scale));
+    const context = smaller.getContext('2d');
+    if (!context) return;
+    context.imageSmoothingQuality = 'high';
+    context.drawImage(canvas, 0, 0, smaller.width, smaller.height);
+    const fitted = encodeStill(smaller, maxLength, [...qualities]);
+    if (fitted) return fitted;
+  }
 }
 
 export function captureVideoStill(video: HTMLVideoElement, position: number): VideoStill | undefined {

@@ -30,10 +30,11 @@ type ApiInit = { method?: string; body?: Json; signal?: AbortSignal; keepalive?:
 export const api = <T>(path: string, init: ApiInit = {}) => request<T>(`/api${path}`, init, false);
 export const authApi = <T>(path: string, init: ApiInit = {}) => request<T>(`/__moa/api${path}`, init, true);
 
-// Keep progress small enough to survive pagehide even when another player's exit request is in flight.
-const KEEPALIVE_PROGRESS_BYTES = 48 * 1024;
+// Browsers cap in-flight keepalive bodies at 64 KiB in total; progress keeps a little room for small
+// requests (settings, shorts). A second exit save already in flight drops its still instead.
+const KEEPALIVE_PROGRESS_BYTES = 60 * 1024;
 /** Exit saves encode their still to this data URL length so it fits the keepalive budget. */
-export const KEEPALIVE_SCENE_LENGTH = 44 * 1024;
+export const KEEPALIVE_SCENE_LENGTH = 56 * 1024;
 let pendingProgressBytes = 0;
 export async function postProgress(update: ProgressUpdate, keepalive: boolean) {
   const body = { ...update };
