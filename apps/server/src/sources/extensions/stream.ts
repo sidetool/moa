@@ -39,7 +39,7 @@ async function openStream(url: URL, addr: LookupAddress, headers: Record<string,
   }
 }
 
-/** Stream large media without buffering it. Every redirect resolves and pins a public IP. */
+/** Stream large media without buffering it. Every redirect uses validated addresses for its own host. */
 export async function publicStream(address: string, input: Record<string, string>, signal: AbortSignal, proxy?: string, pool?: StreamPool): Promise<{ response: IncomingMessage; url: string }> {
   let url = new URL(address);
   let headers: Record<string, string> = { 'user-agent': 'Mozilla/5.0', 'accept-encoding': 'identity' };
@@ -52,7 +52,7 @@ export async function publicStream(address: string, input: Record<string, string
     signal.throwIfAborted();
     if (url.protocol !== 'https:' || url.username || url.password || url.href.length > 16_384) throw new Error('source_url_denied');
     const hostname = url.hostname.replace(/^\[|\]$/g, '');
-    const addresses = await (pool ? pool.addresses(hostname) : publicAddresses(hostname));
+    const addresses = await (pool ? pool.addresses(hostname, signal) : publicAddresses(hostname, signal));
     signal.throwIfAborted();
     let response: IncomingMessage | undefined;
     for (let i = 0; i < addresses.length; i++) {

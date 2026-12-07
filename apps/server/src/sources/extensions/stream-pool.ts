@@ -9,9 +9,10 @@ import { isPublicSourceAddress } from './vendor/source-http.mjs';
 type Resolver = (host: string) => Promise<LookupAddress[]>;
 const resolveHost: Resolver = host => lookup(host, { all: true, verbatim: true });
 
-export async function publicAddresses(host: string, resolve: Resolver = resolveHost) {
+export async function publicAddresses(host: string, signal?: AbortSignal, resolve: Resolver = resolveHost) {
   const family = isIP(host);
   const addresses = family ? [{ address: host, family }] : await resolve(host);
+  signal?.throwIfAborted();
   if (!addresses.length || addresses.some(a => !isPublicSourceAddress(a.address))) throw new Error('source_address_denied');
   return addresses;
 }
@@ -32,13 +33,14 @@ export class StreamPool {
   private entries = new Set<Entry>();
   private dns = new Map<string, { expires: number; addresses: LookupAddress[] }>();
   private closed = false;
-  constructor(private resolve: Resolver = resolveHost, private now = Date.now) {}
+  constructor(private resolve: Resolver = resolveHost, private now = () => performance.now()) {}
 
-  async addresses(host: string) {
+  async addresses(host: string, signal?: AbortSignal) {
+    if (this.closed) throw new Error('source_connection_failed');
     const cached = this.dns.get(host);
     if (cached && cached.expires > this.now()) return cached.addresses;
     this.dns.delete(host);
-    const addresses = await publicAddresses(host, this.resolve);
+    const addresses = await publicAddresses(host, signal, this.resolve);
     if (!this.closed && !isIP(host)) {
       if (this.dns.size >= 32) this.dns.delete(this.dns.keys().next().value!);
       this.dns.set(host, { expires: this.now() + dnsTtl, addresses });
@@ -48,6 +50,7 @@ export class StreamPool {
 
   acquire(url: URL, ip: string, proxy?: string) {
     if (this.closed) throw new Error('source_connection_failed');
+    if (!isPublicSourceAddress(ip)) throw new Error('source_address_denied');
     const normalized = parseOutboundProxy(proxy);
     const key = JSON.stringify([normalized, url.origin, ip]);
     let entry: Entry | undefined;

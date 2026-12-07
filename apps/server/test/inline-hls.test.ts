@@ -40,7 +40,9 @@ test('session proxy hides inline key, keeps auth isolation, forwards range/proxy
     const segment=playlist.body.split('\n').find(l=>l.startsWith('/api/'))!;
     assert.equal((await app.inject({url:segment,headers:{range:'bytes=0-6'}})).statusCode,206);
     assert.deepEqual(calls,[{url:'https://media.example.com/one.ts',headers:{Referer:'https://source.example/',Range:'bytes=0-6'},proxy:'socks5://proxy.example:1080'}]);
+    assert.ok(state.pool);
     remote.remove('test');assert.equal((await app.inject(keyUrl)).statusCode,404);
+    await assert.rejects(state.pool.addresses('cdn.test'), /source_connection_failed/);
   }finally{await app.close();remote.close();}
 });
 
