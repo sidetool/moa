@@ -1,3 +1,5 @@
+import { isPreviewImage, readPreviewImage, rewritePlaylist, type PreviewAsset, type PreviewTrack } from './preview-tracks.js';
+export { rewritePlaylist } from './preview-tracks.js';
 import { StreamPool } from '../sources/extensions/stream-pool.js';
 import { PlaybackPreparations } from './preparations.js';
 import type { ExtractedVideos } from '../sources/apk-bridge.js';
@@ -18,8 +20,8 @@ import type { OnlineSubtitles } from '../subtitles/online.js';
 import { ApiFailure } from '../util.js';
 
 const token = () => randomBytes(24).toString('base64url');
-interface Asset { url: string; headers: Record<string,string>; subtitle?: 'ass' | 'vtt'; playlist?: string; subtitleText?: string; binary?: Buffer }
-interface RemoteSession { pool?: StreamPool; leaseLost?: boolean; renewAt?: number; renewing?: boolean; renewFailures?: number; apkLease?: string; proxy?: string; profile: string; touched: number; assets: Map<string,Asset>; reverse: Map<string,string>; abort: AbortController; response: PlaybackSession }
+interface Asset { role?: PreviewAsset; url: string; headers: Record<string,string>; subtitle?: 'ass' | 'vtt'; playlist?: string; subtitleText?: string; binary?: Buffer }
+interface RemoteSession { previewTracks?: PreviewTrack[]; pool?: StreamPool; leaseLost?: boolean; renewAt?: number; renewing?: boolean; renewFailures?: number; apkLease?: string; proxy?: string; profile: string; touched: number; assets: Map<string,Asset>; reverse: Map<string,string>; abort: AbortController; response: PlaybackSession }
 /** Parse cue boundaries even when an extension removes blank lines while decrypting SRT. */
 function subtitleVtt(text: string) {
   const body=text.replace(/^\uFEFF/,'').replace(/\r\n?/g,'\n').trimStart();
@@ -27,16 +29,6 @@ function subtitleVtt(text: string) {
   const cues=[...body.matchAll(/^(?:\d+[ \t]*\n)?[ \t]*(\d{2}:\d{2}:\d{2}[,.]\d{3}[ \t]+-->[ \t]+\d{2}:\d{2}:\d{2}[,.]\d{3})[^\n]*\n/gm)];
   if(!cues.length)throw new ApiFailure(502,'unsupported-subtitle-format');
   return 'WEBVTT\n\n'+cues.map((cue,i)=>cue[1].replace(/,/g,'.')+'\n'+body.slice(cue.index!+cue[0].length,cues[i+1]?.index).trim()+'\n').join('\n');
-}
-/** Rewrite every HLS URI (segments, variants, keys, maps, subtitles, low-latency parts). */
-export function rewritePlaylist(body: string, base: string, map: (url: string) => string) {
-  if (!body.trimStart().startsWith('#EXTM3U')) throw new ApiFailure(502, 'invalid-playlist');
-  if (/#EXT-X-DEFINE|\{\$/.test(body)) throw new ApiFailure(502, 'unsupported-playlist-variables');
-  return body.split(/\r?\n/).map(line => {
-    if (!line.trim()) return line;
-    if (!line.startsWith('#')) return map(new URL(line.trim(), base).href);
-    return line.replace(/\bURI="([^"]+)"/g, (_all, uri) => `URI="${map(new URL(uri, base).href)}"`);
-  }).join('\n');
 }
 export class RemotePlayback {
   sessions = new Map<string,RemoteSession>();
@@ -69,6 +61,11 @@ export class RemotePlayback {
     if(s.leaseLost)throw new ApiFailure(409,'playback-restart-required');
   }
   get(id: string, profile?: string) { const s = this.sessions.get(id); if (!s) throw new ApiFailure(404, 'session-expired'); if (profile && profile !== s.profile) throw new ApiFailure(403, 'session-forbidden'); s.touched = this.clock(); return s; }
+  previewTracks(id: string, profile?: string) {
+    const session = this.get(id, profile);
+    if (session.leaseLost) throw new ApiFailure(410, 'playback-restart-required');
+    return { observed: session.previewTracks !== undefined, tracks: session.previewTracks ?? [] };
+  }
   remove(id: string) { const s = this.sessions.get(id); s?.abort.abort(); s?.pool?.close(); this.sessions.delete(id); return this.sources.apk?.release(s?.apkLease); }
   close() { this.preparations.close(); clearInterval(this.timer); for (const id of this.sessions.keys()) this.remove(id); }
   private asset(id: string, s: RemoteSession, asset: Asset) {
@@ -183,6 +180,8 @@ export class RemotePlayback {
     if (!asset) throw new ApiFailure(404,'asset-not-found');
     if(asset.subtitleText!==undefined)return reply.header('Cache-Control','private, no-store').header('X-Content-Type-Options','nosniff').type(asset.subtitle==='ass'?'text/x-ssa; charset=utf-8':'text/vtt; charset=utf-8').send(asset.subtitleText);
     if (asset.binary) return reply.header('Cache-Control','private, no-store').header('X-Content-Type-Options','nosniff').type('application/octet-stream').send(asset.binary);
+    const rootPlaylist = s.response.url === `/api/playback/${id}/remote/${assetId}`;
+    if (asset.playlist && rootPlaylist) s.previewTracks = [];
     if (asset.playlist) return reply.header('Cache-Control','private, no-store').type('application/vnd.apple.mpegurl').send(asset.playlist);
     if (req.headers.range && !/^bytes=\d*-\d*$/.test(req.headers.range)) return reply.code(416).send();
     const abort = new AbortController(), signal = AbortSignal.any([s.abort.signal,abort.signal]);
@@ -194,20 +193,33 @@ export class RemotePlayback {
     const { response, url } = upstream, status = response.statusCode || 502;
     if (![200,206].includes(status)) { response.destroy(); reply.raw.off('close',close); return reply.code(status === 416 ? 416 : 502).send({ error: 'stream-unavailable' }); }
     const type = String(response.headers['content-type'] || '');
-    const playlist = /mpegurl/i.test(type) || /\.m3u8(?:\?|$)/i.test(url);
+    const playlist = asset.role === 'image-list' || asset.role === 'iframe-list' || /mpegurl/i.test(type) || /\.m3u8(?:\?|$)/i.test(url);
     reply.header('Cache-Control','private, no-store').header('X-Content-Type-Options','nosniff');
+    if (isPreviewImage(asset.role, url, type)) {
+      try {
+        const image = await readPreviewImage(response, url);
+        if (status === 206) reply.header('Content-Range', response.headers['content-range']!);
+        if (response.headers['accept-ranges']) reply.header('Accept-Ranges', response.headers['accept-ranges']);
+        return reply.code(status).type(image.type).send(image.bytes);
+      } finally { response.destroy(); reply.raw.off('close',close); }
+    }
     if (playlist || asset.subtitle) {
       try {
         const chunks: Buffer[] = []; let size = 0;
         for await (const chunk of response) { size += chunk.length; if (size > (playlist ? 2 : 8) * 1024 * 1024) throw new Error('asset-limit'); chunks.push(Buffer.from(chunk)); }
         const buffer = Buffer.concat(chunks);
         let body = asset.subtitle ? decodeSubtitleBuffer(buffer, type.match(/charset=["']?([^\s;"']+)/i)?.[1]) : buffer.toString('utf8');
-        if (playlist) body = rewritePlaylist(body,url,target => {
-          const headers = { ...asset.headers };
-          if (new URL(target).origin !== new URL(asset.url).origin) { for (const key of Object.keys(headers)) if (/^(authorization|cookie)$/i.test(key)) delete headers[key]; }
-          return this.asset(id,s,{ url: target, headers });
-        });
-        else if (asset.subtitle === 'vtt' && !body.trimStart().startsWith('WEBVTT')) {
+        if (playlist) {
+          const tracks: PreviewTrack[] | undefined = rootPlaylist ? [] : undefined;
+          body = rewritePlaylist(body,url,(target, role) => {
+            const headers = { ...asset.headers };
+            if (upstream.credentialsStripped || new URL(target).origin !== new URL(asset.url).origin || new URL(target).origin !== new URL(url).origin) {
+              for (const key of Object.keys(headers)) if (/^(authorization|cookie)$/i.test(key)) delete headers[key];
+            }
+            return this.asset(id,s,{ url: target, headers, role });
+          }, asset.role, tracks);
+          if (tracks) s.previewTracks = tracks;
+        } else if (asset.subtitle === 'vtt' && !body.trimStart().startsWith('WEBVTT')) {
           body = subtitleVtt(body);
         }
         return reply.type(playlist ? 'application/vnd.apple.mpegurl' : asset.subtitle === 'ass' ? 'text/x-ssa; charset=utf-8' : 'text/vtt; charset=utf-8').send(body);
