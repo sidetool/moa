@@ -101,6 +101,8 @@ export function registerPlaybackRoutes(app: FastifyInstance, { db, pins, catalog
   });
   casting.asset(app, '/api/playback/:sessionId/remote/:asset', async (req, reply) => remotePlayback.proxy(req, reply, params(req).sessionId, params(req).asset));
   const session = (req: FastifyRequest) => playback.get(params(req).sessionId, req.moaProfile);
+  app.get('/api/playback/:sessionId/preview-tracks', { schema: { params: idParams('sessionId') } }, async (req, reply) =>
+    reply.header('Cache-Control', 'private, no-store').send(remotePlayback.previewTracks(params(req).sessionId, req.moaProfile)));
   app.get('/api/playback/:sessionId/preview', { schema: { params: idParams('sessionId'), querystring: object({ at: { type: 'number', minimum: 0, maximum: 864000 }, exact: { type: 'integer', enum: [0, 1] } }, ['at']) } }, async (req, reply) => {
     const exact = query(req).exact === 1;
     const controller = new AbortController(), disconnect = () => controller.abort();

@@ -1,3 +1,4 @@
+import { bindNativePreview, recordPreviewMaster } from './preview-playlists';
 import { retainPlaybackFragments } from './preview-fragments';
 import type Hls from "hls.js";
 import type { ClientCapabilities, PlaybackSession, SubtitleTrack } from "@moa/shared";
@@ -60,11 +61,17 @@ export async function attach(video: HTMLVideoElement, session: PlaybackSession, 
   if (!HlsClass || (!HlsClass.isSupported() && video.canPlayType("application/vnd.apple.mpegurl"))) {
     video.addEventListener("error",nativeError);
     video.src = start > 0 ? `${session.url}#t=${start}` : session.url;
+    if (isHls && !session.live && session.mode === 'direct' && session.url.startsWith('/api/playback/' + encodeURIComponent(session.sessionId) + '/remote/')) {
+      const release = bindNativePreview(session.sessionId, video);
+      return { ...noop, destroy() { release(); noop.destroy(); } };
+    }
     return noop;
   }
 
   const fragments = !session.live && session.mode === 'direct' ? retainPlaybackFragments(session.sessionId, HlsClass.DefaultConfig.loader) : undefined;
+  const playlists = fragments && recordPreviewMaster(session.sessionId, HlsClass.DefaultConfig.loader);
   const hls: Hls = new HlsClass({
+    ...(playlists && { pLoader: playlists.pLoader }),
     ...(fragments && { fLoader: fragments.fLoader }),
     startPosition: session.live ? -1 : start,
     maxBufferLength: 30,
@@ -73,6 +80,7 @@ export async function attach(video: HTMLVideoElement, session: PlaybackSession, 
     // Transcoded segments can take a moment to appear after a seek.
     fragLoadPolicy: { default: { maxTimeToFirstByteMs: 20_000, maxLoadTimeMs: 60_000, timeoutRetry: { maxNumRetry: 4, retryDelayMs: 500, maxRetryDelayMs: 4000 }, errorRetry: { maxNumRetry: 6, retryDelayMs: 800, maxRetryDelayMs: 6000 } } }
   });
+  playlists?.bind(hls);
   let mediaRecoveries = 0;
   let preferredHeight = options.preferredHeight, manualChoice = false, manifestReady = false;
   const applyPreference = () => {
@@ -91,7 +99,7 @@ export async function attach(video: HTMLVideoElement, session: PlaybackSession, 
   hls.loadSource(session.url);
   hls.attachMedia(video);
   return {
-    destroy() { hls.destroy(); fragments?.release(); },
+    destroy() { playlists?.release(); hls.destroy(); fragments?.release(); },
     levels: () => hls.levels.map((level, index) => ({ index, height: level.height })),
     level: () => hls.manualLevel,
     setLevel(index) { manualChoice = true; hls.currentLevel = index; },

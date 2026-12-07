@@ -39,7 +39,7 @@ export class PlaybackLeases {
     const requires = videos.some(v => { try { return local(new URL(v.url)) || v.requiresRuntime; } catch { return false; } });
     if (!requires) return { videos, lease: undefined };
     if (this.size >= this.limit) throw new Error('apk_playback_capacity');
-    const id = token(), e = { installation, worker, pid: worker.pid, generation: worker.generation, release: worker.retain(), expires: Date.now() + this.ttlMs, assets: new Map(), reverse: new Map(), roots: new Set() };
+    const id = token(), e = { installation, worker, pid: worker.pid, generation: worker.generation, release: worker.retain(), expires: Date.now() + this.ttlMs, assets: new Map(), reverse: new Map(), previewLists: new Set(), roots: new Set() };
     this.entries.set(id, e);
     try {
       for (const v of videos) {
@@ -52,17 +52,19 @@ export class PlaybackLeases {
       this.get(id); return { videos: mapped, lease: id };
     } catch (error) { this.release(id); throw error; }
   }
-  map(id, value) {
+  map(id, value, previewList = false) {
     const e = this.get(id), u = new URL(value);
     if (u.username || u.password) throw new Error('apk_stream_url_invalid');
     if (!local(u)) { if (u.protocol !== 'https:' || u.origin === RELAY_ORIGIN) throw new Error('apk_stream_url_invalid'); return u.href; }
     // A session is allowed only its own path; encoded path delimiters/traversal are rejected.
     if (u.protocol !== 'http:' || /%2f|%5c|%2e/i.test(u.pathname) || ![...e.roots].some(root => u.href.startsWith(root))) throw new Error('apk_local_stream_forbidden');
-    let key = e.reverse.get(u.href);
+    const identity = (previewList ? 'playlist:' : 'asset:') + u.href;
+    let key = e.reverse.get(identity);
     if (!key) {
       if (e.assets.size >= 50_000) throw new Error('apk_asset_limit');
-      key = token(); e.assets.set(key, u.href); e.reverse.set(u.href, key);
+      key = token(); e.assets.set(key, u.href); e.reverse.set(identity, key);
     }
+    if (previewList) e.previewLists.add(key);
     return `${RELAY_ORIGIN}/${id}/assets/${key}`;
   }
   async stream(id, asset, range, signal) {
@@ -74,14 +76,26 @@ export class PlaybackLeases {
     url.hostname = url.hostname === '[::1]' ? '[::1]' : '127.0.0.1';
     if (range && !/^bytes=\d*-\d*$/.test(range)) throw new Error('apk_range_invalid');
     return new Promise((resolve, reject) => {
-      const req = request(url, { signal, headers: range ? { Range: range } : {} }, response => resolve({ response, url: value }));
+      const req = request(url, { signal, headers: range ? { Range: range } : {} }, response => resolve({ response, url: value, previewList: e.previewLists.has(asset) }));
       req.setTimeout(30_000, () => req.destroy(new Error('apk_stream_timeout')));
       req.on('error', reject); req.end();
     });
   }
   playlist(id, body, base) {
     if (Buffer.byteLength(body) > 2 * 1024 * 1024 || !body.trimStart().startsWith('#EXTM3U') || /#EXT-X-DEFINE|\{\$/.test(body)) throw new Error('apk_playlist_invalid');
-    const map = uri => this.map(id, new URL(uri, base).href);
-    return body.split(/\r?\n/).map(line => !line.trim() ? line : line.startsWith('#') ? line.replace(/\bURI="([^"]+)"/g, (_, uri) => `URI="${map(uri)}"`) : map(line.trim())).join('\n');
+    const map = (uri, previewList) => this.map(id, new URL(uri, base).href, previewList);
+    return body.split(/\r?\n/).map(line => {
+      if (!line.trim()) return line;
+      if (!line.startsWith('#')) return map(line.trim());
+      const preview = /^#EXT-X-(?:IMAGE|I-FRAME)-STREAM-INF:/.test(line);
+      try {
+        // Skip quoted values of unrelated attributes, including CODECS lists.
+        return line.replace(/"[^"]*"|\b((?:[A-Z0-9-]+-)?URI)[ \t]*=[ \t]*"([^"]+)"/g, (text, name, uri) =>
+          name ? `${name}="${map(uri, preview && name === 'URI')}"` : text);
+      } catch (err) {
+        if (preview && (err instanceof TypeError || ['apk_local_stream_forbidden','apk_stream_url_invalid'].includes(err.message))) return '';
+        throw err;
+      }
+    }).join('\n');
   }
 }

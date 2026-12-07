@@ -22,7 +22,7 @@ export function parseInlineHls(url: string): { body: string; keys: Map<string, B
   try { body = new TextDecoder('utf-8', { fatal: true }).decode(bytes); } catch { return fail(); }
   if (!body.startsWith('#EXTM3U\n') && !body.startsWith('#EXTM3U\r\n')) return fail();
   if (!/^#EXT-X-ENDLIST\s*$/m.test(body) || !/^#EXTINF:/m.test(body) || /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(body)) return fail();
-  if (/#EXT-X-(?:STREAM-INF|I-FRAME-STREAM-INF|MEDIA:|SESSION-|DEFINE|PART|PRELOAD-HINT|RENDITION-REPORT)|\{\$/.test(body)) return fail();
+  if (/#EXT-X-(?:STREAM-INF|I-FRAME-STREAM-INF|IMAGE-STREAM-INF|MEDIA:|SESSION-|DEFINE|PART|PRELOAD-HINT|RENDITION-REPORT)|\{\$/.test(body)) return fail();
   const keys = new Map<string, Buffer>(); let segments = 0;
   const external = (value: string) => {
     let target: URL; try { target = new URL(value); } catch { return fail(); }

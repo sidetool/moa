@@ -155,6 +155,7 @@ for (const route of ['direct', 'http', 'socks5']) test(route + ' reuses only ful
   assert.equal(sockets, 4);
   const redirected = await publicStream('https://cdn.test:' + port + '/redirect',
     {range:'bytes=0-1', cookie:'fixture=1', authorization:'Bearer fixture'}, new AbortController().signal, proxy, pool);
+  assert.equal(redirected.credentialsStripped,true);
   assert.equal(redirected.url, 'https://alt.test:' + port + '/key');
   for await (const _chunk of redirected.response) { /* Fully consume before closing the session. */ }
   assert.equal(sockets, 5);

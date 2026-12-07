@@ -4,6 +4,8 @@ import { Spinner } from '../../components/ui';
 import { currentProfileId } from '../../lib/api';
 import { cx } from '../../lib/format';
 import { EXACT_SECONDS, NEAR_SECONDS, gestureDecoder } from './seek-preview-decoder';
+import { previewNative, previewPlayback } from './preview-playlists';
+import type { sourceTrack } from './preview-source-track';
 import type { ReadyFrame } from './seek-preview-surface';
 import type { SeekFrames } from './seek-frames';
 
@@ -40,6 +42,10 @@ async function jpeg(url: string, signal: AbortSignal, limit: number) {
 export function SeekPreview({ session, seconds, duration, cache, buffering }: { session: PlaybackSession; seconds: number; duration: number; cache: SeekFrames; buffering: boolean }) {
   const video = useRef<HTMLVideoElement>(null);
   const canvas = useRef<HTMLCanvasElement>(null);
+  const trackCanvas = useRef<HTMLCanvasElement>(null);
+  const track = useRef<ReturnType<typeof sourceTrack>>(undefined);
+  const updateTrack = useRef<(at: number) => void>(undefined);
+  const [trackTime, setTrackTime] = useState<number>();
   const at = Math.max(0, Math.min(seconds, duration - EXACT_SECONDS));
   const [ready, setReady] = useState<ReadyFrame>();
   const decoder = useRef<ReturnType<typeof gestureDecoder> | null>(null);
@@ -59,14 +65,41 @@ export function SeekPreview({ session, seconds, duration, cache, buffering }: { 
 
   useLayoutEffect(() => {
     setReady(undefined);
+    setTrackTime(undefined);
     setFailedAt(undefined);
     if (server || yieldDecoder || !video.current || !canvas.current) return;
-    const gesture = gestureDecoder(video.current, canvas.current, session, cache, setReady, setFailedAt);
+    let disposed = false, attempted = false, latest = 0;
+    updateTrack.current = at => {
+      latest = at;
+      if (cache.nearest(at, 0, true)) return;
+      if (track.current) { track.current.update(at); return; }
+      if (attempted) return;
+      const playback = previewPlayback(session.sessionId);
+      const native = previewNative(session.sessionId);
+      if (!native && !playback) return;
+      attempted = true;
+      if (!native && !playback?.main.iframeVariants.length && !playback?.master.text.includes('#EXT-X-IMAGE-STREAM-INF:')) return;
+      void import('./preview-source-track').then(({ sourceTrack }) => {
+        if (disposed || !trackCanvas.current || cache.nearest(latest, 0, true)) return;
+        track.current = sourceTrack(session.sessionId, trackCanvas.current, setTrackTime);
+        track.current?.update(latest);
+      }).catch(() => {});
+    };
+    const gesture = gestureDecoder(video.current, canvas.current, session, cache, setReady, setFailedAt,
+      at => track.current?.has(at) ?? false);
     decoder.current = gesture;
-    return () => { gesture.dispose(); decoder.current = null; };
+    return () => {
+      disposed = true;
+      updateTrack.current = undefined;
+      track.current?.dispose();
+      track.current = undefined;
+      gesture.dispose();
+      decoder.current = null;
+    };
   }, [server, yieldDecoder, session, cache]);
 
   useLayoutEffect(() => {
+    updateTrack.current?.(at);
     setSettledAt(undefined);
     setFailedAt(undefined);
     decoder.current?.update(at, false);
@@ -108,7 +141,9 @@ export function SeekPreview({ session, seconds, duration, cache, buffering }: { 
 
   const sheetDistance = sheet && sheetImage ? at - tile * sheet.interval : Infinity;
   const showSheet = sheet && sheetImage && (!frame || sheetDistance < Math.abs(frame.position - at)) && !exact;
-  const prepared = !exact && ready && (ready.exactAt === at ||
+  const showTrack = !exact && ready?.exactAt !== at && trackTime !== undefined && track.current?.has(at) &&
+    (!frame || Math.abs(trackTime - at) <= Math.abs(frame.position - at));
+  const prepared = !exact && !showTrack && ready && (ready.exactAt === at ||
     (Math.abs(ready.position - at) <= NEAR_SECONDS && (!frame || Math.abs(ready.position - at) < Math.abs(frame.position - at)))) ? ready : undefined;
   // Moving shows the nearby picture as is. Once the pointer rests, it only stands in, dimmed with a
   // spinner, until the exact frame replaces it; a distant one is dropped rather than shown as this time.
@@ -120,14 +155,15 @@ export function SeekPreview({ session, seconds, duration, cache, buffering }: { 
     position: 'absolute', width: `${sheet.columns * 100}%`, height: `${sheet.rows * 100}%`, maxWidth: 'none',
     left: `${-(tile % sheet.columns) * 100}%`, top: `${-Math.floor(tile % cells / sheet.columns) * 100}%`
   } : undefined;
-  const preparedTime = prepared?.exactAt === at ? at : prepared?.position;
+  const preparedTime = showTrack ? trackTime : prepared?.exactAt === at ? at : prepared?.position;
   if (server && failedAt === at && !exact) return null;
-  return <span className={cx("seek-preview", waiting && (image || prepared) && "is-approximate")} data-frame-time={preparedTime ?? (image ? nearbyAt : undefined)} style={failedAt === at && !exact ? { display: 'none' } : undefined} aria-hidden="true">
-    {image && !prepared && <img src={image} alt="" style={style} />}
+  return <span className={cx("seek-preview", waiting && (image || prepared || showTrack) && "is-approximate")} data-frame-time={preparedTime ?? (image ? nearbyAt : undefined)} style={failedAt === at && !exact && !showTrack ? { display: 'none' } : undefined} aria-hidden="true">
+    {image && !prepared && !showTrack && <img src={image} alt="" style={style} />}
     {!server && <>
       <video ref={video} muted playsInline preload="metadata" style={{ position: 'absolute', opacity: prepared?.surface === 'video' ? undefined : 0 }} />
       <canvas ref={canvas} style={{ position: 'absolute', visibility: prepared?.surface === 'canvas' ? 'visible' : 'hidden' }} />
+      <canvas ref={trackCanvas} style={{ position: 'absolute', visibility: showTrack ? 'visible' : 'hidden' }} />
     </>}
-    {((!image && !prepared) || waiting) && <Spinner size={18} />}
+    {((!image && !prepared && !showTrack) || waiting) && <Spinner size={18} />}
   </span>;
 }

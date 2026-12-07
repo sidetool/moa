@@ -57,3 +57,32 @@ test('authenticated HTTP service carries HLS and bytes, disallows unleased extra
     assert.equal((await fetch(url,{headers})).status,404);
   } finally { leases.close(); await close(bridge); await close(upstream); }
 });
+
+test('extensionless preview playlists resolve image ranges inside the retained APK session root', async () => {
+  const master = '#EXTM3U\n#EXT-X-IMAGE-STREAM-INF:CODECS="jpeg",URI="sheet-index"\n#EXT-X-I-FRAME-STREAM-INF:URI="/session/other/deny"';
+  const list = '#EXTM3U\n#EXT-X-IMAGES-ONLY\n#EXT-X-TILES:LAYOUT=1x1,RESOLUTION=16x9,DURATION=2\n#EXT-X-BYTERANGE:2@4\nsheet.jpg';
+  const peer = createServer((req,res) => {
+    if (req.url.endsWith('/master.m3u8')) res.end(master);
+    else if (req.url.endsWith('/sheet-index')) res.writeHead(200,{'Content-Type':'application/octet-stream'}).end(list);
+    else {
+      assert.equal(req.url,'/session/a/sheet.jpg'); assert.equal(req.headers.range,'bytes=4-5');
+      res.writeHead(206,{'Content-Type':'image/jpeg','Content-Range':'bytes 4-5/16'}).end(Buffer.from([4,5]));
+    }
+  });
+  const source = await listening(peer), leases = new PlaybackLeases(), secret = 'b'.repeat(40);
+  const bridge = createBridgeServer({leases},secret), base = await listening(bridge);
+  const get = (asset,headers={}) => fetch(base+'/leases'+new URL(asset).pathname,{headers:{Authorization:'Bearer '+secret,...headers}});
+  try {
+    const {videos} = await leases.create('fixture',child(),[{url:source+'/session/a/master.m3u8'}]);
+    const root = await (await get(videos[0].url)).text();
+    assert.doesNotMatch(root,/\/session\/|\/deny/);
+    const imageList = await get(/URI="([^"]+)"/.exec(root)[1]);
+    assert.match(imageList.headers.get('content-type'),/mpegurl/);
+    const text = await imageList.text(), image = text.split('\n').at(-1);
+    assert.ok(text.includes('#EXT-X-BYTERANGE:2@4')); assert.ok(image.startsWith(RELAY_ORIGIN+'/'));
+    const partial = await get(image,{Range:'bytes=4-5'});
+    assert.equal(partial.status,206); assert.equal(partial.headers.get('content-type'),'image/jpeg');
+    assert.equal(partial.headers.get('content-range'),'bytes 4-5/16');
+    assert.deepEqual([...new Uint8Array(await partial.arrayBuffer())],[4,5]);
+  } finally { leases.close(); await close(bridge); await close(peer); }
+});
