@@ -1,0 +1,90 @@
+import type Hls from 'hls.js';
+import type { HlsConfig, LevelDetails, LoaderCallbacks, LoaderConfiguration, LoaderContext, PlaylistLoaderContext } from 'hls.js';
+
+type Manifest = { request: string; url: string; text: string };
+type Playback = { main: Hls; master: Manifest };
+const sessions = new Map<string, () => Playback | undefined>();
+
+export function completeVod(details?: LevelDetails | null): details is LevelDetails {
+  return !!details && !details.live && !details.playlistParsingError && !details.skippedSegments &&
+    !details.partList?.length && !details.fragmentHint && details.type !== 'EVENT' && !!details.fragments.length;
+}
+
+// Keep only the original text. Mutable levels, fragments, loaders and their stats belong to each player.
+export function recordPreviewMaster(sessionId: string, Base: HlsConfig['loader']) {
+  let master: Manifest | undefined;
+  let main: Hls | undefined;
+  const current = () => main && master && main.url === master.request && completeVod(main.latestLevelDetails)
+    ? { main, master } : undefined;
+  return {
+    pLoader: class extends Base {
+      declare context: PlaylistLoaderContext | null;
+      load(context: PlaylistLoaderContext, config: LoaderConfiguration, callbacks: LoaderCallbacks<LoaderContext>) {
+        if (context.type !== 'manifest') return super.load(context, config, callbacks);
+        master = undefined;
+        super.load(context, config, { ...callbacks, onSuccess(response, stats, ctx, network) {
+          if (typeof response.data === 'string' && response.data.length <= 512 * 1024) {
+            master = { request: context.url, url: response.url || context.url, text: response.data };
+          }
+          callbacks.onSuccess(response, stats, ctx, network);
+        } });
+      }
+    },
+    bind(hls: Hls) { main = hls; sessions.set(sessionId, current); },
+    release() {
+      if (sessions.get(sessionId) === current) sessions.delete(sessionId);
+      main = undefined;
+      master = undefined;
+    },
+  };
+}
+
+export function previewPlayback(sessionId: string) { return sessions.get(sessionId)?.(); }
+
+export function previewPlaylistLoader(sessionId: string, Base: HlsConfig['loader'], target: number, onHit: () => void) {
+  const playback = previewPlayback(sessionId);
+  if (!playback) return;
+  const { main, master } = playback;
+  if (master.text.includes('#EXT-X-CONTENT-STEERING:')) return;
+  function lookup(ctx: PlaylistLoaderContext) {
+    if (previewPlayback(sessionId)?.master !== master || ctx.deliveryDirectives) return;
+    if (ctx.type === 'manifest' && ctx.url === master.request) return { url: master.url, data: master.text };
+    if (ctx.type !== 'level') return;
+    const level = main.levels.find(l => l.uri === ctx.url && l.pathwayId === (ctx.pathwayId || '.'));
+    const details = level?.details;
+    if (!completeVod(details)) return;
+    const current = main.latestLevelDetails!;
+    // Across discontinuities, compare sequence domains at the requested playback time.
+    if (current !== details) {
+      const cc = current.fragments.find(f => f.start <= target && target < f.end)?.cc;
+      if (cc === undefined || cc !== details.fragments.find(f => f.start <= target && target < f.end)?.cc) return;
+    }
+    return { url: details.url, data: details.m3u8 };
+  }
+  return class extends Base {
+    declare context: PlaylistLoaderContext | null;
+    private cancelHit?: () => void;
+    load(ctx: PlaylistLoaderContext, config: LoaderConfiguration, callbacks: LoaderCallbacks<LoaderContext>) {
+      if (!lookup(ctx)) return super.load(ctx, config, callbacks);
+      this.context = ctx;
+      this.cancelHit = () => { this.stats.aborted = true; callbacks.onAbort?.(this.stats, ctx, null); };
+      queueMicrotask(() => {
+        if (!this.cancelHit) return;
+        this.cancelHit = undefined;
+        const hit = lookup(ctx);
+        if (!hit) return super.load(ctx, config, callbacks);
+        const stats = this.stats;
+        stats.loading.start = stats.loading.first = stats.loading.end = performance.now();
+        stats.total = stats.loaded = hit.data.length;
+        onHit();
+        callbacks.onSuccess({ ...hit, code: 200 }, stats, ctx, null);
+      });
+    }
+    abort() {
+      const cancel = this.cancelHit;
+      this.cancelHit = undefined;
+      if (cancel) cancel(); else super.abort();
+    }
+    destroy() { this.cancelHit = undefined; super.destroy(); }
+  };
+}

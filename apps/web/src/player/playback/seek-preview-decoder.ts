@@ -1,6 +1,7 @@
 import type { PlaybackSession } from '@moa/shared';
 import type Hls from 'hls.js';
 import { hasPreviewFragments, previewBufferedFragment, previewBufferedLevel, previewFragmentOptions } from './preview-fragments';
+import { previewPlayback, previewPlaylistLoader } from './preview-playlists';
 import { previewSurface, type ReadyFrame } from './seek-preview-surface';
 import type { SeekFrames } from './seek-frames';
 
@@ -34,6 +35,7 @@ export function gestureDecoder(video: HTMLVideoElement, canvas: HTMLCanvasElemen
   const surface = previewSurface(video, canvas, cache, show, schedule);
   let kick = 0, timeout = 0, presentationWait = 0;
   let callback: number | undefined;
+  let usedPlaylist = false, retryFresh = false;
   let warming = false;
   let warmedFor: number | undefined;
   const view = video.ownerDocument.defaultView ?? window;
@@ -61,7 +63,10 @@ export function gestureDecoder(video: HTMLVideoElement, canvas: HTMLCanvasElemen
     if (disposed || active === undefined) return;
     const attempted = active;
     detach();
-    if (!warming && latest?.settled && latest.at === attempted) failed(attempted);
+    if (usedPlaylist && !retryFresh) {
+      retryFresh = true;
+      lastAttempt = undefined;
+    } else if (!warming && latest?.settled && latest.at === attempted) failed(attempted);
     schedule();
   }
   function complete(mediaTime?: number) {
@@ -124,14 +129,16 @@ export function gestureDecoder(video: HTMLVideoElement, canvas: HTMLCanvasElemen
       const { default: HlsClass } = await import('hls.js');
       if (disposed || generation !== version || active !== position) return;
       if (HlsClass.isSupported()) {
+        const pLoader = !retryFresh && previewPlaylistLoader(session.sessionId, HlsClass.DefaultConfig.loader, position, () => { usedPlaylist = true; });
         hls = new HlsClass({
-          ...previewFragmentOptions(session.sessionId, HlsClass.DefaultConfig.loader),
-          startLevel: previewBufferedLevel(session.sessionId, position) ?? 0, startPosition: position,
+          ...(pLoader && { pLoader }),
+          ...(!retryFresh && previewFragmentOptions(session.sessionId, HlsClass.DefaultConfig.loader)),
+          startLevel: previewBufferedLevel(session.sessionId, position) ?? (pLoader ? Math.max(0, previewPlayback(session.sessionId)?.main.loadLevel ?? 0) : 0), startPosition: position,
           audioTrackController: undefined, audioStreamController: undefined,
           subtitleTrackController: undefined, subtitleStreamController: undefined,
           maxBufferLength: 2, maxMaxBufferLength: 4, backBufferLength: 0, maxBufferSize: 2 * 1024 * 1024
         });
-        hls.on(HlsClass.Events.ERROR, (_, data) => { if (data.fatal) fail(); });
+        hls.on(HlsClass.Events.ERROR, (_, data) => { if (data.fatal || (usedPlaylist && !retryFresh && (data.response?.code ?? 0) >= 400)) fail(); });
         hls.loadSource(session.url);
         hls.attachMedia(video);
         return;
