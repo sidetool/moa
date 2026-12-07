@@ -11,7 +11,7 @@ function release(image: string) {
   if (image.startsWith('blob:')) URL.revokeObjectURL(image);
 }
 
-type SeekFrame = VideoStill & { precise: boolean };
+type SeekFrame = VideoStill & { exactAt?: number };
 
 export class SeekFrames {
   private frames: SeekFrame[] = [];
@@ -30,14 +30,14 @@ export class SeekFrames {
   nearest(position: number, radius = WATCH_INTERVAL, preciseOnly = false): SeekFrame | undefined {
     let nearest: SeekFrame | undefined;
     for (const frame of this.frames) {
-      if (preciseOnly && !frame.precise) continue;
-      const difference = Math.abs(frame.position - position);
+      if (preciseOnly && frame.exactAt === undefined) continue;
+      const difference = Math.abs((preciseOnly ? frame.exactAt! : frame.position) - position);
       if (difference <= radius) { nearest = frame; radius = difference; }
     }
     return nearest;
   }
-  add(frame: VideoStill, precise: boolean) {
-    this.frames.push({ ...frame, precise });
+  add(frame: VideoStill, precise: boolean, requested = frame.position) {
+    this.frames.push({ ...frame, exactAt: precise ? requested : undefined });
     if (this.frames.length > FRAME_LIMIT) release(this.frames.shift()!.image);
     this.changed();
   }
