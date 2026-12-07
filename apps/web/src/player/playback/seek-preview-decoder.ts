@@ -1,7 +1,7 @@
 import type { PlaybackSession } from '@moa/shared';
 import type Hls from 'hls.js';
 import { hasPreviewFragments, previewBufferedFragment, previewBufferedLevel, previewFragmentOptions } from './preview-fragments';
-import { previewPlayback, previewPlaylistLoader } from './preview-playlists';
+import { previewPlaylistLoader } from './preview-playlists';
 import { previewSurface, type ReadyFrame } from './seek-preview-surface';
 import type { SeekFrames } from './seek-frames';
 
@@ -133,7 +133,7 @@ export function gestureDecoder(video: HTMLVideoElement, canvas: HTMLCanvasElemen
         hls = new HlsClass({
           ...(pLoader && { pLoader }),
           ...(!retryFresh && previewFragmentOptions(session.sessionId, HlsClass.DefaultConfig.loader)),
-          startLevel: previewBufferedLevel(session.sessionId, position) ?? (pLoader ? Math.max(0, previewPlayback(session.sessionId)?.main.loadLevel ?? 0) : 0), startPosition: position,
+          startLevel: previewBufferedLevel(session.sessionId, position) ?? 0, startPosition: position,
           audioTrackController: undefined, audioStreamController: undefined,
           subtitleTrackController: undefined, subtitleStreamController: undefined,
           maxBufferLength: 2, maxMaxBufferLength: 4, backBufferLength: 0, maxBufferSize: 2 * 1024 * 1024

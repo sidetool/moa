@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { alignedTile, imagePlaylistUri, parseImagePlaylist } from '../src/player/playback/preview-image-playlist.ts';
+import { alignedTile, imagePlaylistUri, parseImagePlaylist, sheetDimensions } from '../src/player/playback/preview-image-playlist.ts';
 
 const base = 'https://fixture.invalid/api/playback/one/remote/master';
 const vod = '#EXTM3U\n#EXT-X-IMAGES-ONLY\n#EXTINF:11,\n#EXT-X-TILES:RESOLUTION=160x90,LAYOUT=3x2,DURATION=2\nsheet\n#EXT-X-ENDLIST';
@@ -27,4 +27,12 @@ test('selects a session asset and maps the final partial cell to its start on th
     vod.replace('sheet\n', 'https://other.invalid/sheet\n'),
     vod.replace('160x90', '8192x8192'),
   ]) assert.equal(parseImagePlaylist(malformed, base, 'one'), undefined);
+});
+
+test('rejects oversized or truncated JPEGs before decoding a sheet', () => {
+  const header = Uint8Array.of(0xff, 0xd8, 0xff, 0xe0, 0, 3, 0, 0xff, 0xc0, 0, 8, 8, 0, 90, 0, 160, 1);
+  assert.deepEqual(sheetDimensions(header), { width: 160, height: 90 });
+  assert.equal(sheetDimensions(header.subarray(0, -1)), undefined);
+  header[12] = header[14] = 0xff;
+  assert.equal(sheetDimensions(header), undefined);
 });

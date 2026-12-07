@@ -26,13 +26,15 @@ export function atTime<T extends { start: number; end: number }>(entries: T[], s
 }
 
 export function completeVod(details?: LevelDetails | null): details is LevelDetails {
-  return !!details && !details.live && !details.playlistParsingError && !details.skippedSegments &&
+  return !!details && !details.live && !details.playlistParsingError && !details.skippedSegments && !details.deltaUpdateFailed &&
+    !details.canBlockReload && !details.canSkipUntil &&
     !details.partList?.length && !details.fragmentHint && details.type !== 'EVENT' && !!details.fragments.length;
 }
 
 // Keep only the original text. Mutable levels, fragments, loaders and their stats belong to each player.
 export function recordPreviewMaster(sessionId: string, Base: HlsConfig['loader']) {
   let master: Manifest | undefined;
+  let generation = 0;
   let main: Hls | undefined;
   const current = () => main && master && main.url === master.source && completeVod(main.latestLevelDetails)
     ? { main, master } : undefined;
@@ -42,9 +44,10 @@ export function recordPreviewMaster(sessionId: string, Base: HlsConfig['loader']
       load(context: PlaylistLoaderContext, config: LoaderConfiguration, callbacks: LoaderCallbacks<LoaderContext>) {
         if (context.type !== 'manifest') return super.load(context, config, callbacks);
         master = undefined;
+        const version = ++generation, source = main?.url;
         super.load(context, config, { ...callbacks, onSuccess(response, stats, ctx, network) {
-          if (main?.url && typeof response.data === 'string' && response.data.length <= 512 * 1024) {
-            master = { source: main.url, request: context.url, url: response.url || context.url, text: response.data };
+          if (source && source === main?.url && version === generation && typeof response.data === 'string' && response.data.length <= 512 * 1024) {
+            master = { source, request: context.url, url: response.url || context.url, text: response.data };
           }
           callbacks.onSuccess(response, stats, ctx, network);
         } });

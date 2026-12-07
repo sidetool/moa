@@ -1,4 +1,6 @@
 import type Hls from 'hls.js';
+import { api } from '../../lib/api';
+import { NEAR_SECONDS } from './seek-preview-decoder';
 import type { Fragment, HlsConfig, LoaderCallbacks, LoaderConfiguration, LoaderContext } from 'hls.js';
 import { alignedTile, fetchPreviewAsset, imagePlaylistUri, parseImagePlaylist, sessionAsset, sheetDimensions, vodTimeline } from './preview-image-playlist';
 import { atTime, completeVod, previewNative, previewPlayback } from './preview-playlists';
@@ -33,7 +35,7 @@ function tileTrack(owner: object, sessionId: string, uri: string, paint: Paint, 
       const details = timeline();
       if (!current() || !details) return;
       const tile = alignedTile(cache.index, details, target);
-      if (!tile || Math.abs(tile.position - target) > 8) return;
+      if (!tile || Math.abs(tile.position - target) > NEAR_SECONDS) return;
       const { sheet } = tile;
       let image = cache.images.get(sheet.url);
       if (!image) {
@@ -56,7 +58,7 @@ function tileTrack(owner: object, sessionId: string, uri: string, paint: Paint, 
       if (image.naturalWidth !== width * sheet.cols || image.naturalHeight !== height * sheet.rows) return;
       const main = timeline();
       const now = main && alignedTile(cache.index, main, latest);
-      if (current() && now?.sheet === sheet && Math.abs(now.position - latest) <= 8) {
+      if (current() && now?.sheet === sheet && Math.abs(now.position - latest) <= NEAR_SECONDS) {
         paint(image, [(now.cell % sheet.cols) * width, Math.floor(now.cell / sheet.cols) * height, width, height], now.position);
       }
     } catch { failed = true; }
@@ -90,7 +92,7 @@ function iframeTrack(playback: Playback, sessionId: string, paint: Paint, curren
   const imageMode = variants.some(v => v.imageCodec === 'mjpg');
   const config = trackConfig(main, valid);
   const imagePlayer = imageMode ? main.createImageIFramePlayer(config) : null;
-  const videoPlayer = !imagePlayer && variants.some(v => v.videoCodec) ? main.createIFramePlayer(config) : null;
+  const videoPlayer = !imagePlayer && variants.some(v => !v.imageCodec && (v.videoCodec || !v.unknownCodecs?.length)) ? main.createIFramePlayer(config) : null;
   const player = imagePlayer || videoPlayer;
   if (!player) return;
   const events = (main.constructor as typeof Hls).Events;
@@ -124,11 +126,16 @@ function iframeTrack(playback: Playback, sessionId: string, paint: Paint, curren
     const mainDetails = main.latestLevelDetails;
     const iframeDetails = player!.levels[frag.level]?.details;
     if (!current() || !completeVod(mainDetails) || !mainDetails.PTSKnown || !completeVod(iframeDetails) || !iframeDetails.iframesOnly ||
-        !Number.isFinite(pts) || Math.abs(pts - latest) > 8 || frag.gap || frag.encrypted) return false;
+        !Number.isFinite(pts) || Math.abs(pts - latest) > NEAR_SECONDS || frag.gap || frag.encrypted) return false;
     const mainFrag = atTime(mainDetails.fragments, pts);
     const targetFrag = atTime(mainDetails.fragments, latest);
     if (Math.abs(iframeDetails.fragmentEnd - mainDetails.fragmentEnd) > .5 || Math.abs(iframeDetails.fragmentStart - mainDetails.fragmentStart) > .5) return false;
-    return mainFrag?.cc === frag.cc && targetFrag?.cc === frag.cc && !mainFrag.gap && !targetFrag.gap;
+    if (!mainFrag || !targetFrag || mainFrag.cc !== frag.cc || targetFrag.cc !== frag.cc || mainFrag.gap || targetFrag.gap) return false;
+    if (frag.programDateTime != null && mainFrag.programDateTime != null) {
+      const expected = mainFrag.programDateTime + (pts - mainFrag.start) * 1000;
+      if (Math.abs(frag.programDateTime - expected) > 250) return false;
+    }
+    return true;
   }
   videoPlayer?.once(events.MEDIA_ATTACHED, () => {
     mediaAttached = true;
@@ -171,7 +178,6 @@ function nativeImageTrack(playback: NonNullable<ReturnType<typeof previewNative>
   let latest = 0, track: ReturnType<typeof tileTrack> | undefined;
   async function discover() {
     if (playback.observedImage === undefined) {
-      const { api } = await import('../../lib/api');
       const metadata = await api<{ observed: boolean; tracks: {kind: string; url: string; codecs?: string}[] }>(
         '/playback/' + encodeURIComponent(sessionId) + '/preview-tracks',
         { signal: AbortSignal.any([abort.signal, AbortSignal.timeout(2000)]) });
@@ -200,7 +206,7 @@ export function sourceTrack(sessionId: string, canvas: HTMLCanvasElement, show: 
   let disposed = false, latest = 0, shown: number | undefined;
   const current = () => !disposed && (playback ? previewPlayback(sessionId)?.master === playback.master : previewNative(sessionId) === native);
   function nearby(position: number, at: number) {
-    if (!current() || Math.abs(position - at) > 8) return false;
+    if (!current() || Math.abs(position - at) > NEAR_SECONDS) return false;
     const details = playback?.main.latestLevelDetails;
     if (!details) return true;
     const frame = atTime(details.fragments, position);
