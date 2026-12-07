@@ -3,7 +3,8 @@ import test from 'node:test';
 import { gestureDecoder, movingPosition } from '../src/player/playback/seek-preview-decoder.ts';
 import { SeekFrames } from '../src/player/playback/seek-frames.ts';
 
-function gesture(t) {
+function gesture(t, mime = 'video/mp4') {
+  const url = mime === 'video/mp4' ? '/media' : '/stream.m3u8';
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const view = { setTimeout, clearTimeout, requestAnimationFrame: cb => setTimeout(cb, 16), cancelAnimationFrame: clearTimeout };
   const seeks = [], shown = [], encodes = [];
@@ -13,6 +14,7 @@ function gesture(t) {
     videoWidth = 160;
     videoHeight = 90;
     readyState = 2;
+    canPlayType() { return 'probably'; }
     get currentTime() { return this.time; }
     set currentTime(time) { this.time = time; this.seeking = true; seeks.push(time); }
     requestVideoFrameCallback(cb) { this.frame = cb; return 1; }
@@ -28,34 +30,34 @@ function gesture(t) {
   const video = new Video();
   const canvas = { getContext: () => ({ drawImage() {} }), toBlob: cb => encodes.push(cb) };
   const cache = new SeekFrames();
-  const decoder = gestureDecoder(video, canvas, { mime: 'video/mp4', url: '/video.mp4' }, cache,
+  const decoder = gestureDecoder(video, canvas, { mime, url }, cache,
     frame => shown.push(frame), at => assert.fail('unexpected seek failure at ' + at));
   t.after(() => decoder.dispose());
   return { video, decoder, seeks, shown, encodes, cache };
 }
 
-test('moving goals in one fragment or short MP4 interval share a representative', () => {
+test('moving goals in one fragment or short grid interval share a representative', () => {
   assert.equal(movingPosition(12.1), movingPosition(15.9));
   const frag = { start: 10.5, end: 16.5 };
   assert.equal(movingPosition(10.501, frag), movingPosition(16.49, frag));
   assert.equal(movingPosition(11, { start: 10.5, end: 45 }), 10.5);
 });
 
-test('a gesture starts while moving, drops distant landings and only seeks the latest pending goal', t => {
-  const { video, decoder, seeks, shown, encodes, cache } = gesture(t);
+test('an HLS gesture starts while moving, drops distant landings and only seeks the latest pending goal', t => {
+  const { video, decoder, seeks, shown, encodes, cache } = gesture(t, 'application/vnd.apple.mpegurl');
   decoder.update(32, false);
   t.mock.timers.tick(16);
   decoder.update(41, false);
   t.mock.timers.tick(16);
-  assert.equal(video.src, '/video.mp4');
+  assert.equal(video.src, '/stream.m3u8');
   video.dispatchEvent(new Event('loadedmetadata'));
   decoder.update(53, false);
   decoder.update(47.75, false);
-  // The seek target (40) is nearby, but the actual presentation (39.5) is too old.
+  // The seek target (41) is nearby, but the actual presentation (39.5) is too old.
   video.land(39.5);
   assert.deepEqual(shown, []);
   t.mock.timers.tick(32);
-  assert.deepEqual(seeks, [40, 44]);
+  assert.deepEqual(seeks, [41, 47.75]);
   decoder.update(51.25, false);
   video.land(43.5);
   assert.deepEqual(shown.at(-1), { position: 43.5, exactAt: undefined, surface: 'canvas' });
@@ -64,7 +66,7 @@ test('a gesture starts while moving, drops distant landings and only seeks the l
   assert.equal(encodes.length, 1);
   decoder.update(51.25, true);
   t.mock.timers.tick(32);
-  assert.deepEqual(seeks, [40, 44, 51.25], 'JPEG completion must not block an exact seek');
+  assert.deepEqual(seeks, [41, 47.75, 51.25], 'JPEG completion must not block an exact seek');
   video.seeking = false;
   video.frame(0, { mediaTime: 51.2 });
   assert.equal(shown.at(-1).exactAt, undefined, 'presentation alone does not confirm an unfinished seek');
@@ -78,8 +80,40 @@ test('a gesture starts while moving, drops distant landings and only seeks the l
   assert.equal(video.src, '');
 });
 
+test('MP4 movement opens no source and a rest seeks directly to the exact fractional target', t => {
+  const { video, decoder, seeks, shown } = gesture(t);
+  for (let at = 30; at < 55; at++) {
+    decoder.update(at, false);
+    t.mock.timers.tick(40);
+  }
+  assert.equal(video.src, undefined);
+  decoder.update(55.53, true);
+  t.mock.timers.tick(1);
+  assert.equal(video.src, '/media');
+  video.dispatchEvent(new Event('loadedmetadata'));
+  video.seeking = false;
+  video.dispatchEvent(new Event('seeked'));
+  assert.deepEqual(shown, [{ position: 55.53, exactAt: 55.53, surface: 'canvas' }]);
+  decoder.update(90, false);
+  t.mock.timers.tick(180);
+  assert.deepEqual(seeks, [55.53]);
+});
+
+test('MP4 skips an abandoned range seek when metadata arrives during movement', t => {
+  const { video, decoder, seeks } = gesture(t);
+  decoder.update(55.53, true);
+  t.mock.timers.tick(1);
+  decoder.update(75, false);
+  video.dispatchEvent(new Event('loadedmetadata'));
+  t.mock.timers.tick(180);
+  assert.deepEqual(seeks, []);
+  decoder.update(55.53, true);
+  t.mock.timers.tick(1);
+  assert.deepEqual(seeks, [55.53], 'returning to the abandoned target reuses the attached file');
+});
+
 test('leaving before work starts never attaches media', t => {
-  const { video, decoder } = gesture(t);
+  const { video, decoder } = gesture(t, 'application/vnd.apple.mpegurl');
   decoder.update(8, false);
   decoder.dispose();
   t.mock.timers.tick(180);
