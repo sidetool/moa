@@ -18,18 +18,19 @@ export function createBridgeServer(runtime, secret) {
     try {
       const asset = /^\/leases\/([\w-]{32})\/assets\/([\w-]{32})$/.exec(req.url || '');
       if (req.method === 'GET' && asset) {
-        const { response, url } = await runtime.leases.stream(asset[1], asset[2], req.headers.range, signal);
+        const { response, url, previewList } = await runtime.leases.stream(asset[1], asset[2], req.headers.range, signal);
         try {
           const status = response.statusCode;
           if (![200, 206].includes(status)) { response.destroy(); return json(status === 416 ? 416 : 502, { error: 'apk_stream_unavailable' }); }
           const type = String(response.headers['content-type'] || '');
-          if (/mpegurl/i.test(type) || /\.m3u8(?:\?|$)/i.test(url)) {
+          if (previewList || /mpegurl/i.test(type) || /\.m3u8(?:\?|$)/i.test(url)) {
             const parts = []; let size = 0;
             for await (const chunk of response) { size += chunk.length; if (size > 2 * 1024 * 1024) throw new Error('apk_playlist_limit'); parts.push(chunk); }
             const body = runtime.leases.playlist(asset[1], Buffer.concat(parts).toString('utf8'), url);
             res.writeHead(200, { 'Content-Type': 'application/vnd.apple.mpegurl', 'Cache-Control': 'no-store' }).end(body);
           } else {
-            const headers = { 'Content-Type': /^(video|audio)\//.test(type) ? type : 'application/octet-stream', 'Cache-Control': 'no-store' };
+            const raster = /^(image\/(?:jpeg|png|webp))(?:\s*;|$)/i.exec(type)?.[1].toLowerCase();
+            const headers = { 'Content-Type': /^(video|audio)\//.test(type) ? type : raster || 'application/octet-stream', 'Cache-Control': 'no-store' };
             for (const key of ['content-length', 'content-range', 'accept-ranges']) if (response.headers[key]) headers[key] = response.headers[key];
             res.writeHead(status, headers); await pipeline(response, res, { signal });
           }
