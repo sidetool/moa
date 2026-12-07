@@ -21,11 +21,12 @@ async function asset(mode, key) {
   let type = 'application/vnd.apple.mpegurl', body;
   if (key === 'master') {
     const tag = mode === 'tile' || mode === 'expired' ? '#EXT-X-IMAGE-STREAM-INF:CODECS="jpeg",BANDWIDTH=5000' :
-      mode === 'none' ? '' : '#EXT-X-I-FRAME-STREAM-INF:RESOLUTION=160x90,BANDWIDTH=30000,CODECS="' + (mode === 'mjpg' ? 'mjpg' : 'avc1.64000a') + '"';
+      mode === 'none' || mode === 'renewed' ? '' : '#EXT-X-I-FRAME-STREAM-INF:RESOLUTION=160x90,BANDWIDTH=30000,CODECS="' + (mode === 'mjpg' ? 'mjpg' : 'avc1.64000a') + '"';
     body = '#EXTM3U\n' + (tag && tag + ',URI="' + prefix + 'track"\n') +
       '#EXT-X-STREAM-INF:BANDWIDTH=256000,RESOLUTION=160x90,CODECS="avc1.64000a"\n' + prefix + 'level\n';
-  } else if (key === 'track' && mode === 'tile') {
+  } else if (key === 'track' && (mode === 'tile' || mode === 'native')) {
     body = '#EXTM3U\n#EXT-X-IMAGES-ONLY\n#EXT-X-TARGETDURATION:24\n#EXTINF:24,\n#EXT-X-TILES:RESOLUTION=160x90,LAYOUT=3x2,DURATION=4\n' + prefix + 'sheet\n#EXT-X-ENDLIST\n';
+    if (mode === 'native') body = body.replace('#EXTINF:', '#EXT-X-PROGRAM-DATE-TIME:2020-01-01T00:00:00Z\n#EXTINF:');
   } else if (key === 'sheet') {
     type = 'image/jpeg';
     body = await readFile(join(fixture, 'tile.jpg'));
@@ -62,7 +63,13 @@ try {
     plugins: [{ name: 'source-track-fixture', configureServer(vite) {
       vite.middlewares.use(async (req, res, next) => {
         if (req.url === '/fixture') { res.setHeader('Content-Type', 'text/html'); res.end('<video muted playsinline></video>'); return; }
-        const m = /^\/api\/playback\/(none|expired|tile|video|mjpg)\/remote\/([\w-]+)$/.exec(req.url);
+        if (req.url === '/api/playback/native/preview-tracks') {
+          hits.set('native/metadata', (hits.get('native/metadata') || 0) + 1);
+          res.setHeader('Content-Type', 'application/json');
+          res.end(JSON.stringify({ observed: true, tracks: [{ kind: 'image', url: '/api/playback/native/remote/track' }] }));
+          return;
+        }
+        const m = /^\/api\/playback\/(none|renewed|expired|tile|video|mjpg|native)\/remote\/([\w-]+)$/.exec(req.url);
         if (!m) return next();
         const [, mode, key] = m;
         hits.set(mode + '/' + key, (hits.get(mode + '/' + key) || 0) + 1);
@@ -76,7 +83,7 @@ try {
   });
   await server.listen();
   browser = await chromium.launch({ executablePath: process.env.MOA_BROWSER_EXECUTABLE, args: ['--autoplay-policy=no-user-gesture-required'] });
-  for (const mode of ['none', 'expired', 'tile', 'mjpg', 'video']) {
+  for (const mode of ['none', 'renewed', 'expired', 'tile', 'mjpg', 'video']) {
     const page = await browser.newPage();
     await page.goto(server.resolvedUrls.local[0] + 'fixture');
     const result = await page.evaluate(async mode => {
@@ -100,12 +107,19 @@ try {
         await media.play();
         await until(() => media.currentTime > .1);
         media.pause();
+        if (mode === 'renewed') {
+          // The main player parsed a signed playlist that now points at expired assets.
+          // A fresh request to the same endpoint supplies the renewed asset URLs.
+          const { previewPlayback } = await import('/src/player/playback/preview-playlists.ts');
+          const details = previewPlayback(mode).main.latestLevelDetails;
+          details.m3u8 = details.m3u8.replaceAll('/remote/main-', '/remote/expired-');
+        }
         track = sourceTrack(mode, canvas, at => {
           const [r, , b] = canvas.getContext('2d').getImageData(80, 45, 1, 1).data;
           frames.push([at, r > b ? 'red' : 'blue']);
         });
         track?.update(15.1);
-        if (mode !== 'none' && mode !== 'expired') {
+        if (mode === 'tile' || mode === 'mjpg' || mode === 'video') {
           await until(() => frames.length);
           track.update(5.1);
           await until(() => frames.length === 2);
@@ -121,9 +135,31 @@ try {
       mode === 'mjpg' || mode === 'video' ? [[14, 'blue'], [4, 'red']] : [];
     assert.deepEqual(result.frames, expected);
     assert.equal(result.exact, 5.1);
-    for (const key of ['master', 'level']) assert.equal(hits.get(mode + '/' + key), 1, mode + ' loads ' + key + ' once');
+    for (const key of ['master', 'level']) assert.equal(hits.get(mode + '/' + key), mode === 'renewed' ? 2 : 1, mode + ' ' + key);
+    if (mode === 'renewed') assert.ok(hits.get('renewed/expired-init') > 0);
     if (mode === 'tile') assert.equal(hits.get('tile/sheet'), 1);
     console.log(mode, 'passed', JSON.stringify(result));
     await page.close();
   }
+  const page = await browser.newPage();
+  await page.goto(server.resolvedUrls.local[0] + 'fixture');
+  const nativeFrame = await page.evaluate(async () => {
+    const { bindNativePreview } = await import('/src/player/playback/preview-playlists.ts');
+    const { sourceTrack } = await import('/src/player/playback/preview-source-track.ts');
+    const media = { duration: 24, seekable: { length: 1, start: () => 0, end: () => 24 },
+      getStartDate: () => new Date('2020-01-01T00:00:00Z') };
+    const release = bindNativePreview('native', media);
+    let track;
+    try {
+      return await new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(Error('native metadata timed out')), 4500);
+        track = sourceTrack('native', document.createElement('canvas'), at => { clearTimeout(timer); resolve(at); });
+        track.update(15.1);
+      });
+    } finally { track?.dispose(); release(); }
+  });
+  assert.equal(nativeFrame, 12);
+  assert.equal(hits.get('native/metadata'), 1);
+  console.log('native metadata and matching program date passed');
+  await page.close();
 } finally { await browser?.close(); await server?.close(); await rm(fixture, { recursive: true, force: true }); }

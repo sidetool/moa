@@ -1,5 +1,6 @@
 import type Hls from 'hls.js';
-import { api } from '../../lib/api';
+import { PROFILE_HEADER } from '@moa/shared';
+import { currentProfileId } from '../../lib/api';
 import { NEAR_SECONDS } from './seek-preview-decoder';
 import type { Fragment, HlsConfig, LoaderCallbacks, LoaderConfiguration, LoaderContext } from 'hls.js';
 import { alignedTile, fetchPreviewAsset, imagePlaylistUri, parseImagePlaylist, sessionAsset, sheetDimensions, vodTimeline } from './preview-image-playlist';
@@ -175,13 +176,17 @@ function nativeImageTrack(playback: NonNullable<ReturnType<typeof previewNative>
   // a complete, contiguous seekable VOD before mapping an image timestamp.
   if (!Number.isFinite(epoch) || !Number.isFinite(video.duration) || playback.observedImage === null) return;
   const abort = new AbortController();
-  let latest = 0, track: ReturnType<typeof tileTrack> | undefined;
+  let latest: number | undefined, track: ReturnType<typeof tileTrack> | undefined;
   async function discover() {
     if (playback.observedImage === undefined) {
-      const metadata = await api<{ observed: boolean; tracks: {kind: string; url: string; codecs?: string}[] }>(
-        '/playback/' + encodeURIComponent(sessionId) + '/preview-tracks',
-        { signal: AbortSignal.any([abort.signal, AbortSignal.timeout(2000)]) });
-      if (!current() || !metadata.observed) return;
+      const profile = currentProfileId();
+      const response = await fetch('/api/playback/' + encodeURIComponent(sessionId) + '/preview-tracks', {
+        credentials: 'same-origin', redirect: 'error', headers: profile ? { [PROFILE_HEADER]: profile } : {},
+        signal: AbortSignal.any([abort.signal, AbortSignal.timeout(2000)])
+      });
+      if (!response.ok) return;
+      const metadata: { observed: boolean; tracks: {kind: string; url: string; codecs?: string}[] } = await response.json();
+      if (!current() || !metadata.observed || profile !== currentProfileId()) return;
       const image = metadata.tracks.find(t => t.kind === 'image' && (!t.codecs || t.codecs === 'jpeg') && sessionAsset(t.url, location.href, sessionId));
       playback.observedImage = image ? sessionAsset(image.url, location.href, sessionId) : null;
     }
@@ -190,7 +195,7 @@ function nativeImageTrack(playback: NonNullable<ReturnType<typeof previewNative>
         if (video.seekable.length !== 1 || video.seekable.start(0) > .25 || Math.abs(video.seekable.end(0) - video.duration) > .25) return;
         return { start: 0, end: video.duration, cc: 0, epoch, requireEpoch: true };
       });
-      track.update(latest);
+      if (latest !== undefined) track.update(latest);
     }
   }
   void discover().catch(() => {});
