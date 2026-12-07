@@ -8,6 +8,7 @@ import type { ReadyFrame } from './seek-preview-surface';
 import type { SeekFrames } from './seek-frames';
 
 const DWELL_MS = 180;
+const MP4_DWELL_MS = 120; // MP4 starts its only seek after the pointer rests.
 // Only a frame stored for the exact requested time is final; 1ms away can already be across a cut.
 const FINAL_SECONDS = 0;
 class PreviewBusy extends Error {}
@@ -72,7 +73,7 @@ export function SeekPreview({ session, seconds, duration, cache, buffering }: { 
     const timer = window.setTimeout(() => {
       setSettledAt(at);
       decoder.current?.update(at, true);
-    }, DWELL_MS);
+    }, decoder.current?.isMp4 ? MP4_DWELL_MS : DWELL_MS);
     return () => window.clearTimeout(timer);
   }, [at, yieldDecoder, cache, session]);
 
