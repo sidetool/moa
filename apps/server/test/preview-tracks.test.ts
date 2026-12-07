@@ -21,6 +21,12 @@ const master = [
   '#EXT-X-IMAGE-STREAM-INF:URI="file:///unusable"',
 ].join('\n');
 const jpeg = await sharp({create:{width:4,height:3,channels:3,background:'#c36'}}).jpeg().toBuffer();
+const box = (tag: string, payload = Buffer.alloc(0)) => {
+  const header=Buffer.alloc(8); header.writeUInt32BE(8+payload.length); header.write(tag,4);
+  return Buffer.concat([header,payload]);
+};
+const init = box('ftyp', Buffer.from('iso6'));
+const fragment = Buffer.concat([box('moof'),box('mdat',jpeg)]);
 const sheetRange = `bytes=8-${7 + jpeg.length}`;
 const sheetContentRange = `bytes 8-${7 + jpeg.length}/${8 + jpeg.length}`;
 const images = ['#EXTM3U','#EXT-X-IMAGES-ONLY','#EXT-X-KEY:METHOD=AES-128,URI="key"',tile,`#EXT-X-BYTERANGE:${jpeg.length}@8`,'#EXTINF:12,','sheet','#EXT-X-ENDLIST'].join('\n');
@@ -62,8 +68,12 @@ test('observed renditions stay in the playback session, including extensionless 
       case '/root/master.m3u8': body=currentMaster; break;
       case '/root/video-index': body='#EXTM3U\n#EXT-X-I-FRAMES-ONLY\n#EXT-X-MAP:URI="init"\n#EXTINF:2,\nframe\n#EXT-X-ENDLIST'; break;
       case '/root/frame': body='video bytes'; h['content-type']='video/mp4'; break;
-      case '/root/jpeg-index': body='#EXTM3U\n#EXT-X-I-FRAMES-ONLY\n#EXTINF:2,\nslide\n#EXT-X-ENDLIST'; break;
-      case '/root/slide': body=jpeg; break;
+      case '/root/jpeg-index':
+        body=`#EXTM3U\n#EXT-X-I-FRAMES-ONLY\n#EXT-X-MAP:URI="init.mp4"\n#EXTINF:2,\n#EXT-X-BYTERANGE:${fragment.length}@20\nfragment\n#EXT-X-ENDLIST`; break;
+      case '/root/init.mp4': body=init; h['content-type']='video/mp4'; break;
+      case '/root/fragment':
+        assert.equal(sent.Range,`bytes=20-${19+fragment.length}`);
+        status=206; body=fragment; h['content-range']=`bytes 20-${19+fragment.length}/${40+fragment.length}`; break;
       case '/sheet-index': body=images; break;
       case '/key': body=Buffer.alloc(16); break;
       case '/sheet':
@@ -105,10 +115,17 @@ test('observed renditions stay in the playback session, including extensionless 
   assert.deepEqual([pixels.info.width,pixels.info.height],[4,3]);
   assert.deepEqual((await get(sheet,{range:'bytes=9-11'})).rawPayload,jpeg.subarray(1,4));
   assert.equal((await get(sheet,{range:'bytes=1-2,5-6'})).statusCode,416);
-  for (const [i,mime] of [[0,'video/mp4'],[2,'image/jpeg']] as const) {
-    const segment = (await get(tracks[i].url)).body.split('\n').find(line=>line.startsWith(prefix))!;
-    assert.equal((await get(segment)).headers['content-type'],mime);
-  }
+  const frameList = (await get(tracks[0].url)).body;
+  const frame = frameList.split('\n').find(line=>line.startsWith(prefix))!;
+  assert.equal((await get(frame)).headers['content-type'],'video/mp4');
+  const mjpgList = (await get(tracks[2].url)).body;
+  const mapUrl = /#EXT-X-MAP:URI="([^"]+)"/.exec(mjpgList)![1];
+  assert.deepEqual((await get(mapUrl)).rawPayload,init);
+  const media = mjpgList.split('\n').find(line=>line.startsWith(prefix))!;
+  const mediaRange = await get(media,{range:`bytes=20-${19+fragment.length}`});
+  assert.equal(mediaRange.statusCode,206); assert.deepEqual(mediaRange.rawPayload,fragment);
+  assert.equal(mediaRange.headers['content-type'],'application/octet-stream');
+  assert.equal(mediaRange.headers['content-range'],`bytes 20-${19+fragment.length}/${40+fragment.length}`);
   assert.deepEqual((await get(info)).json().tracks,tracks);
   const count = calls.length;
   assert.equal((await get(info,{'x-moa-profile':sibling})).statusCode,403);

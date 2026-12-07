@@ -42,12 +42,13 @@ function previewDeclaration(line: string, base: string, map: Mapper, kind: Previ
   }
   if (!attrs.has('URI')) return '';
   const codecs = attrs.get('CODECS');
-  const images = kind === 'image' || /(?:^|,)\s*(?:mjpg|jpeg)\s*(?:,|$)/i.test(codecs ?? '');
+  // mjpg is also an I-frame codec in fMP4. The declaration selects the playlist format.
+  const role = kind === 'image' ? 'image-list' : 'iframe-list';
   let url = '', rewritten = '', pos = 0;
   try {
     for (const uri of uris) {
       const primary = uri.name === 'URI';
-      const local = map(uri.target, primary ? (images ? 'image-list' : 'iframe-list') : undefined);
+      const local = map(uri.target, primary ? role : undefined);
       if (primary) url = local;
       rewritten += line.slice(pos, uri.start) + local;
       pos = uri.end;
@@ -73,7 +74,7 @@ export function rewritePlaylist(body: string, base: string, map: Mapper, role?: 
   if (!body.trimStart().startsWith('#EXTM3U')) throw new ApiFailure(502, 'invalid-playlist');
   if (/#EXT-X-DEFINE|\{\$/.test(body)) throw new ApiFailure(502, 'unsupported-playlist-variables');
   const imageSegments = role === 'image-list' || /^#EXT-X-(?:IMAGES-ONLY\s*$|TILES:)/m.test(body);
-  const frameSegments = role === 'iframe-list' || /^#EXT-X-I-FRAMES-ONLY[ \t]*$/m.test(body);
+  const frameSegments = (role === 'iframe-list' || /^#EXT-X-I-FRAMES-ONLY[ \t]*$/m.test(body)) && !/^#EXT-X-MAP:/m.test(body);
   return body.split(/\r?\n/).map(line => {
     if (!line.trim()) return line;
     if (!line.startsWith('#')) return map(new URL(line.trim(), base).href, imageSegments ? 'image' : frameSegments ? 'iframe-segment' : undefined);
