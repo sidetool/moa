@@ -84,7 +84,7 @@ body.watch-pip { margin: 0; overflow: hidden; background: #000; }
 .seek-preview .spinner { position: absolute; }
 /* A nearby picture standing in after the pointer rests: dimmed until the exact frame arrives. */
 .seek-preview img { transition: opacity var(--motion-fast) var(--ease); }
-.seek-preview.is-approximate img, .seek-preview.is-approximate canvas { opacity: var(--disabled-opacity); }
+.seek-preview.is-approximate img, .seek-preview.is-approximate canvas, .seek-preview.is-approximate video { opacity: var(--disabled-opacity); }
 
 .player-controls { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 6px; }
 .controls-left, .controls-right { display: flex; align-items: center; gap: 4px; }

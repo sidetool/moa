@@ -3,7 +3,8 @@ import { PROFILE_HEADER, type PlaybackSession } from '@moa/shared';
 import { Spinner } from '../../components/ui';
 import { currentProfileId } from '../../lib/api';
 import { cx } from '../../lib/format';
-import { EXACT_SECONDS, NEAR_SECONDS, gestureDecoder, type ReadyFrame } from './seek-preview-decoder';
+import { EXACT_SECONDS, NEAR_SECONDS, gestureDecoder } from './seek-preview-decoder';
+import type { ReadyFrame } from './seek-preview-surface';
 import type { SeekFrames } from './seek-frames';
 
 const DWELL_MS = 180;
@@ -118,11 +119,12 @@ export function SeekPreview({ session, seconds, duration, cache, buffering }: { 
     position: 'absolute', width: `${sheet.columns * 100}%`, height: `${sheet.rows * 100}%`, maxWidth: 'none',
     left: `${-(tile % sheet.columns) * 100}%`, top: `${-Math.floor(tile % cells / sheet.columns) * 100}%`
   } : undefined;
+  const preparedTime = prepared?.exactAt === at ? at : prepared?.position;
   if (server && failedAt === at && !exact) return null;
-  return <span className={cx("seek-preview", waiting && (image || prepared) && "is-approximate")} data-frame-time={prepared ? prepared.exactAt === at ? at : prepared.position : image ? nearbyAt : undefined} style={failedAt === at && !exact ? { display: 'none' } : undefined} aria-hidden="true">
+  return <span className={cx("seek-preview", waiting && (image || prepared) && "is-approximate")} data-frame-time={preparedTime ?? (image ? nearbyAt : undefined)} style={failedAt === at && !exact ? { display: 'none' } : undefined} aria-hidden="true">
     {image && !prepared && <img src={image} alt="" style={style} />}
     {!server && <>
-      <video ref={video} muted playsInline preload="metadata" style={{ position: 'absolute', opacity: prepared?.surface === 'video' ? waiting ? 'var(--disabled-opacity)' : 1 : 0 }} />
+      <video ref={video} muted playsInline preload="metadata" style={{ position: 'absolute', opacity: prepared?.surface === 'video' ? undefined : 0 }} />
       <canvas ref={canvas} style={{ position: 'absolute', visibility: prepared?.surface === 'canvas' ? 'visible' : 'hidden' }} />
     </>}
     {((!image && !prepared) || waiting) && <Spinner size={18} />}
