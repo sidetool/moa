@@ -45,10 +45,14 @@ export function hasPreviewFragments(sessionId: string) {
   return windows.has(sessionId);
 }
 
-export function previewBufferedLevel(sessionId: string, seconds: number) {
+export function previewBufferedFragment(sessionId: string, seconds: number) {
   for (const frame of windows.get(sessionId)?.segments.values() ?? []) {
-    if (frame.start <= seconds && seconds < frame.end && frame.level >= 0) return frame.level;
+    if (frame.start <= seconds && seconds < frame.end && frame.level >= 0) return frame;
   }
+}
+
+export function previewBufferedLevel(sessionId: string, seconds: number) {
+  return previewBufferedFragment(sessionId, seconds)?.level;
 }
 
 export function retainPlaybackFragments(sessionId: string, Base: HlsConfig['loader']) {

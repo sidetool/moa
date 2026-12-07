@@ -31,10 +31,11 @@ export function parseOutboundProxy(value: unknown): string | undefined {
 }
 
 /** Keep the approved destination IP, original Host header, TLS hostname and certificate verification. */
-export function pinnedProxyAgent(proxy: string | undefined, destination: URL, address: string, signal: AbortSignal): Agent | undefined {
+export function pinnedProxyAgent(proxy: string | undefined, destination: URL, address: string, signal: AbortSignal, keepAlive = false): Agent | undefined {
   const normalized = parseOutboundProxy(proxy);
   if (!normalized) return undefined;
   const hostname = destination.hostname.replace(/^\[|\]$/g, '');
+  const agentOptions = keepAlive ? { keepAlive, maxSockets: 1, maxFreeSockets: 1 } : {};
   const tlsOptions = {
     servername: isIP(hostname) ? undefined : hostname,
     checkServerIdentity: (_name: string, certificate: import('node:tls').PeerCertificate) =>
@@ -64,9 +65,9 @@ export function pinnedProxyAgent(proxy: string | undefined, destination: URL, ad
           throw Object.assign(new Error('source_connection_failed'), { cause: error });
         }
       }
-    })();
+    })(agentOptions);
   }
-  const agent = new HttpsProxyAgent(normalized, { signal, timeout: 15000 });
+  const agent = new HttpsProxyAgent(normalized, { ...agentOptions, signal, timeout: 15000 });
   const connect = agent.connect.bind(agent);
   agent.connect = async (req, options) => {
     signal.throwIfAborted();

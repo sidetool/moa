@@ -1729,7 +1729,7 @@ function WatchPlayer({ nextPreparation, episodeId, speed, onSpeed, fullscreenHos
             {skipRanges.map(range => <i key={range.kind} className={`seek-marker seek-${range.kind}`} title={`${range.label} ${clock(range.start)}–${clock(range.end)}`} style={{ left: `${range.start / total * 100}%`, width: `${(range.end - range.start) / total * 100}%` }} />)}
           </div>
           <i className="seek-thumb" style={{ left: `${total ? (shown / total) * 100 : 0}%` }} />
-          {hover !== null && foreground && chrome && total > 0 && <span className="seek-tip" style={{ left: `clamp(84px, ${hover * 100}%, calc(100% - 84px))` }}>{session && <SeekPreview key={JSON.stringify([session.sessionId, session.url])} session={session} seconds={hover * total} duration={total} cache={seekFrames} />}<span>{skipRanges.find(range => hover * total >= range.start && hover * total < range.end)?.label} {clock(hover * total)}</span></span>}
+          {hover !== null && foreground && chrome && total > 0 && <span className="seek-tip" style={{ left: `clamp(84px, ${hover * 100}%, calc(100% - 84px))` }}>{session && <SeekPreview key={JSON.stringify([session.sessionId, session.url])} session={session} seconds={hover * total} duration={total} cache={seekFrames} buffering={waiting} />}<span>{skipRanges.find(range => hover * total >= range.start && hover * total < range.end)?.label} {clock(hover * total)}</span></span>}
         </div>}
 
         <div className="player-controls" data-remote-group>

@@ -55,7 +55,7 @@ function localFrame(video: HTMLVideoElement) {
 const PREVIEW = { width: 320, height: 180 };
 const RESUME = { width: RESUME_SCENE_WIDTH, height: RESUME_SCENE_HEIGHT };
 
-function drawStill(video: HTMLVideoElement, canvas: HTMLCanvasElement, box = PREVIEW) {
+export function drawStill(video: HTMLVideoElement, canvas: HTMLCanvasElement, box = PREVIEW) {
   const scale = Math.min(box.width / video.videoWidth, box.height / video.videoHeight, 1);
   const width = Math.max(1, Math.round(video.videoWidth * scale)), height = Math.max(1, Math.round(video.videoHeight * scale));
   if (canvas.width !== width) canvas.width = width;
