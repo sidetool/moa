@@ -9,10 +9,10 @@ test('only replays the current VOD generation, signed variant and discontinuity'
   }
   const master = recordPreviewMaster('one', Network);
   const details = { live: false, fragments: [{ start: 0, end: 30, cc: 0 }], url: '/media?v=1', m3u8: '#EXTM3U' };
-  const main = { url: '/master?v=1', latestLevelDetails: details, levels: [{ uri: details.url, pathwayId: '.', details }] };
+  const main = { url: 'https://fixture.invalid/master?v=1', latestLevelDetails: details, levels: [{ uri: details.url, pathwayId: '.', details }] };
   const read = (Loader, ctx) => new Promise(resolve => new Loader().load(ctx, {}, { onSuccess: (r, _s, _c, network) => resolve(network === null ? r.data : 'miss') }));
   master.bind(main);
-  const root = { type: 'manifest', url: main.url };
+  const root = { type: 'manifest', url: '/master?v=1' };
   const level = { type: 'level', url: details.url };
   try {
     await read(master.pLoader, root);

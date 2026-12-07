@@ -1,9 +1,29 @@
 import type Hls from 'hls.js';
 import type { HlsConfig, LevelDetails, LoaderCallbacks, LoaderConfiguration, LoaderContext, PlaylistLoaderContext } from 'hls.js';
 
-type Manifest = { request: string; url: string; text: string };
+type Manifest = { source: string; request: string; url: string; text: string };
 type Playback = { main: Hls; master: Manifest };
 const sessions = new Map<string, () => Playback | undefined>();
+
+type NativePlayback = { media: HTMLVideoElement; observedImage?: string | null };
+const nativeSessions = new Map<string, NativePlayback>();
+export function bindNativePreview(sessionId: string, media: HTMLVideoElement) {
+  const playback = { media };
+  nativeSessions.set(sessionId, playback);
+  return () => { if (nativeSessions.get(sessionId) === playback) nativeSessions.delete(sessionId); };
+}
+export function previewNative(sessionId: string) { return nativeSessions.get(sessionId); }
+
+export function atTime<T extends { start: number; end: number }>(entries: T[], seconds: number) {
+  let lo = 0, hi = entries.length;
+  while (lo < hi) {
+    const mid = Math.floor((lo + hi) / 2);
+    const entry = entries[mid];
+    if (seconds < entry.start) hi = mid;
+    else if (seconds >= entry.end) lo = mid + 1;
+    else return entry;
+  }
+}
 
 export function completeVod(details?: LevelDetails | null): details is LevelDetails {
   return !!details && !details.live && !details.playlistParsingError && !details.skippedSegments &&
@@ -14,7 +34,7 @@ export function completeVod(details?: LevelDetails | null): details is LevelDeta
 export function recordPreviewMaster(sessionId: string, Base: HlsConfig['loader']) {
   let master: Manifest | undefined;
   let main: Hls | undefined;
-  const current = () => main && master && main.url === master.request && completeVod(main.latestLevelDetails)
+  const current = () => main && master && main.url === master.source && completeVod(main.latestLevelDetails)
     ? { main, master } : undefined;
   return {
     pLoader: class extends Base {
@@ -23,8 +43,8 @@ export function recordPreviewMaster(sessionId: string, Base: HlsConfig['loader']
         if (context.type !== 'manifest') return super.load(context, config, callbacks);
         master = undefined;
         super.load(context, config, { ...callbacks, onSuccess(response, stats, ctx, network) {
-          if (typeof response.data === 'string' && response.data.length <= 512 * 1024) {
-            master = { request: context.url, url: response.url || context.url, text: response.data };
+          if (main?.url && typeof response.data === 'string' && response.data.length <= 512 * 1024) {
+            master = { source: main.url, request: context.url, url: response.url || context.url, text: response.data };
           }
           callbacks.onSuccess(response, stats, ctx, network);
         } });
@@ -56,8 +76,8 @@ export function previewPlaylistLoader(sessionId: string, Base: HlsConfig['loader
     const current = main.latestLevelDetails!;
     // Across discontinuities, compare sequence domains at the requested playback time.
     if (current !== details) {
-      const cc = current.fragments.find(f => f.start <= target && target < f.end)?.cc;
-      if (cc === undefined || cc !== details.fragments.find(f => f.start <= target && target < f.end)?.cc) return;
+      const cc = atTime(current.fragments, target)?.cc;
+      if (cc === undefined || cc !== atTime(details.fragments, target)?.cc) return;
     }
     return { url: details.url, data: details.m3u8 };
   }

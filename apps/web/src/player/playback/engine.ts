@@ -1,4 +1,4 @@
-import { recordPreviewMaster } from './preview-playlists';
+import { bindNativePreview, recordPreviewMaster } from './preview-playlists';
 import { retainPlaybackFragments } from './preview-fragments';
 import type Hls from "hls.js";
 import type { ClientCapabilities, PlaybackSession, SubtitleTrack } from "@moa/shared";
@@ -61,6 +61,10 @@ export async function attach(video: HTMLVideoElement, session: PlaybackSession, 
   if (!HlsClass || (!HlsClass.isSupported() && video.canPlayType("application/vnd.apple.mpegurl"))) {
     video.addEventListener("error",nativeError);
     video.src = start > 0 ? `${session.url}#t=${start}` : session.url;
+    if (isHls && !session.live && session.mode === 'direct' && session.url.startsWith('/api/playback/' + encodeURIComponent(session.sessionId) + '/remote/')) {
+      const release = bindNativePreview(session.sessionId, video);
+      return { ...noop, destroy() { release(); noop.destroy(); } };
+    }
     return noop;
   }
 

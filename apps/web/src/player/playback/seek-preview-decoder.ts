@@ -19,7 +19,7 @@ export function movingPosition(at: number, fragment?: { start: number; end: numb
 
 /** One auxiliary media pipeline for this interaction. Only the most recent goal is queued. */
 export function gestureDecoder(video: HTMLVideoElement, canvas: HTMLCanvasElement, session: PlaybackSession, cache: SeekFrames,
-  show: (ready?: ReadyFrame) => void, failed: (position: number) => void) {
+  show: (ready?: ReadyFrame) => void, failed: (position: number) => void, hasSourceFrame?: (position: number) => boolean) {
   let hls: Hls | undefined;
   let attached = false;
   let disposed = false;
@@ -160,7 +160,7 @@ export function gestureDecoder(video: HTMLVideoElement, canvas: HTMLCanvasElemen
     const { at, settled } = latest;
     // Progressive MP4 seeks can each open a remote Range. While moving, use only
     // existing frames; after a dwell seek straight to the fractional target.
-    if (isMp4 && !settled) return;
+    if (!settled && (isMp4 || hasSourceFrame?.(at))) return;
     const cached = cache.nearest(at, settled ? 0 : NEAR_SECONDS, settled);
     warming = false;
     let position = at;
