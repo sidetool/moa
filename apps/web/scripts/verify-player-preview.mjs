@@ -26,7 +26,10 @@ execFileSync('ffmpeg', ['-v', 'error', '-ss', '20', '-i', source, '-frames:v', '
 const bytes = seekOnly ? await readFile(source) : clips.get('short-600.mp4');
 const jpeg = await readFile(join(fixture, 'preview.jpg'));
 process.env.VITE_MOCK = '0';
-const web = process.env.MOA_VERIFY_URL ? null : await createServer({ root: fileURLToPath(new URL('..', import.meta.url)), logLevel: 'error', server: { port: 0, open: false, hmr: false } });
+const web = process.env.MOA_VERIFY_URL ? null : await createServer({ root: fileURLToPath(new URL('..', import.meta.url)), logLevel: 'error', server: { host: '127.0.0.1', port: 0, open: false, hmr: false }, plugins: [{ name: 'isolated-preview-api', configureServer(server) {
+  // Playwright stops intercepting keepalive progress saves during teardown.
+  server.middlewares.use('/api', (req, res) => { res.statusCode = req.url === '/progress' ? 204 : 503; res.end(); });
+} }] });
 await web?.listen();
 const base = process.env.MOA_VERIFY_URL || web.resolvedUrls.local[0];
 const browser = await chromium.launch({ executablePath: process.env.MOA_BROWSER_EXECUTABLE, args: ['--autoplay-policy=no-user-gesture-required'] });
@@ -199,6 +202,32 @@ try {
       await page.mouse.move(4, 4);
     }
     if (mode === 'direct' && width === 1280) {
+      // Hold a completed JPEG callback. Both exact frames must still be shown while it is pending.
+      await page.evaluate(() => {
+        const encode = HTMLCanvasElement.prototype.toBlob;
+        HTMLCanvasElement.prototype.toBlob = function(callback, ...options) {
+          HTMLCanvasElement.prototype.toBlob = encode;
+          encode.call(this, blob => { window.releasePreviewJpeg = () => callback(blob); }, ...options);
+        };
+      });
+      const frozenAtPointer = () => page.waitForFunction(at => {
+        const canvas = document.querySelector('.seek-preview canvas');
+        return canvas && getComputedStyle(canvas).visibility === 'visible'
+          && Math.abs(Number(canvas.parentElement.dataset.frameTime) - at) <= .001 && !canvas.parentElement.querySelector('.spinner');
+      }, requested);
+      await move(.6);
+      await frozenAtPointer();
+      await page.waitForFunction(() => window.releasePreviewJpeg);
+      await move(.625);
+      await frozenAtPointer();
+      await page.evaluate(() => { window.releasePreviewJpeg(); delete window.releasePreviewJpeg; });
+      await resultAtPointer();
+      // The main video's waiting event retires the auxiliary media, even with the pointer held.
+      await page.locator('.player-video').dispatchEvent('waiting');
+      await page.waitForFunction(() => !document.querySelector('.seek-preview video')?.getAttribute('src'));
+      await move(.66);
+      await page.locator('.player-video').dispatchEvent('canplay');
+      await resultAtPointer();
       // Simulate a device that allows video display but refuses canvas readback.
       await page.evaluate(() => {
         window.previewOriginalEncode = HTMLCanvasElement.prototype.toBlob;
@@ -207,7 +236,7 @@ try {
       await move(.84);
       await page.waitForFunction(at => {
         const preview = document.querySelector('.seek-preview video');
-        return preview?.paused && !preview.seeking && preview.readyState >= 2 && Math.abs(preview.currentTime - at) < .001 && getComputedStyle(preview).opacity === '1';
+        return preview?.paused && !preview.seeking && preview.readyState >= 2 && Math.abs(preview.currentTime - at) < .001 && getComputedStyle(preview).visibility === 'visible' && getComputedStyle(preview).opacity === '1';
       }, requested);
       assert.equal(await page.locator('.player-video').evaluate(video => video.currentTime), before);
       await page.mouse.move(4, 4);
