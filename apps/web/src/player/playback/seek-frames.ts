@@ -6,7 +6,7 @@ const WATCH_INTERVAL = 8;
 const FRAME_LIMIT = 160;
 const SHEET_LIMIT = 4;
 
-// Both lists belong to one playback source. Only server JPEGs allocate object URLs.
+// Both lists belong to one playback source. Release owned JPEG URLs on eviction or source change.
 function release(image: string) {
   if (image.startsWith('blob:')) URL.revokeObjectURL(image);
 }

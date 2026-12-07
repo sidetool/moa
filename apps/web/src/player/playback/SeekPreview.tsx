@@ -37,6 +37,7 @@ async function jpeg(url: string, signal: AbortSignal, limit: number) {
 
 export function SeekPreview({ session, seconds, duration, cache, buffering }: { session: PlaybackSession; seconds: number; duration: number; cache: SeekFrames; buffering: boolean }) {
   const video = useRef<HTMLVideoElement>(null);
+  const canvas = useRef<HTMLCanvasElement>(null);
   const at = Math.max(0, Math.min(seconds, duration - EXACT_SECONDS));
   const [ready, setReady] = useState<ReadyFrame>();
   const decoder = useRef<ReturnType<typeof gestureDecoder> | null>(null);
@@ -57,8 +58,8 @@ export function SeekPreview({ session, seconds, duration, cache, buffering }: { 
   useLayoutEffect(() => {
     setReady(undefined);
     setFailedAt(undefined);
-    if (server || yieldDecoder || !video.current) return;
-    const gesture = gestureDecoder(video.current, session, cache, setReady, setFailedAt);
+    if (server || yieldDecoder || !video.current || !canvas.current) return;
+    const gesture = gestureDecoder(video.current, canvas.current, session, cache, setReady, setFailedAt);
     decoder.current = gesture;
     return () => { gesture.dispose(); decoder.current = null; };
   }, [server, yieldDecoder, session, cache]);
@@ -105,11 +106,11 @@ export function SeekPreview({ session, seconds, duration, cache, buffering }: { 
 
   const sheetDistance = sheet && sheetImage ? at - tile * sheet.interval : Infinity;
   const showSheet = sheet && sheetImage && (!frame || sheetDistance < Math.abs(frame.position - at)) && !exact;
-  const nativeReady = !exact && ready !== undefined && (ready.exactAt === at || Math.abs(ready.position - at) <= NEAR_SECONDS)
-    && (!frame || Math.abs(ready.position - at) <= Math.abs(frame.position - at));
+  const prepared = !exact && ready && (ready.exactAt === at ||
+    (Math.abs(ready.position - at) <= NEAR_SECONDS && (!frame || Math.abs(ready.position - at) < Math.abs(frame.position - at)))) ? ready : undefined;
   // Moving shows the nearby picture as is. Once the pointer rests, it only stands in, dimmed with a
   // spinner, until the exact frame replaces it; a distant one is dropped rather than shown as this time.
-  const waiting = settledAt === at && !exact && !(nativeReady && ready.exactAt === at);
+  const waiting = settledAt === at && !exact && prepared?.exactAt !== at;
   const nearbyAt = exact ? at : showSheet ? tile * sheet.interval : frame?.position;
   const nearby = nearbyAt !== undefined && Math.abs(nearbyAt - at) <= (sheet ? sheet.interval : NEAR_SECONDS);
   const image = waiting && !nearby ? undefined : showSheet ? sheetImage : frame?.image;
@@ -118,9 +119,12 @@ export function SeekPreview({ session, seconds, duration, cache, buffering }: { 
     left: `${-(tile % sheet.columns) * 100}%`, top: `${-Math.floor(tile % cells / sheet.columns) * 100}%`
   } : undefined;
   if (server && failedAt === at && !exact) return null;
-  return <span className={cx("seek-preview", waiting && (image || nativeReady) && "is-approximate")} data-frame-time={nativeReady ? ready.exactAt === at ? at : ready.position : image ? nearbyAt : undefined} style={failedAt === at && !exact ? { display: 'none' } : undefined} aria-hidden="true">
-    {image && !nativeReady && <img src={image} alt="" style={style} />}
-    {!server && <video ref={video} muted playsInline preload="metadata" style={{ position: 'absolute', opacity: nativeReady ? waiting ? 'var(--disabled-opacity)' : 1 : 0 }} />}
-    {((!image && !nativeReady) || waiting) && <Spinner size={18} />}
+  return <span className={cx("seek-preview", waiting && (image || prepared) && "is-approximate")} data-frame-time={prepared ? prepared.exactAt === at ? at : prepared.position : image ? nearbyAt : undefined} style={failedAt === at && !exact ? { display: 'none' } : undefined} aria-hidden="true">
+    {image && !prepared && <img src={image} alt="" style={style} />}
+    {!server && <>
+      <video ref={video} muted playsInline preload="metadata" style={{ position: 'absolute', opacity: prepared?.surface === 'video' ? waiting ? 'var(--disabled-opacity)' : 1 : 0 }} />
+      <canvas ref={canvas} style={{ position: 'absolute', visibility: prepared?.surface === 'canvas' ? 'visible' : 'hidden' }} />
+    </>}
+    {((!image && !prepared) || waiting) && <Spinner size={18} />}
   </span>;
 }

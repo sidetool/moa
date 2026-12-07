@@ -1,14 +1,14 @@
 import type { PlaybackSession } from '@moa/shared';
 import type Hls from 'hls.js';
 import { hasPreviewFragments, previewBufferedFragment, previewBufferedLevel, previewFragmentOptions } from './preview-fragments';
-import { captureVideoStill } from './resume-scene';
+import { drawStill } from './resume-scene';
 import type { SeekFrames } from './seek-frames';
 
 export const NEAR_SECONDS = 8;
 export const EXACT_SECONDS = .001;
 const GRID = 4;
 type Goal = { at: number; settled: boolean };
-export type ReadyFrame = { position: number; exactAt?: number };
+export type ReadyFrame = { position: number; exactAt?: number; surface: 'canvas' | 'video' };
 
 // Moving targets in one short segment share a representative frame. Long segments and
 // progressive files use a small grid so the representative stays inside the nearby window.
@@ -18,7 +18,7 @@ export function movingPosition(at: number, fragment?: { start: number; end: numb
 }
 
 /** One auxiliary media pipeline for this interaction. Only the most recent goal is queued. */
-export function gestureDecoder(video: HTMLVideoElement, session: PlaybackSession, cache: SeekFrames,
+export function gestureDecoder(video: HTMLVideoElement, canvas: HTMLCanvasElement, session: PlaybackSession, cache: SeekFrames,
   show: (ready?: ReadyFrame) => void, failed: (position: number) => void) {
   let hls: Hls | undefined;
   let attached = false;
@@ -32,6 +32,13 @@ export function gestureDecoder(video: HTMLVideoElement, session: PlaybackSession
   let ready: ReadyFrame | undefined;
   let kick = 0, timeout = 0, presentationWait = 0;
   let callback: number | undefined;
+  let encodePaint = 0;
+  let encoding = false;
+  let readable = true;
+  let frozen = false;
+  let warming = false;
+  let warmedFor: number | undefined;
+  let pendingUrl: string | undefined;
   const view = video.ownerDocument.defaultView ?? window;
   const isHls = session.mime === 'application/vnd.apple.mpegurl' || /\.m3u8(?:\?|$)/i.test(session.url);
 
@@ -53,8 +60,51 @@ export function gestureDecoder(video: HTMLVideoElement, session: PlaybackSession
     if (disposed || active === undefined) return;
     const attempted = active;
     detach();
-    if (latest?.settled && latest.at === attempted) failed(attempted);
+    if (!warming && latest?.settled && latest.at === attempted) failed(attempted);
     schedule();
+  }
+  function present(position: number, exactAt?: number) {
+    frozen = false;
+    try {
+      frozen = !video.mediaKeys && video.videoWidth > 0 && video.videoHeight > 0 && drawStill(video, canvas);
+    } catch { /* Protected surfaces may only be displayed by the native video. */ }
+    ready = { position, exactAt, surface: frozen && readable ? 'canvas' : 'video' };
+    show(ready);
+    if (!frozen || !readable) return;
+    encoding = true;
+    // Keep the paused surface visible and its pixels fixed while the browser encodes a cache copy.
+    encodePaint = view.requestAnimationFrame(() => {
+      const finish = () => { encoding = false; schedule(); };
+      const nativeFallback = () => {
+        readable = false;
+        ready = { position, exactAt, surface: 'video' };
+        show(ready);
+      };
+      try {
+        canvas.toBlob(async blob => {
+          if (disposed) return;
+          if (blob?.type === 'image/jpeg' && blob.size && blob.size <= 32 * 1024) {
+            const url = URL.createObjectURL(blob);
+            pendingUrl = url;
+            try {
+              const image = new Image();
+              image.src = url;
+              await image.decode();
+              if (disposed) return;
+              pendingUrl = undefined;
+              cache.add({ image: url, position }, exactAt !== undefined, exactAt);
+            } catch { /* Keep displaying the prepared surface if this JPEG cannot be decoded. */ }
+            finally {
+              if (pendingUrl === url) { URL.revokeObjectURL(url); pendingUrl = undefined; }
+            }
+          } else if (!blob) nativeFallback();
+          finish();
+        }, 'image/jpeg', .65);
+      } catch {
+        nativeFallback();
+        finish();
+      }
+    });
   }
   function complete(mediaTime?: number) {
     if (active === undefined || video.seeking || video.readyState < 2 || Math.abs(video.currentTime - landed) > EXACT_SECONDS) return;
@@ -65,12 +115,7 @@ export function gestureDecoder(video: HTMLVideoElement, session: PlaybackSession
     // Without presentation timestamps only publish a verified seek for the current target.
     if (latest && (exact || ((mediaTime !== undefined || latest.at === requested) && Math.abs((mediaTime ?? video.currentTime) - latest.at) <= NEAR_SECONDS))) {
       const position = mediaTime ?? video.currentTime;
-      const frame = captureVideoStill(video, position);
-      if (frame) cache.add(frame, Boolean(exact), target);
-      else {
-        ready = { position, exactAt: exact ? target : undefined };
-        show(ready);
-      }
+      present(position, exact ? target : undefined);
     }
     schedule();
   }
@@ -120,28 +165,46 @@ export function gestureDecoder(video: HTMLVideoElement, session: PlaybackSession
   }
   function pump() {
     kick = 0;
-    if (disposed || !latest || active !== undefined) return;
+    if (disposed || !latest || active !== undefined || encoding) return;
     const { at, settled } = latest;
-    if (cache.nearest(at, settled ? 0 : NEAR_SECONDS, settled) ||
-        (ready && (settled ? ready.exactAt === at : Math.abs(ready.position - at) <= NEAR_SECONDS))) return;
-    const details = hls?.latestLevelDetails;
-    const fragment = isHls ? details?.fragments.find(f => f.start <= at && at < f.end) ?? previewBufferedFragment(session.sessionId, at) : undefined;
-    const position = settled ? at : movingPosition(at, fragment);
-    if (position === lastAttempt && settled === lastExact) return;
-    lastAttempt = position;
-    lastExact = settled;
-    if (ready) { ready = undefined; show(); }
+    const cached = cache.nearest(at, settled ? 0 : NEAR_SECONDS, settled);
+    warming = false;
+    let position = at;
+    if (cached) {
+      // One adjacent grid point from bytes already in the auxiliary MSE buffer. Keep
+      // HLS segment loading paused; a native MP4 seek could issue another Range request.
+      if (!settled || !hls || !readable || warmedFor === at) return;
+      warmedFor = at;
+      position = (Math.floor(at / GRID) + 1) * GRID;
+      if (cache.nearest(position, .25) || !Array.from({ length: video.buffered.length }, (_, i) =>
+        video.buffered.start(i) <= position && position + .25 < video.buffered.end(i)).some(Boolean)) return;
+      warming = true;
+    } else {
+      if (ready && (settled ? ready.exactAt === at : Math.abs(ready.position - at) <= NEAR_SECONDS)) return;
+      if (!settled) {
+        const fragment = isHls ? hls?.latestLevelDetails?.fragments.find(f => f.start <= at && at < f.end)
+          ?? previewBufferedFragment(session.sessionId, at) : undefined;
+        position = movingPosition(at, fragment);
+      }
+      if (position === lastAttempt && settled === lastExact) return;
+      lastAttempt = position;
+      lastExact = settled;
+    }
+    if (ready?.surface === 'video') {
+      ready = frozen ? { ...ready, surface: 'canvas' } : undefined;
+      show(ready);
+    }
     active = position;
     requested = at;
     landed = position;
     presentationWait = 0;
-    timeout = view.setTimeout(fail, 10_000);
+    timeout = view.setTimeout(fail, warming ? 350 : 10_000);
     if (!attached) { void attach(position).catch(fail); return; }
-    hls?.resumeBuffering();
+    if (!warming) hls?.resumeBuffering();
     seek();
   }
   function schedule() {
-    if (!disposed && !kick && active === undefined) kick = view.setTimeout(pump, 32);
+    if (!disposed && !kick && !encoding && active === undefined) kick = view.setTimeout(pump, 32);
   }
   video.addEventListener('loadedmetadata', seek);
   video.addEventListener('loadeddata', loaded);
@@ -152,6 +215,8 @@ export function gestureDecoder(video: HTMLVideoElement, session: PlaybackSession
     dispose() {
       disposed = true;
       view.clearTimeout(kick);
+      view.cancelAnimationFrame(encodePaint);
+      if (pendingUrl) { URL.revokeObjectURL(pendingUrl); pendingUrl = undefined; }
       video.removeEventListener('loadedmetadata', seek);
       video.removeEventListener('loadeddata', loaded);
       video.removeEventListener('seeked', loaded);

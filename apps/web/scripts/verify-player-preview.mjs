@@ -10,7 +10,8 @@ import { verificationPath } from './verification-path.mjs';
 
 const { chromium } = createRequire(import.meta.url)(process.env.MOA_PLAYWRIGHT_PATH || 'playwright-core');
 const source = process.env.MOA_TEST_VIDEO;
-const seekOnly = process.argv.includes('--seek-only');
+const checksOnly = process.argv.includes('--checks-only');
+const seekOnly = checksOnly || process.argv.includes('--seek-only');
 assert.ok(source, 'MOA_TEST_VIDEO must point to a local video at least 600 seconds long');
 const fixture = await mkdtemp(join(tmpdir(), 'moa-preview-'));
 execFileSync('ffmpeg', ['-v', 'error', '-i', source, '-t', '60', '-an', '-c:v', 'copy', '-hls_time', '4', '-hls_playlist_type', 'vod', join(fixture, 'video.m3u8')]);
@@ -107,7 +108,7 @@ try {
       const image = document.querySelector('.seek-preview img');
       return image?.naturalWidth > 0 && Math.abs(Number(image.parentElement.dataset.frameTime) - at) <= .001;
     }, requested);
-    const previewStarted = performance.now();
+    const previewStarted = checksOnly ? undefined : performance.now();
     if (mode !== 'remux') {
       const requestsBefore = videoRequests;
       await move(before / mediaDuration);
@@ -139,16 +140,18 @@ try {
       assert.equal(await page.locator('video').count(), 1);
     } else {
       if (mode === 'hls') assert.equal(segmentRequests, segmentsBefore, 'the precise HLS preview reuses media segments received by the main player');
+      const decoderSource = await page.locator('.seek-preview video').evaluate(video => video.currentSrc);
       await move(.707);
       await resultAtPointer();
+      assert.equal(await page.locator('.seek-preview video').evaluate(video => video.currentSrc), decoderSource);
     }
-    const previewMs = Math.round(performance.now() - previewStarted);
+    const previewMs = previewStarted === undefined ? undefined : Math.round(performance.now() - previewStarted);
     const selectedAt = requested;
     const selectedImage = await page.locator('.seek-preview img').getAttribute('src');
     assert.equal(await page.locator('.player-video').evaluate(video => video.currentTime), before);
     const tip = await page.locator('.seek-tip').boundingBox();
     assert.ok(tip.x >= 0 && tip.x + tip.width <= width);
-    await page.screenshot({ path: verificationPath(`verification-player-preview-${mode}-${width}.png`) });
+    if (!checksOnly) await page.screenshot({ path: verificationPath(`verification-player-preview-${mode}-${width}.png`) });
     await page.mouse.move(4, 4);
     assert.equal(await page.locator('.seek-preview').count(), 0);
     assert.equal(await page.locator('video').count(), 1);
@@ -159,8 +162,9 @@ try {
     assert.equal(previews.length + sheets.length + videoRequests, requestsBeforeReturn);
     await move(.88);
     await page.mouse.move(4, 4);
+    const requestsAtExit = previews.length + sheets.length + videoRequests;
     await page.waitForTimeout(225);
-    assert.equal(previews.length + sheets.length + videoRequests, requestsBeforeReturn, 'leaving cancels queued work');
+    assert.equal(previews.length + sheets.length + videoRequests, requestsAtExit, 'leaving cancels queued work');
     if (mode !== 'remux') {
       // Independently seek the paused main player AFTER checking that previews never moved it.
       const matches = await page.locator('.player-video').evaluate(async (video, { at, image, previous }) => {
@@ -176,7 +180,9 @@ try {
         canvas.width = displayed.naturalWidth;
         canvas.height = displayed.naturalHeight;
         canvas.getContext('2d').drawImage(video, 0, 0, canvas.width, canvas.height);
-        const same = canvas.toDataURL('image/jpeg', .65) === image;
+        const expected = new Uint8Array(await (await fetch(canvas.toDataURL('image/jpeg', .65))).arrayBuffer());
+        const actual = new Uint8Array(await (await fetch(image)).arrayBuffer());
+        const same = expected.length === actual.length && expected.every((v, i) => v === actual[i]);
         await seekTo(previous);
         return same;
       }, { at: selectedAt, image: selectedImage, previous: before });
@@ -195,8 +201,8 @@ try {
     if (mode === 'direct' && width === 1280) {
       // Simulate a device that allows video display but refuses canvas readback.
       await page.evaluate(() => {
-        window.previewOriginalEncode = HTMLCanvasElement.prototype.toDataURL;
-        HTMLCanvasElement.prototype.toDataURL = () => { throw new DOMException('protected', 'SecurityError'); };
+        window.previewOriginalEncode = HTMLCanvasElement.prototype.toBlob;
+        HTMLCanvasElement.prototype.toBlob = () => { throw new DOMException('protected', 'SecurityError'); };
       });
       await move(.84);
       await page.waitForFunction(at => {
@@ -207,7 +213,7 @@ try {
       await page.mouse.move(4, 4);
       assert.equal(await page.locator('video').count(), 1);
       await page.evaluate(() => {
-        HTMLCanvasElement.prototype.toDataURL = window.previewOriginalEncode;
+        HTMLCanvasElement.prototype.toBlob = window.previewOriginalEncode;
         delete window.previewOriginalEncode;
       });
     }

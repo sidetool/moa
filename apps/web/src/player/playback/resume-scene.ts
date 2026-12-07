@@ -51,7 +51,7 @@ function localFrame(video: HTMLVideoElement) {
     && !(video as HTMLVideoElement & { webkitCurrentPlaybackTargetIsWireless?: boolean }).webkitCurrentPlaybackTargetIsWireless;
 }
 
-function drawStill(video: HTMLVideoElement, canvas: HTMLCanvasElement) {
+export function drawStill(video: HTMLVideoElement, canvas: HTMLCanvasElement) {
   const scale = Math.min(320 / video.videoWidth, 180 / video.videoHeight, 1);
   const width = Math.max(1, Math.round(video.videoWidth * scale)), height = Math.max(1, Math.round(video.videoHeight * scale));
   if (canvas.width !== width) canvas.width = width;
