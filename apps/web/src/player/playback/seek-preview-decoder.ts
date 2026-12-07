@@ -38,6 +38,7 @@ export function gestureDecoder(video: HTMLVideoElement, canvas: HTMLCanvasElemen
   let warmedFor: number | undefined;
   const view = video.ownerDocument.defaultView ?? window;
   const isHls = session.mime === 'application/vnd.apple.mpegurl' || /\.m3u8(?:\?|$)/i.test(session.url);
+  const isMp4 = !isHls && (/^video\/mp4\b/i.test(session.mime ?? '') || /\.mp4(?:[?#]|$)/i.test(session.url));
 
   function clearJob() {
     generation++;
@@ -77,8 +78,9 @@ export function gestureDecoder(video: HTMLVideoElement, canvas: HTMLCanvasElemen
   }
   function loaded() {
     if (active === undefined || !seekComplete || video.seeking || video.readyState < 2 || Math.abs(video.currentTime - landed) > EXACT_SECONDS) return;
-    // Some paused/native decoders do not submit another frame when seeking within the same sample.
-    if (presentedTime !== undefined || callback === undefined) complete(presentedTime);
+    // A settled MP4 target is verified by seeked and currentTime. A stale target
+    // still needs a presentation timestamp to qualify as a nearby frame.
+    if (presentedTime !== undefined || callback === undefined || (isMp4 && latest?.settled && latest.at === active)) complete(presentedTime);
     else if (!presentationWait) presentationWait = view.setTimeout(() => complete(), 100);
   }
   function seeked() {
@@ -87,6 +89,14 @@ export function gestureDecoder(video: HTMLVideoElement, canvas: HTMLCanvasElemen
   }
   function seek() {
     if (active === undefined || !Number.isFinite(video.duration)) return;
+    // Metadata can arrive after the pointer moved. Keep the attached file, but
+    // avoid opening a Range for the abandoned target.
+    if (isMp4 && (!latest?.settled || latest.at !== active)) {
+      clearJob();
+      lastAttempt = undefined;
+      schedule();
+      return;
+    }
     if (active > video.duration + EXACT_SECONDS) { fail(); return; }
     const version = ++generation;
     seekComplete = false;
@@ -141,6 +151,9 @@ export function gestureDecoder(video: HTMLVideoElement, canvas: HTMLCanvasElemen
     kick = 0;
     if (disposed || !latest || active !== undefined) return;
     const { at, settled } = latest;
+    // Progressive MP4 seeks can each open a remote Range. While moving, use only
+    // existing frames; after a dwell seek straight to the fractional target.
+    if (isMp4 && !settled) return;
     const cached = cache.nearest(at, settled ? 0 : NEAR_SECONDS, settled);
     warming = false;
     let position = at;
@@ -179,13 +192,15 @@ export function gestureDecoder(video: HTMLVideoElement, canvas: HTMLCanvasElemen
     if (hls && !warming && active !== undefined && !alreadyBuffered(position)) hls.resumeBuffering();
   }
   function schedule() {
-    if (!disposed && !kick && active === undefined) kick = view.setTimeout(pump, 32);
+    if (disposed || kick || active !== undefined || (isMp4 && !latest?.settled)) return;
+    kick = view.setTimeout(pump, isMp4 ? 0 : 32);
   }
   video.addEventListener('loadedmetadata', seek);
   video.addEventListener('loadeddata', loaded);
   video.addEventListener('seeked', seeked);
   video.addEventListener('error', fail);
   return {
+    isMp4,
     update(at: number, settled: boolean) {
       if (latest?.at !== at && !attached) lastAttempt = undefined;
       latest = { at, settled };
