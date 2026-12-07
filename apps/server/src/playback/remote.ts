@@ -1,3 +1,4 @@
+import { StreamPool } from '../sources/extensions/stream-pool.js';
 import { PlaybackPreparations } from './preparations.js';
 import type { ExtractedVideos } from '../sources/apk-bridge.js';
 import { parseInlineHls } from './inline-hls.js';
@@ -18,7 +19,7 @@ import { ApiFailure } from '../util.js';
 
 const token = () => randomBytes(24).toString('base64url');
 interface Asset { url: string; headers: Record<string,string>; subtitle?: 'ass' | 'vtt'; playlist?: string; subtitleText?: string; binary?: Buffer }
-interface RemoteSession { leaseLost?: boolean; renewAt?: number; renewing?: boolean; renewFailures?: number; apkLease?: string; proxy?: string; profile: string; touched: number; assets: Map<string,Asset>; reverse: Map<string,string>; abort: AbortController; response: PlaybackSession }
+interface RemoteSession { pool?: StreamPool; leaseLost?: boolean; renewAt?: number; renewing?: boolean; renewFailures?: number; apkLease?: string; proxy?: string; profile: string; touched: number; assets: Map<string,Asset>; reverse: Map<string,string>; abort: AbortController; response: PlaybackSession }
 /** Parse cue boundaries even when an extension removes blank lines while decrypting SRT. */
 function subtitleVtt(text: string) {
   const body=text.replace(/^\uFEFF/,'').replace(/\r\n?/g,'\n').trimStart();
@@ -68,7 +69,7 @@ export class RemotePlayback {
     if(s.leaseLost)throw new ApiFailure(409,'playback-restart-required');
   }
   get(id: string, profile?: string) { const s = this.sessions.get(id); if (!s) throw new ApiFailure(404, 'session-expired'); if (profile && profile !== s.profile) throw new ApiFailure(403, 'session-forbidden'); s.touched = this.clock(); return s; }
-  remove(id: string) { const s = this.sessions.get(id); s?.abort.abort(); this.sessions.delete(id); return this.sources.apk?.release(s?.apkLease); }
+  remove(id: string) { const s = this.sessions.get(id); s?.abort.abort(); s?.pool?.close(); this.sessions.delete(id); return this.sources.apk?.release(s?.apkLease); }
   close() { this.preparations.close(); clearInterval(this.timer); for (const id of this.sessions.keys()) this.remove(id); }
   private asset(id: string, s: RemoteSession, asset: Asset) {
     const u = new URL(asset.url);
@@ -188,7 +189,7 @@ export class RemotePlayback {
     const close = () => { if (!reply.raw.writableEnded) abort.abort(); };
     reply.raw.once('close',close);
     let upstream: Awaited<ReturnType<typeof publicStream>>;
-    try { upstream = new URL(asset.url).origin === APK_RELAY ? await this.sources.apk.stream(asset.url,s.apkLease,req.headers.range,signal) : await this.transport(asset.url, { ...asset.headers, ...(req.headers.range ? { Range: req.headers.range } : {}) },signal,s.proxy); }
+    try { upstream = new URL(asset.url).origin === APK_RELAY ? await this.sources.apk.stream(asset.url,s.apkLease,req.headers.range,signal) : await this.transport(asset.url, { ...asset.headers, ...(req.headers.range ? { Range: req.headers.range } : {}) },signal,s.proxy,s.pool ??= new StreamPool()); }
     catch { reply.raw.off('close',close); throw new ApiFailure(502,'stream-unavailable'); }
     const { response, url } = upstream, status = response.statusCode || 502;
     if (![200,206].includes(status)) { response.destroy(); reply.raw.off('close',close); return reply.code(status === 416 ? 416 : 502).send({ error: 'stream-unavailable' }); }
