@@ -90,8 +90,12 @@ function useSession(episodeId: string, startOverride: number | null, initialLoca
   useEffect(() => {
     let cancelled = false;
     let created: PlaybackSession | null = null;
-    const previousSessionId = switchFrom.current;
+    let previousSessionId = switchFrom.current;
     switchFrom.current = undefined;
+    const releasePrevious = () => {
+      if (previousSessionId) void retirePlayback(previousSessionId);
+      previousSessionId = undefined;
+    };
     setError(null);
     preparePlayback(async () => {
       if (cancelled) return;
@@ -111,11 +115,10 @@ function useSession(episodeId: string, startOverride: number | null, initialLoca
         rememberPlaybackFormat(result);
         setSession({ ...result, ...viewing.current, resumeFromHistory });
       }
-    }).catch(e => { if (!cancelled) setError(e instanceof ApiError && e.code === "permission-denied" ? "영상 보기 권한이 없어요. 관리자에게 문의해 주세요." : e instanceof ApiError && e.code === "kids-restricted" ? KIDS_RESTRICTED : e instanceof ApiError && e.code === "apk_playback_capacity" ? "다른 기기에서 재생 중입니다. 재생이 끝난 뒤 다시 시도해 주세요." : e instanceof ApiError && e.code === "no-streams" ? "소스에서 재생할 영상을 찾지 못했습니다." : e instanceof ApiError && ["unsupported-stream-format", "unsupported-inline-hls"].includes(e.code) ? "소스가 반환한 영상 형식을 지원하지 않습니다." : "재생을 준비하지 못했습니다."); }).finally(() => {
-      if (previousSessionId) void retirePlayback(previousSessionId);
-    });
+    }).catch(e => { if (!cancelled) setError(e instanceof ApiError && e.code === "permission-denied" ? "영상 보기 권한이 없어요. 관리자에게 문의해 주세요." : e instanceof ApiError && e.code === "kids-restricted" ? KIDS_RESTRICTED : e instanceof ApiError && e.code === "apk_playback_capacity" ? "다른 기기에서 재생 중입니다. 재생이 끝난 뒤 다시 시도해 주세요." : e instanceof ApiError && e.code === "no-streams" ? "소스에서 재생할 영상을 찾지 못했습니다." : e instanceof ApiError && ["unsupported-stream-format", "unsupported-inline-hls"].includes(e.code) ? "소스가 반환한 영상 형식을 지원하지 않습니다." : "재생을 준비하지 못했습니다."); }).finally(releasePrevious);
     return () => {
       cancelled = true;
+      releasePrevious();
       if (created && created.sessionId !== switchFrom.current) void retirePlayback(created.sessionId, created.runtimeDependent);
     };
   }, [episodeId, audioTrackId, streamId, compatible, attempt, location, nextPreparation, queryClient]);
