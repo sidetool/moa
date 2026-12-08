@@ -21,7 +21,7 @@ export function trailerCandidates(results: unknown): string[] {
   return tmdbTrailers(results).trailers;
 }
 
-export interface TrailerSearchTitle { title: string; year: number; publishers: string[] }
+export interface TrailerSearchTitle { kind?: 'movie' | 'tv'; title: string; year: number; publishers: string[] }
 
 /** Only the title goes into the search query. Year and issuer names stay local. */
 export function trailerSearchTitle(data: any): TrailerSearchTitle | undefined {

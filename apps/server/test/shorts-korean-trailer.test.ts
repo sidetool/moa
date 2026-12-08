@@ -17,7 +17,7 @@ test('match requires exact work, Korean trailer marker, channel evidence and con
   for (const patch of [
     {title:'푸른 밤 예고편'}, {title:'푸른 밤: 파트 20 공식 예고편'}, {title:'푸른 밤: 파트2 시즌2 예고편'},
     {title:'푸른 밤: 파트2 제작기'}, {title:video.title+' 2023'}, {release_year:2022},
-    {upload_date:'20220101'}, {upload_date:undefined}, {channel:'Unrelated Korea',channel_is_verified:false}, {channel:'Example Reviews Korea'},
+    {upload_date:'20220101'}, {upload_date:undefined}, {channel:'Unrelated Korea',channel_is_verified:false},
     {id:'B'.repeat(11)}, {duration:0}, {duration:241}, {duration:NaN},
     {availability:'unlisted'}, {availability:undefined}, {has_drm:true}, {has_drm:undefined}, {_has_drm:true},
     {live_status:'was_live'}, {live_status:'is_upcoming'}, {age_limit:18}, {age_limit:undefined}, {vcodec:'none'},
@@ -37,6 +37,23 @@ test('badge, issuer credit or 50k followers independently qualify; a prior-year 
   const details = {...video,...fan};
   assert.ok(verifiedTrailer(target,video.id,details,{...details,channel_follower_count:50_000}));
   assert.equal(verifiedTrailer(target,video.id,details,{...video,channel_is_verified:true}),false);
+});
+
+test('series subtitles and source labels can identify season one without accepting a sequel or another title', () => {
+  const series = {title:'별의 노래',year:2024,kind:'tv' as const,publishers:['Example']};
+  const channel = 'Example Korea 예시 코리아';
+  const ok = (title:string) => verifiedTrailer(series, video.id, {...video,channel,title});
+  for (const title of ['별의 노래 아침 | 공식 티저 예고편 | 예시', '[Example] 별의 노래 시즌 1 | 공식 예고편',
+    '예시 오리지널 | 별의 노래: 긴 여행 메인 예고편', '별의 노래 | 시즌 1 예고편 | Example',
+    '[새 플랫폼] 별의 노래(2024) 공식 예고편','별의 노래 Example 공식 예고편', '별의 노래 예고편 | 한글자막 재업로드']) assert.ok(ok(title),title);
+  for (const title of ['별의 노래: 시즌 2 | 공식 예고편', '시즌 2 | 별의 노래 공식 예고편',
+    '별의 노래 예고편 | Season 10', '별의 노래 S02 공식 예고편','별의 노래 시즌 1~2 공식 예고편',
+    '별의 노래 시즌 1 3화 예고편','별의 노래 2기 예고편','별의 노래 아침 | 예고편 리뷰',
+    '[다른 작품] 별의 노래(2023) 예고편','다른 작품: 별의 노래 예고편', '별의 노래 | 다른 작품 | 공식 예고편', '별의 노래꾼 공식 예고편',
+    '별의 노래 2 공식 예고편','별의 노래 외전 공식 예고편','별의 노래 (2023) 공식 예고편'])
+    assert.equal(ok(title),false,title);
+  assert.equal(verifiedTrailer({...series,kind:'movie'},video.id,{...video,title:'별의 노래: 긴 여행 예고편'}),false);
+  assert.deepEqual(shortlist(series,[{id:video.id,title:'별의 노래 예고편'}]),[video.id]);
 });
 
 test('flat results only select a bounded set of IDs for individual inspection', () => {

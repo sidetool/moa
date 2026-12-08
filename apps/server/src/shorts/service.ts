@@ -173,8 +173,9 @@ export class Shorts {
   }
 
   private localized(profile: string, key: string, value: VideoList): string | undefined {
-    const search = this.search, target = value.search;
-    if (!search || !target || value.adult) return;
+    const search = this.search;
+    if (!search || !value.search || value.adult) return;
+    const target: TrailerSearchTitle = {...value.search, kind:key.startsWith('tv:') ? 'tv' : 'movie'};
     const now = this.now(), identity = JSON.stringify(target);
     const cached = this.db.get('SELECT video FROM shorts_trailer_search WHERE external_key=? AND identity=? AND expires_at>?',
       key, identity, now);

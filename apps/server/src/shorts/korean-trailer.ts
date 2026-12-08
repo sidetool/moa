@@ -4,7 +4,60 @@ import { trailerDetails, trailerListing } from './extractor.js';
 
 const compact = (s: string) => s.normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
 const commentary = /리뷰|해석|결말|리액션|요약|총정리|분석|몰아보기|패러디|팬메이드|팬무비|가상예고|컨셉|콘셉트|review|reaction|explained|ending|recap|summary|parody|fanmade|fantrailer|fanedit|analysis|breakdown|spoiler|concept/i;
-const marker = /^(?:공식|메인|파이널|첫번째|첫|최종|[1-9]차|한국어|한글|더빙|자막|스페셜|티저)*(?:예고편|트레일러|티저)/;
+const modifiers = /(?:공식|메인|파이널|첫번째|첫|최종|[1-9]차|한국어|한글|더빙|자막|스페셜|티저)+$/u;
+function withoutEditionLabels(part: string) {
+  // Keep season ranges intact so a multi-season compilation is still rejected.
+  return part.replace(/(?:시즌|season)\s*0*1(?!\d|\s*[-~,/&]\s*\d)|\bs0*1\b|(?<!\d)1\s*(?:시즌|기)/giu, ' ')
+    .replace(/(?:19|20)\d{2}년?/g, ' ');
+}
+
+function sourceLabel(text: string, channel: string | undefined, publishers: string[]) {
+  const label = compact(text).replace(/(?:오리지널|original)$/u, '');
+  if (!label) return !compact(text);
+  if (/^(?:애니|영화|드라마|시리즈)$/.test(label)) return true;
+  // Flat listings can omit the channel. Its localized brand is checked again on the watch result.
+  if (channel === undefined && /^\p{L}{1,30}$/u.test(label)) return true;
+  return [channel ?? '', ...publishers].some(name => compact(name) === label ||
+    name.split(/\s+(?:korea|코리아)(?=\s|$)/iu).some(alias => issuerKey(alias) === label));
+}
+
+function matchTitle(target: TrailerSearchTitle, title: string, channel: string | undefined) {
+  const text = title.normalize('NFKC').toLowerCase();
+  if (commentary.test(compact(text))) return;
+  // Match the whole localized name, allowing punctuation and spacing variants inside it.
+  const pattern = [...compact(target.title)].join('[^\\p{L}\\p{N}]*');
+  const work = new RegExp(pattern,'u').exec(text);
+  if (!work) return;
+  const prefix = text.slice(0,work.index), rest = text.slice(work.index + work[0].length);
+  const outside = prefix + ' ' + rest;
+  const years = outside.match(/(?:19|20)\d{2}/g) ?? [];
+  if (years.some(year => Number(year) !== target.year)) return;
+  const laterEdition = /(?:시즌|season|파트|part)\s*(?:\d|[ivx]+\b|[일이삼사오육칠팔구십]+)|(?:^|[^a-z0-9])s\d+|\d+\s*(?:기|시즌|부작|편모음|화)|\bepisode\s*\d/iu;
+  if (laterEdition.test(withoutEditionLabels(outside))) return;
+  // Independent uploaders sometimes bracket the localized platform, then give the exact work and year.
+  const datedWork = /^\s*\[\p{L}+(?: +\p{L}+){0,2}\]\s*$/u.test(prefix) && /^\s*\(\d{4}\)/u.test(rest);
+  if (!datedWork && !sourceLabel(withoutEditionLabels(prefix),channel,target.publishers)) return;
+
+  const marker = /예고편|트레일러|티저/u.exec(rest);
+  if (!marker) return;
+  const before = withoutEditionLabels(rest.slice(0,marker.index));
+  const qualifier = compact(before).replace(modifiers,'');
+  if (qualifier && !sourceLabel(qualifier,channel,target.publishers)) {
+    // Only the show's own name may extend into a short subtitle, before the first pipe.
+    if (target.kind !== 'tv' || !/^[\s:–—-]/u.test(rest)) return;
+    const subtitle = before.replace(/^\s*[:–—-]?\s*/u,'')
+      .replace(/(?:공식|메인|파이널|최종|스페셜)\s*$/u,'').replace(/\s*[|ㅣ]?\s*$/u,'');
+    if (!/^\p{L}+(?:\s+\p{L}+){0,3}$/u.test(subtitle) || subtitle.length > 32
+      || /외전|스핀오프|크로스오버|모음|총집합|시리즈|시즌|season|part/i.test(subtitle)) return;
+  }
+  // Additional pipe-separated labels belong to the channel or describe the trailer itself.
+  const tail = withoutEditionLabels(rest.slice(marker.index + marker[0].length));
+  for (const segment of tail.split(/[|ㅣ]/u)) {
+    const label = compact(segment).replace(/(?:공식|메인|티저|예고편|트레일러|한글|한국어|우리말|자막|더빙|판|재업로드|reupload|hd|4k)/gu,'');
+    if (label && !sourceLabel(label,channel,target.publishers)) return;
+  }
+  return {hasYear:years.length > 0, teaserOnly:rest.includes('티저')};
+}
 
 function issuerKey(s: string) {
   return compact(s.replace(/\s+(?:pictures|studios?|productions?|entertainment|films?)$/iu, ''));
@@ -23,25 +76,21 @@ function creditedDistributor(description: unknown, channel: string) {
   });
 }
 
-function candidate(target: TrailerSearchTitle, raw: unknown) {
+function candidate(target: TrailerSearchTitle, raw: unknown, listing = false) {
   if (!raw || typeof raw !== 'object') return;
   const v = raw as Record<string,unknown>;
-  if (typeof v.id !== 'string' || !/^[\w-]{11}$/.test(v.id) || typeof v.title !== 'string'
-    || typeof v.channel !== 'string' || typeof v.duration !== 'number' || !Number.isFinite(v.duration)
-    || v.duration <= 0 || v.duration > 240) return;
-  const text = compact(v.title), name = compact(target.title);
-  if (!text.startsWith(name) || commentary.test(text) || commentary.test(compact(v.channel))) return;
-  if (!/korea|[가-힣]/iu.test(v.channel) && !/한국어|한글자막|한국자막|우리말더빙/.test(text)) return;
-  const rest = text.slice(name.length);
-  const years = rest.match(/(?:19|20)\d{2}/g) ?? [];
-  if (years.some(year => Number(year) !== target.year)) return;
-  const label = rest.replace(/^(?:19|20)\d{2}년?/, '');
-  if (!marker.test(label) || /시즌\d|season\d|파트\d|part\d|\d기|\d부작|\d편모음/.test(label)) return;
-  return { id:v.id, issuer:matchesPublisher(v.channel, target.publishers), hasYear:years.length > 0, teaserOnly:text.includes('티저') };
+  if (typeof v.id !== 'string' || !/^[\w-]{11}$/.test(v.id) || typeof v.title !== 'string') return;
+  if (!listing || v.duration != null) {
+    if (typeof v.duration !== 'number' || !Number.isFinite(v.duration) || v.duration <= 0 || v.duration > 240) return;
+  }
+  const channel = typeof v.channel === 'string' ? v.channel : '';
+  if ((!listing || channel) && !/korea|[가-힣]/iu.test(channel) && !/한국어|한글|한국자막|우리말더빙/.test(compact(v.title))) return;
+  const title = matchTitle(target,v.title,listing && !channel ? undefined : channel);
+  if (title) return {id:v.id, issuer:matchesPublisher(channel,target.publishers), ...title};
 }
 
 export function shortlist(target: TrailerSearchTitle, rows: unknown[]) {
-  const candidates = rows.map(row => candidate(target, row)).filter(v => v !== undefined);
+  const candidates = rows.map(row => candidate(target, row, true)).filter(v => v !== undefined);
   candidates.sort((a,b) => Number(b.issuer) - Number(a.issuer) || Number(a.teaserOnly) - Number(b.teaserOnly));
   return [...new Set(candidates.map(v => v.id))].slice(0,2);
 }

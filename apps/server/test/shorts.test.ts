@@ -170,7 +170,7 @@ const searchTitle = {title:'별의 노래',year:2024,publishers:['Example Studio
 test('localized discovery never holds cold playback, shares one search and keeps the English fallback', async t => {
   const gate = Promise.withResolvers<string>();
   let calls = 0;
-  const f = await fixture(t, async target => { calls++; assert.deepEqual(target,searchTitle); return gate.promise; });
+  const f = await fixture(t, async target => { calls++; assert.deepEqual(target,{...searchTitle,kind:'movie'}); return gate.promise; });
   f.tmdb.shortTrailers = async () => ({adult:false, search:searchTitle, englishFallback:'EEEEEEEEEEE', trailers:['AAAAAAAAAAA','EEEEEEEEEEE']});
   for(const p of ['viewer','other','kid']) f.configure(p,{shortsEnabled:true});
   const get = (key='movie:1', profile='viewer') => f.shorts.trailers(profile,key).then(v=>v.trailers);
