@@ -85,6 +85,7 @@ export function registerCatalogRoutes(app: FastifyInstance, { db, catalog, group
     assertVisible(id,req);
     const intent = req.headers['x-moa-detail-intent'] === '1';
     reply.header('Cache-Control', 'private, no-store');
+    if (intent && req.headers['save-data'] === 'on') throw new ApiFailure(412, 'detail-intent-disabled');
     if (intent && !sources.detailRefreshing(id)) {
       const source = db.get('SELECT source_id FROM source_media WHERE media_id=?', id)?.source_id ?? 'local';
       const key = JSON.stringify([req.moaAccount.id, source]);

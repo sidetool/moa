@@ -559,3 +559,40 @@ test('a running background detail never serializes another source’s foreground
     await opened;
   } finally { release(); await refresh; }
 });
+
+test('detail intent respects visibility, spare admission and account/source budget while a real open can proceed', async t => {
+  const dir = await workDirectory();
+  const { app, db, sources } = await buildApp({ dataDir: dir, mediaRoot: dir, webDir: dir }, false, { tmdb: { token: '', key: '' } });
+  t.after(async () => { await app.close(); await rm(dir, { recursive: true }); });
+  for (const id of ['first', 'second']) {
+    seedSource(db, id);
+    db.run('UPDATE source_entries SET code=? WHERE id=?', "class DefaultExtension extends MProvider { async getDetail() {return {name:'Fixture', chapters:[]}} }", id);
+    for (const title of [id + 'a', id + 'b']) {
+      db.run("INSERT INTO media VALUES(?,NULL,?,'series','{}','2026')", title, title);
+      db.run('INSERT INTO source_media VALUES(?,?,?,0)', title, id, '/title/' + title);
+    }
+  }
+  const profile = async (name: string, kids = false) =>
+    (await app.inject({ method: 'POST', url: '/api/profiles', payload: { name, kids } })).json().id;
+  const adult = await profile('Adult'), other = await profile('Other'), child = await profile('Child', true);
+  const read = (id: string, who: string, intent = true) => app.inject({
+    url: '/api/media/' + id, headers: { 'x-moa-profile': who, ...(intent ? { 'x-moa-detail-intent': '1' } : {}) },
+  });
+  assert.equal((await read('firsta', child)).json().error, 'kids-restricted');
+  const saver = await app.inject({ url: '/api/media/firsta', headers: {
+    'x-moa-profile': adult, 'x-moa-detail-intent': '1', 'save-data': 'on',
+  } });
+  assert.equal(saver.json().error, 'detail-intent-disabled');
+  const allowed = await read('firsta', adult);
+  assert.equal(allowed.statusCode, 200, allowed.body);
+  assert.equal(allowed.headers['cache-control'], 'private, no-store');
+  assert.equal((await read('firstb', other)).json().error, 'detail-intent-busy');
+  assert.equal((await read('firstb', other, false)).statusCode, 200);
+  let release!: () => void;
+  const blocked = new Promise<void>(resolve => { release = resolve; });
+  const active = sources.serial('second', () => blocked, 'interactive');
+  try {
+    assert.equal((await read('seconda', adult)).json().error, 'source-busy');
+  } finally { release(); await active; }
+  assert.equal((await read('seconda', adult, false)).statusCode, 200);
+});
