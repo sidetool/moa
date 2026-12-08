@@ -325,12 +325,12 @@ export class Tmdb {
     return seasons.length ? seasons.map(row => row.season) : [1];
   }
   /** A first detail can use a small matching budget. Persisted playable detail renders immediately. */
-  async ensureDetail(id: string, budgetMs: number) {
+  async ensureDetail(id: string, budgetMs: number, priority?: TmdbPriority) {
     if (!this.enabled) return;
     const existing = linked(this.db,id);
     const ready = existing && Array.isArray(JSON.parse(existing.detail).trailers)
       || this.db.get('SELECT 1 FROM episodes WHERE media_id=? LIMIT 1',id);
-    const context = this.currentWork();
+    const context = priority ? { ...this.currentWork(), priority } : this.currentWork();
     const work = this.context.run(context, async () => {
       await this.link(id);
       if (!this.validRevision(context.revision)) return;
