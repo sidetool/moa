@@ -32,7 +32,7 @@ interface CardInfo {
   adult?: boolean; genreIds?: number[]; rating?: number; certification?: string; overview?: string; animation: boolean; originCountries?: string[]; runtime?: number;
   seasons?: Record<string, { poster?: string; year?: number; episodes?: number }>;
 }
-interface DetailInfo { tagline?: string; people: Person[]; trailer?: string; trailers?: string[]; trailerCheckedAt?: number; trailerSearch?: TrailerSearchTitle; similar: MetadataCandidate[] }
+interface DetailInfo { tagline?: string; people: Person[]; trailer?: string; trailers?: string[]; trailerCheckedAt?: number; trailerSearch?: TrailerSearchTitle | null; englishFallback?: string; similar: MetadataCandidate[] }
 interface EpisodeInfo { number: number; name?: string; overview?: string; still?: string; airDate?: string; runtime?: number }
 interface Target { text: string; season?: number }
 
@@ -258,18 +258,20 @@ export class Tmdb {
   }
 
   /** Explicit trailer discovery: fixed TMDB identity, no extension extraction or automatic title linking. */
-  async shortTrailers(kind: MetadataKind, id: number): Promise<{trailers:string[]; adult:boolean; search?:TrailerSearchTitle}> {
+  async shortTrailers(kind: MetadataKind, id: number, priority: TmdbPriority = 'foreground'): Promise<{trailers:string[]; adult:boolean; search?:TrailerSearchTitle; englishFallback?:string}> {
     if (!this.enabled) throw new ApiFailure(503,'metadata-unconfigured');
     if (!['tv','movie'].includes(kind) || !Number.isSafeInteger(id) || id <= 0) throw new ApiFailure(400,'invalid-metadata-identity');
     const cached=this.db.get('SELECT card,detail,fetched_at FROM tmdb_titles WHERE kind=? AND tmdb_id=?',kind,id);
     if(cached){
-      void this.title(kind,id).catch(()=>{});
-      const detail=JSON.parse(cached.detail),card=JSON.parse(cached.card);
-      if(Array.isArray(detail.trailers))return {trailers:detail.trailers,adult:card.adult!==false,search:detail.trailerSearch};
+      const detail: DetailInfo = JSON.parse(cached.detail), card: CardInfo = JSON.parse(cached.card);
+      // Upgrade old trailer lists on access using the same background deduplication and backoff as stale titles.
+      void this.title(kind,id,false,detail.trailerSearch === undefined).catch(()=>{});
+      if(Array.isArray(detail.trailers))return {trailers:detail.trailers,adult:card.adult!==false,search:detail.trailerSearch ?? undefined,englishFallback:detail.englishFallback};
     }
-    const data=await this.get(`/${kind}/${id}`,{language:'ko-KR',append_to_response:'videos',include_video_language:'ko,en,ja,null'});
-    const { trailers, hasKorean } = tmdbTrailers(data?.videos?.results);
-    return { trailers, adult: data?.adult !== false, search: hasKorean ? undefined : trailerSearchTitle(data) };
+    const data=await this.context.run({priority, revision:this.configurationRevision}, () =>
+      this.get(`/${kind}/${id}`,{language:'ko-KR',append_to_response:'videos',include_video_language:'ko,en,ja,null'}));
+    const { trailers, hasKorean, englishFallback } = tmdbTrailers(data?.videos?.results);
+    return { trailers, englishFallback, adult: data?.adult !== false, search: hasKorean ? undefined : trailerSearchTitle(data) };
   }
 
   async upcoming(kind:'movie'|'tv',id:number):Promise<Array<Omit<import('@moa/shared').WatchlistNewsEvent,'mediaId'|'title'>>>{
@@ -448,12 +450,12 @@ export class Tmdb {
       if (!current) return;
       const fresh: DetailInfo = JSON.parse(current.detail);
       if (Array.isArray(fresh.trailers)) return; // a concurrent title refresh already supplied newer metadata
-      const { trailers, hasKorean } = tmdbTrailers(data.results);
-      this.db.run('UPDATE tmdb_titles SET detail=? WHERE kind=? AND tmdb_id=?',JSON.stringify({...fresh,trailer:trailers[0],trailers,trailerSearch:hasKorean ? undefined : fresh.trailerSearch}),kind,id);
+      const { trailers, hasKorean, englishFallback } = tmdbTrailers(data.results);
+      this.db.run('UPDATE tmdb_titles SET detail=? WHERE kind=? AND tmdb_id=?',JSON.stringify({...fresh,trailer:trailers[0],trailers,englishFallback,trailerSearch:hasKorean ? null : fresh.trailerSearch}),kind,id);
     })().finally(() => { if (this.trailerRequests.get(key) === work) this.trailerRequests.delete(key); });
     this.trailerRequests.set(key,work); return work;
   }
-  private title(kind: MetadataKind, tmdbId: number, force = false): Promise<CardInfo | null> {
+  private title(kind: MetadataKind, tmdbId: number, force = false, upgradeTrailers = false): Promise<CardInfo | null> {
     const key = `title:${kind}:${tmdbId}`, revision = this.currentWork().revision;
     const cached = this.db.get('SELECT card,fetched_at FROM tmdb_titles WHERE kind=? AND tmdb_id=?',kind,tmdbId);
     const refresh = (background: boolean) => {
@@ -473,7 +475,7 @@ export class Tmdb {
       this.titleRequests.set(key,{work,context}); return work;
     };
     if(cached && !force) {
-      if(cached.fetched_at <= Date.now()-catalogFreshMs(this.db,TITLE_TTL) && (this.retryAfter.get(key)||0)<=Date.now()) void refresh(true).catch(()=>{});
+      if((upgradeTrailers || cached.fetched_at <= Date.now()-catalogFreshMs(this.db,TITLE_TTL)) && (this.retryAfter.get(key)||0)<=Date.now()) void refresh(true).catch(()=>{});
       return Promise.resolve(JSON.parse(cached.card));
     }
     return refresh(false);
@@ -524,9 +526,9 @@ export class Tmdb {
       runtime: d.runtime || undefined, ...(kind === 'tv' ? { seasons } : {}),
     };
     const cast: any[] = (kind === 'tv' ? d.aggregate_credits?.cast : d.credits?.cast) || [];
-    const { trailers, hasKorean } = tmdbTrailers(d.videos?.results);
+    const { trailers, hasKorean, englishFallback } = tmdbTrailers(d.videos?.results);
     const detail: DetailInfo = {
-      tagline: d.tagline || undefined, trailer: trailers[0], trailers, trailerSearch: hasKorean ? undefined : trailerSearchTitle(d),
+      tagline: d.tagline || undefined, trailer: trailers[0], trailers, englishFallback, trailerSearch: hasKorean ? null : trailerSearchTitle(d) ?? null,
       people: cast.slice(0, 16).map(p => ({ ...(Number.isSafeInteger(p.id) && p.id > 0 ? {identity:{provider:this.providerId,id:String(p.id)}} : {}), name: p.name, role: (p.roles?.[0]?.character || p.character || '').replace(/\s*\((?:voice|목소리)\)\s*$/i, '') || undefined, photo: img('w185', p.profile_path) })),
       similar: (d.recommendations?.results || []).filter((r: any) => r.poster_path).slice(0, 18).map((r: any) => candidate(r, kind)),
     };

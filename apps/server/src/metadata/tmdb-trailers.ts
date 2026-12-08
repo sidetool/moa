@@ -9,10 +9,10 @@ export function tmdbTrailers(results: unknown) {
   });
   videos.sort((a,b) => Number(b.iso_639_1 === 'ko') - Number(a.iso_639_1 === 'ko')
     || Number(b.official === true) - Number(a.official === true)
-    || Number(b.iso_639_1 === 'en') - Number(a.iso_639_1 === 'en')
     || Number(b.type === 'Trailer') - Number(a.type === 'Trailer'));
   return {
     trailers: [...new Set<string>(videos.map(v => v.key))].slice(0,5),
+    englishFallback: videos.find(v => v.iso_639_1 === 'en' && v.official === true)?.key as string | undefined,
     hasKorean: videos.some(v => v.iso_639_1 === 'ko' && v.official === true),
   };
 }
