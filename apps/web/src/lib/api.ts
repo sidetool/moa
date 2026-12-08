@@ -26,7 +26,7 @@ export class ApiError extends Error {
 
 type Json = Record<string, unknown> | unknown[];
 
-type ApiInit = { method?: string; body?: Json; signal?: AbortSignal; keepalive?: boolean; profileId?: string };
+type ApiInit = { method?: string; body?: Json; signal?: AbortSignal; keepalive?: boolean; profileId?: string; detailIntent?: boolean };
 export const api = <T>(path: string, init: ApiInit = {}) => request<T>(`/api${path}`, init, false);
 export const authApi = <T>(path: string, init: ApiInit = {}) => request<T>(`/__moa/api${path}`, init, true);
 
@@ -83,6 +83,7 @@ async function request<T>(path: string, init: ApiInit, auth: boolean): Promise<T
   const headers: Record<string, string> = { Accept: "application/json", 'X-Moa-Device': deviceId() };
   const profile = init.profileId ?? currentProfileId();
   if (profile && !auth) headers[PROFILE_HEADER] = profile;
+  if (init.detailIntent) headers['X-Moa-Detail-Intent'] = '1';
   const mutation = !['GET', 'HEAD'].includes(init.method ?? 'GET');
   if (auth) headers['X-Moa-Request'] = '1';
   const body = init.body ?? (auth && mutation ? {} : undefined);
@@ -96,6 +97,7 @@ async function request<T>(path: string, init: ApiInit, auth: boolean): Promise<T
     credentials: "same-origin"
   });
   if (response.status === 204) return undefined as T;
+  if (!response.ok && init.detailIntent) throw new ApiError(response.status, 'detail-intent-unavailable');
   if (!response.ok) await handleError(response, profile);
   const data = await response.json().catch(() => ({}));
   return (!auth && currentProfileId() === profile ? await transformPluginCatalog(path, data, profile) : data) as T;

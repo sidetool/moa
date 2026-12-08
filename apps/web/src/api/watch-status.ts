@@ -1,5 +1,6 @@
 import { useMutation, useQueryClient, type QueryClient } from '@tanstack/react-query';
 import type { WatchStatusUpdate } from '@moa/shared';
+import { mediaKey } from './detail-intent';
 import { api, currentProfileId } from '../lib/api';
 
 // Cancel a still-pending first GET too. It may have read the state before the edit.
@@ -13,7 +14,7 @@ async function refreshWatchViews(client: QueryClient, profile: string, mediaId: 
       default: return false;
     }
   } };
-  const detail = { queryKey: ['media', mediaId], exact: true };
+  const detail = { queryKey: mediaKey(mediaId, profile), exact: true };
   await Promise.all([client.cancelQueries(detail), client.cancelQueries(affected)]);
   if (currentProfileId() !== profile) return;
   void client.invalidateQueries(affected);
