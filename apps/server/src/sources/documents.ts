@@ -36,7 +36,7 @@ function requestKey(source: string, proxy: string | undefined, context: Document
 function freshness(response: Response, started: number, now: number, ttl: number) {
   const h = response.headers;
   if (response.statusCode !== 200 || response.redirected || h['set-cookie'] !== undefined || h['set-cookie2'] !== undefined ||
-      h['content-range'] !== undefined || h.pragma !== undefined || !documentTypes.has(response.contentType.split(';')[0].trim().toLowerCase())) return 0;
+      h['content-range'] !== undefined || h['www-authenticate'] !== undefined || h['cf-mitigated'] === 'challenge' || h.pragma !== undefined || !documentTypes.has(response.contentType.split(';')[0].trim().toLowerCase())) return 0;
   if (h.vary && h.vary.toLowerCase().split(',').some(name => !representationHeaders.has(name.trim()) && name.trim() !== 'host')) return 0;
   if ((h['cache-control'] ?? '').includes('"')) return 0;
   const directives = (h['cache-control'] ?? '').toLowerCase().split(',').map(d => d.trim());
@@ -45,12 +45,17 @@ function freshness(response: Response, started: number, now: number, ttl: number
   if (!/^\d+$/.test(age)) return 0;
   const date = h.date === undefined ? started : Date.parse(h.date);
   if (!Number.isFinite(date)) return 0;
-  const maxAge = directives.filter(d => /^max-age\b/.test(d));
+  const ages: number[] = [];
+  for (const name of ['max-age', 's-maxage']) {
+    const values = directives.filter(d => d.split('=', 1)[0].trim() === name);
+    if (!values.length) continue;
+    const match = /^(?:max-age|s-maxage)\s*=\s*(\d+)$/.exec(values[0]);
+    if (values.length !== 1 || !match) return 0;
+    ages.push(Number(match[1]) * 1000);
+  }
   let lifetime = ttl;
-  if (maxAge.length) {
-    const match = /^max-age\s*=\s*(\d+)$/.exec(maxAge[0]);
-    if (maxAge.length !== 1 || !match) return 0;
-    lifetime = Number(match[1]) * 1000;
+  if (ages.length) {
+    lifetime = Math.min(...ages);
   } else if (h.expires !== undefined) {
     lifetime = Date.parse(h.expires) - date;
     if (!Number.isFinite(lifetime)) return 0;
@@ -97,7 +102,7 @@ export class SourceDocuments {
     if (response.bytes.length > this.limits.body) return;
     const now = Date.now();
     const ttl = freshness(response, started, now, this.limits.ttl);
-    if (ttl <= 0) return;
+    if (!(ttl > 0)) return;
     const size = response.bytes.byteLength + Buffer.byteLength(JSON.stringify(response.headers)) +
       Buffer.byteLength(response.url ?? '') + Buffer.byteLength(response.contentType) + key.length + producer.source.length;
     if (size > this.limits.bytes) return;

@@ -8,6 +8,7 @@ type Cookie = { name: string; value: string; domain: string; path: string; secur
 export type BrowserState = { cookies: Cookie[]; userAgent: string; engine: string };
 type Row = { scope: string; origin: string; state?: BrowserState; touched: number; generation: number; cooldown: number; refresh?: Promise<void>; abort?: AbortController; waiters: number };
 const TTL = 60 * 60_000;
+const guestBodyLimit = 4 * 1024 * 1024;
 const MAX_ROWS = 64;
 const MAX_COOKIES = 96;
 const redirects = new Set([301, 302, 303, 307, 308]);
@@ -138,11 +139,11 @@ export class SourceSessions {
       if (--row.waiters === 0) row.abort?.abort(new Error('source_cancelled'));
     }
   }
-  async request(scope: string, proxy: string | undefined, input: CompatibilityHttpInput, signal: AbortSignal, maximum = 4 * 1024 * 1024, documents?: DocumentContext): Promise<Response> {
+  async request(scope: string, proxy: string | undefined, input: CompatibilityHttpInput, signal: AbortSignal, maximum = guestBodyLimit, documents?: DocumentContext): Promise<Response> {
     const opt = input.options?.browserSession;
     if (!opt) {
       const load = (requestSignal: AbortSignal) => this.transport(input, requestSignal, [], maximum, proxy);
-      return documents ? this.documents.request(scope, proxy, documents, input, signal, load) : load(signal);
+      return documents && maximum === guestBodyLimit ? this.documents.request(scope, proxy, documents, input, signal, load) : load(signal);
     }
     // This branch injects vault credentials before each send and strips Set-Cookie afterwards.
     // Keep the entire challenge/redirect exchange outside document sharing.
