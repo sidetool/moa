@@ -1,8 +1,9 @@
 import { createHash } from 'node:crypto';
 import type { MetadataKind, ShortsFeed, ShortsItem, ShortsCategory } from '@moa/shared';
+import type { Catalog } from '../catalog/service.js';
 import type { Store } from '../db.js';
 import type { TrailerSearchTitle } from '../metadata/tmdb-trailers.js';
-import type { Tmdb } from '../metadata/tmdb.js';
+import { cachedTitleCards, type Tmdb } from '../metadata/tmdb.js';
 import type { Recommendations } from '../profiles/recommendations.js';
 import type { YouTubeTrailers, TrailerCheck } from '../metadata/youtube-trailers.js';
 import { ApiFailure } from '../util.js';
@@ -25,9 +26,11 @@ export class Shorts {
   private searchJob?: AbortController;
   private nextSearch = 0;
   private nextPrefetch = 0;
-  constructor(private db:Store,private tmdb:Pick<Tmdb,'enabled'|'configurationRevision'|'shortTrailers'|'shortPopular'>,
+  private db: Store;
+  constructor(private catalog:Catalog,private tmdb:Pick<Tmdb,'enabled'|'configurationRevision'|'shortTrailers'|'shortPopular'>,
     private recommendations:Pick<Recommendations,'get'>,
     private youtube:Pick<YouTubeTrailers,'check'>,private now=Date.now, private search?:TrailerSearch){
+    const db = this.db = catalog.db;
     db.db.exec(`CREATE TABLE IF NOT EXISTS shorts_seen(
       profile_id TEXT NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
       external_key TEXT NOT NULL,seen_at INTEGER NOT NULL,
@@ -72,12 +75,10 @@ export class Shorts {
     }
     return work;
   }
-  private category(item:{kind:MetadataKind;id:number;genreIds?:number[]}):ShortsCategory|undefined {
-    const cached=this.db.get('SELECT card FROM tmdb_titles WHERE kind=? AND tmdb_id=?',item.kind,item.id);
-    const genres=item.genreIds??(cached?JSON.parse(cached.card).genreIds:undefined);
+  private category(kind: MetadataKind, genres?: number[]):ShortsCategory|undefined {
     if(!Array.isArray(genres)||!genres.length)return undefined;
     if(genres.includes(16))return 'anime';
-    if(item.kind==='movie')return 'movie';
+    if(kind==='movie')return 'movie';
     if(genres.some(g=>[10763,10764,10767].includes(g)))return undefined;
     return 'series';
   }
@@ -87,8 +88,11 @@ export class Shorts {
     this.cleanup();
     const settings=this.db.settings(profile),mode=settings.shortsMode??'mixed';
     const categories=settings.shortsCategories??['movie','series','anime'];
-    const personal:ShortsItem[]=mode==='popular'?[]:this.recommendations.get(profile).items.flatMap(item=>{
-      const category=this.category(item);if(!category||!categories.includes(category))return [];
+    const picks = mode === 'popular' ? [] : this.recommendations.get(profile).items;
+    const legacyCards = cachedTitleCards(this.db, picks.filter(item => !item.genreIds?.length));
+    const personal:ShortsItem[]=picks.flatMap(item=>{
+      const category = this.category(item.kind, item.genreIds?.length ? item.genreIds : legacyCards.get(item.key)?.genreIds);
+      if(!category||!categories.includes(category))return [];
       return [{key:item.key,kind:item.kind,tmdbId:item.id,title:item.title,poster:item.poster,year:item.year,overview:item.overview,category,
         href:`/search?q=${encodeURIComponent(item.title)}`,reason:'personal' as const}];
     });
@@ -129,16 +133,20 @@ export class Shorts {
     }
     const items:ShortsItem[]=[];
     let index=Number(cursor);
+    const remaining = pool.slice(index).filter(item => !excluded.has(item.key));
+    const cards = cachedTitleCards(this.db, remaining.map(item => ({kind:item.kind,id:item.tmdbId})));
     for(;index<pool.length&&items.length<8;index++){
       const item=pool[index];if(excluded.has(item.key))continue;
-      const cached=this.db.get('SELECT card FROM tmdb_titles WHERE kind=? AND tmdb_id=?',item.kind,item.tmdbId);
-      if(cached&&JSON.parse(cached.card).adult)continue;
-      const match=this.db.get(`SELECT m.id FROM media m JOIN tmdb_links l ON l.media_id=m.id AND l.status IN ('auto','manual')
-        WHERE l.kind=? AND l.tmdb_id=? ORDER BY m.added_at DESC LIMIT 1`,item.kind,item.tmdbId);
-      items.push({...item,...(match?{mediaId:match.id,href:`/title/${encodeURIComponent(match.id)}`}:{})});
+      if (cards.get(item.key)?.adult) continue;
+      items.push(item);
     }
     this.prefetchTrailer(profile, items);
-    return {status:unavailable&&!pool.length?'unavailable':'ready',items,nextCursor:index<pool.length?String(index):null};
+    const editions = this.catalog.preferredEditions(items.map(item => ({kind:item.kind,id:item.tmdbId})), profile);
+    const linked = items.map(item => {
+      const mediaId = editions.get(item.key);
+      return mediaId ? {...item,mediaId,href:`/title/${encodeURIComponent(mediaId)}`} : item;
+    });
+    return {status:unavailable&&!pool.length?'unavailable':'ready',items:linked,nextCursor:index<pool.length?String(index):null};
   }
   private async videos(key:string, background=false):Promise<VideoList>{
     const parts=validKey.exec(key);

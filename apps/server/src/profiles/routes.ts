@@ -196,7 +196,7 @@ export function registerProfileRoutes(app: FastifyInstance, { db, cfg, pins, onl
     const scene = readResumeScene(db, profile(req), params(req).id);
     if (!scene) throw new ApiFailure(404, 'scene-not-found');
     catalog.kids.assert(scene.media_id, profile(req));
-    sources.assertDetailAvailable(scene.media_id);
+    catalog.assertDetailAvailable(scene.media_id);
     return reply.type('image/jpeg').send(Buffer.from(scene.jpeg));
   });
   app.post('/api/progress', { bodyLimit: 160 * 1024, schema: { body: object({ episodeId: string, position: { type: 'number', minimum: 0 }, duration: { type: 'number', exclusiveMinimum: 0 },

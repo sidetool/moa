@@ -24,7 +24,7 @@ export function registerCatalogRoutes(app: FastifyInstance, { db, catalog, group
   };
   const assertVisible = (id: string, req: FastifyRequest) => {
     assertProfileMedia(id, req);
-    sources.assertDetailAvailable(id);
+    catalog.assertDetailAvailable(id);
   };
   app.get('/api/home', { schema: { querystring: object({ type: typeQuery, providers: { type: 'string', maxLength: 4096 }, continueScope: { type: 'string', enum: ['tab', 'all'], default: 'tab' }, watchlistScope: { type: 'string', enum: ['tab', 'all'], default: 'tab' }, titleGrouping: { type: 'string', enum: ['true', 'false'], default: 'true' } }) } }, async (req, reply) => {
     reply.header('Cache-Control', 'private, no-store');
