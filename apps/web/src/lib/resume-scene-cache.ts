@@ -1,4 +1,4 @@
-import { currentProfileId, fetchResumeScene } from "./api";
+import { PROFILE_CHANGED, currentProfileId, fetchResumeScene } from "./api";
 import { sceneSessionState, subscribeResumeScenes } from "../player/playback/resume-scene";
 
 /**
@@ -17,8 +17,13 @@ function clear() {
   scenes.clear();
   pending.clear();
 }
-// Sign-out, forgetting scenes and profile switches in another tab all drop what this tab holds.
-if (typeof window !== "undefined") subscribeResumeScenes(clear);
+// Sign-out, forgetting scenes and profile switches (this tab or another) drop what this tab holds.
+// Another tab removing history also rewrites its stored scene keys.
+if (typeof window !== "undefined") {
+  subscribeResumeScenes(clear);
+  window.addEventListener(PROFILE_CHANGED, clear);
+  window.addEventListener("storage", event => { if (event.key?.startsWith("moa.resumeScene")) clear(); });
+}
 
 export function cachedResumeScene(key: string) {
   const url = scenes.get(key);
