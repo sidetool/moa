@@ -22,7 +22,8 @@ await server.listen();
 let browser;
 try {
   browser = await chromium.launch({ executablePath: process.env.MOA_BROWSER_EXECUTABLE, args: ['--autoplay-policy=no-user-gesture-required'] });
-  for (const automatic of [false, true]) {
+  for (const scenario of ['manual', 'automatic', 'refresh-open-error', 'refresh-media-error', 'refresh-ok']) {
+    const automatic = scenario !== 'manual', reused = scenario.startsWith('refresh');
     const page = await browser.newPage(), posts = [], retired = [];
     await page.route('**/fixture/*.wav', route => {
       const range = /^bytes=(\d+)-(\d*)$/.exec(route.request().headers().range ?? '');
@@ -35,11 +36,13 @@ try {
       if (path === '/api/playback' && req.method() === 'POST') {
         const body = req.postDataJSON();
         posts.push(body);
-        const n = posts.length, streamId = ['0', '2', '1'][n - 1];
+        const n = posts.length;
+        if (body.refreshRejectedCandidate && scenario === 'refresh-open-error') return route.fulfill({ status: 502, json: { error: 'no-streams' } });
+        const streamId = n === 1 ? '0' : n === 2 || body.refreshRejectedCandidate ? '2' : '1';
         const streams = (n === 1 ? ['0', '1'] : ['1', '2']).map(id => ({ id, label: 'Candidate ' + id }));
         return route.fulfill({ json: { sessionId: 's' + n, episodeId: body.episodeId, mediaId: 'm', mediaType: 'movie',
           mediaTitle: 'Fixture', mode: 'direct', mime: 'audio/wav', url: '/fixture/' + n + '.wav',
-          duration: 30, startPosition: body.startPosition ?? 0, audioTracks: [], subtitles: [], streams, streamId } });
+          duration: 30, startPosition: body.startPosition ?? 0, audioTracks: [], subtitles: [], streams, streamId, reusedCandidate: n === 2 && reused } });
       }
       if (req.method() === 'DELETE') retired.push(path.split('/').pop());
       if (path === '/api/plugin-runtime' || path.endsWith('/subtitles/translations')) return route.fulfill({ json: [] });
@@ -60,13 +63,19 @@ try {
     assert.match(await page.getByRole('button', { name: 'Candidate 2' }).getAttribute('class'), /is-active/);
     if (automatic) await page.locator('.player-video').dispatchEvent('error');
     else await choose();
-    await playing(3);
-    assert.deepEqual(posts.map(p => p.streamId), [undefined, '1', '1']);
+    if (scenario !== 'refresh-open-error') await playing(3);
+    if (scenario === 'refresh-media-error') await page.locator('.player-video').dispatchEvent('error');
+    const fallback = scenario.endsWith('-error');
+    if (fallback) await playing(4);
+    const expected = [undefined, '1', reused ? '2' : '1'];
+    if (fallback) expected.push('1');
+    assert.deepEqual(posts.map(p => p.streamId), expected);
     assert.equal(posts[1].previousSessionId, 's1');
-    assert.equal(posts[2].previousSessionId, automatic ? undefined : 's2');
-    assert.ok(posts[2].startPosition >= 4);
-    assert.deepEqual(retired.sort(), ['s1', 's2']);
+    assert.equal(posts[2].previousSessionId, automatic && !reused ? undefined : 's2');
+    assert.equal(posts.filter(p => p.refreshRejectedCandidate).length, reused ? 1 : 0);
+    assert.ok(posts.at(-1).startPosition >= 4);
+    assert.deepEqual(retired.sort(), scenario === 'refresh-media-error' ? ['s1', 's2', 's3'] : ['s1', 's2']);
     await page.close();
-    console.log('PASS reordered ' + (automatic ? 'automatic' : 'manual') + ' switch');
+    console.log('PASS ' + scenario);
   }
 } finally { await browser?.close(); await server.close(); }

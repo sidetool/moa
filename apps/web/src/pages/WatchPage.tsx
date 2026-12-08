@@ -82,6 +82,7 @@ function useSession(episodeId: string, startOverride: number | null, initialLoca
   const initialSession = useRef(true);
   const viewing = useRef<Pick<PlaybackSession, "episodeId" | "continueVisibility" | "watchRevision"> | null>(null);
   const failedStreams = useRef(new Set<string>());
+  const rejectedStream = useRef<string | undefined>(undefined);
   const switchFrom = useRef<string | undefined>(undefined);
   useEffect(() => () => {
     if (switchFrom.current) void retirePlayback(switchFrom.current);
@@ -92,6 +93,8 @@ function useSession(episodeId: string, startOverride: number | null, initialLoca
     let created: PlaybackSession | null = null;
     let previousSessionId = switchFrom.current;
     switchFrom.current = undefined;
+    const refreshId = rejectedStream.current;
+    rejectedStream.current = undefined;
     const releasePrevious = () => {
       if (previousSessionId) void retirePlayback(previousSessionId);
       previousSessionId = undefined;
@@ -103,10 +106,26 @@ function useSession(episodeId: string, startOverride: number | null, initialLoca
       if (initialSession.current) preloadEpisodeHls(episodeId, queryClient);
       const prepareId = initialSession.current ? nextPreparation.take(episodeId) : undefined;
       initialSession.current = false;
-      const result = await api<Session>("/playback", {
+      const open = (id: string | undefined, previous?: string, refresh = false) => api<Session>("/playback", {
         method: "POST",
-        body: { episodeId, prepareId, previousSessionId, capabilities: detectCapabilities(compatible), audioTrackId, streamId: streamId.current, ...(location !== "auto" ? { location } : {}), ...(resumeAt.current !== null ? { startPosition: resumeAt.current } : {}) }
+        body: { episodeId, prepareId, previousSessionId: previous, ...(refresh && { refreshRejectedCandidate: true }),
+          capabilities: detectCapabilities(compatible), audioTrackId, streamId: id,
+          ...(location !== "auto" ? { location } : {}), ...(resumeAt.current !== null ? { startPosition: resumeAt.current } : {}) }
       });
+      let result: Session;
+      if (refreshId !== undefined) {
+        try {
+          result = await open(refreshId, previousSessionId, true);
+          failedStreams.current.clear();
+        } catch (error) {
+          if (cancelled) return;
+          if (error instanceof ApiError && error.status < 500 && !['candidate-refresh-unavailable', 'invalid-stream'].includes(error.code)) throw error;
+          if (previousSessionId) await retirePlayback(previousSessionId);
+          previousSessionId = undefined;
+          if (cancelled) return;
+          result = await open(streamId.current);
+        }
+      } else result = await open(streamId.current, previousSessionId);
       created = result;
       if (cancelled) await retirePlayback(result.sessionId, result.runtimeDependent);
       else {
@@ -148,6 +167,10 @@ function useSession(episodeId: string, startOverride: number | null, initialLoca
     const candidates = [...session.streams.slice(index + 1), ...session.streams.slice(0, index)];
     const next = candidates.find(stream => !failedStreams.current.has(stream.id));
     if (!next) return false;
+    if (session.reusedCandidate) {
+      switchFrom.current = session.sessionId;
+      rejectedStream.current = current;
+    }
     requestStream(next.id, at);
     return true;
   };
