@@ -75,7 +75,7 @@ function useSession(episodeId: string, startOverride: number | null, initialLoca
   const [location, setLocation] = useState(initialLocation);
   const [error, setError] = useState<string | null>(null);
   const [attempt, setAttempt] = useState(0);
-  const [streamId, setStreamId] = useState<string | undefined>();
+  const streamId = useRef<string | undefined>(undefined);
   const [compatible, setCompatible] = useState(compatibilityPlayback);
   const [audioTrackId, setAudioTrackId] = useState<string | undefined>();
   const resumeAt = useRef<number | null>(startOverride);
@@ -105,13 +105,14 @@ function useSession(episodeId: string, startOverride: number | null, initialLoca
       initialSession.current = false;
       const result = await api<Session>("/playback", {
         method: "POST",
-        body: { episodeId, prepareId, previousSessionId, capabilities: detectCapabilities(compatible), audioTrackId, streamId, ...(location !== "auto" ? { location } : {}), ...(resumeAt.current !== null ? { startPosition: resumeAt.current } : {}) }
+        body: { episodeId, prepareId, previousSessionId, capabilities: detectCapabilities(compatible), audioTrackId, streamId: streamId.current, ...(location !== "auto" ? { location } : {}), ...(resumeAt.current !== null ? { startPosition: resumeAt.current } : {}) }
       });
       created = result;
       if (cancelled) await retirePlayback(result.sessionId, result.runtimeDependent);
       else {
         // Reopening a stream or switching audio belongs to the current viewing. A later hide still wins.
         if (viewing.current?.episodeId !== episodeId) viewing.current = { episodeId, continueVisibility: result.continueVisibility, watchRevision: result.watchRevision };
+        streamId.current = result.streamId;
         rememberPlaybackFormat(result);
         setSession({ ...result, ...viewing.current, resumeFromHistory });
       }
@@ -121,18 +122,22 @@ function useSession(episodeId: string, startOverride: number | null, initialLoca
       releasePrevious();
       if (created && created.sessionId !== switchFrom.current) void retirePlayback(created.sessionId, created.runtimeDependent);
     };
-  }, [episodeId, audioTrackId, streamId, compatible, attempt, location, nextPreparation, queryClient]);
+  }, [episodeId, audioTrackId, compatible, attempt, location, nextPreparation, queryClient]);
 
-  const switchAudio = (id: string, at: number) => { failedStreams.current.clear(); resumeAt.current = at; setSession(null); setAudioTrackId(id); };
+  const requestStream = (id: string | undefined, at: number) => {
+    streamId.current = id;
+    resumeAt.current = at;
+    setSession(null);
+    setAttempt(n => n + 1);
+  };
+  const switchAudio = (id: string, at: number) => { failedStreams.current.clear(); requestStream(streamId.current, at); setAudioTrackId(id); };
   const switchStream = (id: string, at: number) => {
     // Only an explicit switch from a healthy source can carry its candidates into the next POST.
     if (session && !session.runtimeDependent && !session.saved && !failedStreams.current.has(session.streamId ?? '0')) {
       switchFrom.current = session.sessionId;
     }
     failedStreams.current.clear();
-    resumeAt.current = at;
-    setSession(null);
-    setStreamId(id);
+    requestStream(id, at);
   };
   const advanceStream = (at: number) => {
     if (!session?.streams?.length) return false;
@@ -143,12 +148,12 @@ function useSession(episodeId: string, startOverride: number | null, initialLoca
     const candidates = [...session.streams.slice(index + 1), ...session.streams.slice(0, index)];
     const next = candidates.find(stream => !failedStreams.current.has(stream.id));
     if (!next) return false;
-    resumeAt.current = at; setSession(null); setStreamId(next.id);
+    requestStream(next.id, at);
     return true;
   };
-  const switchCompatibility = (value: boolean, at: number) => { failedStreams.current.clear(); resumeAt.current = at; setCompatibilityPlayback(value); setSession(null); setCompatible(value); };
+  const switchCompatibility = (value: boolean, at: number) => { failedStreams.current.clear(); requestStream(streamId.current, at); setCompatibilityPlayback(value); setCompatible(value); };
   const retry = (at: number, recovering = false) => { if (!recovering) failedStreams.current.clear(); resumeAt.current = at; setSession(null); setAttempt(n => n + 1); };
-  const switchLocation = (value: PlaybackLocation, at: number) => { failedStreams.current.clear(); resumeAt.current = at; setSession(null); setStreamId(undefined); setAudioTrackId(undefined); setLocation(value); };
+  const switchLocation = (value: PlaybackLocation, at: number) => { failedStreams.current.clear(); requestStream(undefined, at); setAudioTrackId(undefined); setLocation(value); };
   return { retry, session, error, switchAudio, audioTrackId, switchStream, advanceStream, compatible, switchCompatibility, location, switchLocation };
 }
 
