@@ -26,7 +26,13 @@ const KEEPALIVE_PROGRESS_BYTES = 60 * 1024;
 /** Exit saves encode their still to this data URL length so it fits the keepalive budget. */
 export const KEEPALIVE_SCENE_LENGTH = 56 * 1024;
 let pendingProgressBytes = 0;
+const pendingSaves = new Map<string, { retry?: Promise<unknown> }>();
 export async function postProgress(update: ProgressUpdate, keepalive: boolean) {
+  const profile = currentProfileId();
+  const key = JSON.stringify([profile, update.episodeId]);
+  const save = { retry: pendingSaves.get(key)?.retry };
+  pendingSaves.set(key, save);
+  const current = () => pendingSaves.get(key) === save && profile === currentProfileId();
   const body = { ...update };
   let bytes = 0;
   if (keepalive) {
@@ -37,8 +43,27 @@ export async function postProgress(update: ProgressUpdate, keepalive: boolean) {
     }
     pendingProgressBytes += bytes;
   }
-  try { await api('/progress', { method: 'POST', body, keepalive }); }
-  finally { pendingProgressBytes -= bytes; }
+  const send = () => api('/progress', { method: 'POST', body, keepalive, profileId: profile ?? undefined });
+  try {
+    // If a smaller retry already left the browser, let it finish before sending newer progress.
+    if (save.retry) {
+      await save.retry.catch(() => {});
+      if (!current()) return;
+      save.retry = undefined;
+    }
+    try {
+      await send();
+    } catch (error) {
+      if (!(error instanceof ApiError) || error.status !== 413 || !body.scene) throw error;
+      if (!current()) return;
+      delete body.scene;
+      save.retry = send();
+      await save.retry;
+    }
+  } finally {
+    pendingProgressBytes -= bytes;
+    if (pendingSaves.get(key) === save) pendingSaves.delete(key);
+  }
 }
 
 export async function fetchResumeScene(path: string, profile: string, signal: AbortSignal) {

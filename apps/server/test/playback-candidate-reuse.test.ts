@@ -11,7 +11,7 @@ import { buildApp } from '../src/app.js';
 
 async function fixture(t: TestContext) {
   const dir = await mkdtemp(join(tmpdir(), 'moa-candidates-'));
-  const { app, db, remotePlayback, sources } = await buildApp({ dataDir: dir, mediaRoot: dir, webDir: dir }, false);
+  const { app, db, downloads, remotePlayback, sources } = await buildApp({ dataDir: dir, mediaRoot: dir, webDir: dir }, false);
   t.after(async () => { await app.close(); await rm(dir, { recursive: true }); });
   const viewer = async () => (await app.inject({ method: 'POST', url: '/api/profiles', payload: { name: 'Viewer' } })).json().id as string;
   const headers = { 'x-moa-profile': await viewer(), 'x-moa-device': randomUUID() };
@@ -44,7 +44,7 @@ async function fixture(t: TestContext) {
   const release = async (session: PlaybackSession) => {
     assert.equal((await app.inject({ method: 'DELETE', url: '/api/playback/'+session.sessionId, headers })).statusCode,204);
   };
-  return { app, db, remotePlayback, sources, viewer, headers, state, play, release };
+  return { app, db, downloads, remotePlayback, sources, viewer, headers, state, play, release };
 }
 
 test('manual switches reuse exactly one session list with fresh assets, tracks and resume position', async t => {
@@ -171,4 +171,54 @@ test('a cached stream that cannot open is resolved once more', async t => {
   const next = await play({ previousSessionId:first.sessionId,streamId:'1' });
   assert.equal(next.streamId,'1');
   assert.equal(state.calls,2);
+});
+
+test('only a reused selection rejected on its first media GET can be refreshed, once', async t => {
+  const { app, play, release, state, headers } = await fixture(t);
+  for (const status of [403, 410, 502, 200]) {
+    state.qualities = ['720p', '1080p'];
+    const first = await play();
+    const reused = await play({ previousSessionId: first.sessionId, streamId: '1' });
+    await release(first);
+    assert.equal(reused.reusedCandidate, true);
+    const calls = state.calls;
+    state.status = status;
+    await app.inject({ url: reused.subtitles[0].url, headers });
+    await app.inject({ url: reused.url, headers });
+    state.status = 403;
+    await app.inject({ url: reused.url, headers }); // A later denial cannot arm another refresh.
+    state.qualities = ['1080p', '720p'];
+    const refresh = () => app.inject({ method: 'POST', url: '/api/playback', headers, payload: {
+      episodeId: 'ep-a', capabilities: { h264: true, hevc: false, av1: false }, previousSessionId: reused.sessionId,
+      streamId: '1', startPosition: 27, refreshRejectedCandidate: true
+    } });
+    if (status === 403 || status === 410) {
+      const response = await refresh();
+      assert.equal(response.statusCode, 200, response.body);
+      const fresh = response.json<PlaybackSession>();
+      assert.equal(fresh.streamId, '0');
+      assert.equal(fresh.startPosition, 27);
+      assert.equal(fresh.reusedCandidate, undefined);
+      assert.equal(state.calls, calls + 1);
+      await release(fresh);
+    } else assert.equal(state.calls, calls);
+    const before = state.calls;
+    assert.equal((await refresh()).statusCode, 409);
+    assert.equal(state.calls, before);
+    await release(reused);
+  }
+});
+
+test('refresh preserves the selected index for candidates with generated server labels', async t => {
+  const { app, downloads, play, state, headers } = await fixture(t);
+  state.qualities = ['', ''];
+  const first = await play();
+  const selected = first.streamId === '0' ? '1' : '0';
+  const reused = await play({ previousSessionId: first.sessionId, streamId: selected });
+  state.status = 410;
+  await app.inject({ url: reused.url, headers });
+  t.mock.method(downloads, 'withSaved', () => assert.fail('refresh must reopen the rejected remote selection'));
+  const fresh = await play({ previousSessionId: reused.sessionId, streamId: selected, refreshRejectedCandidate: true });
+  assert.equal(fresh.streamId, selected);
+  assert.equal(state.calls, 2);
 });

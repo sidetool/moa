@@ -127,3 +127,53 @@ test('exact lookup uses the verified seek and nearby lookup uses the presentatio
   assert.equal(cache.nearest(31.95, 0, true), undefined);
   assert.equal(cache.nearest(40), undefined);
 });
+
+test('a slow video I-frame track yields its decoder before the settled seek attaches', async t => {
+  const { video, decoder } = gesture(t, 'application/vnd.apple.mpegurl');
+  const attached = new Set(), counts = [];
+  function attach(element) { attached.add(element); counts.push(attached.size); }
+  Object.defineProperty(video, 'src', { set(value) { if (value) attach(video); else attached.delete(video); } });
+  globalThis.window = Object.assign(new EventTarget(), { setTimeout, clearTimeout });
+  globalThis.location = new URL('https://player.invalid/');
+  globalThis.document = { cookie: '', querySelector: () => null, createElement: () => ({}) };
+  t.after(() => { delete globalThis.window; delete globalThis.location; delete globalThis.document; });
+  const { sourceTrack } = await import('../src/player/playback/preview-source-track.ts');
+  const { recordPreviewMaster } = await import('../src/player/playback/preview-playlists.ts');
+  const url = new URL('/api/playback/slow/remote/master', location).href;
+  class Loader {
+    load(ctx, config, cb) { cb.onSuccess({ data: '#EXTM3U', url }, {}, ctx); }
+  }
+  class Main {
+    static Events = {};
+    url = url;
+    config = { loader: Loader };
+    latestLevelDetails = { fragments: [{}] };
+    iframeVariants = [{ url: url.replace('master', 'iframes'), videoCodec: 'avc1' }];
+    createIFramePlayer() {
+      let media;
+      return {
+        once() {}, on() {}, // Deliberately never signal MEDIA_ATTACHED or deliver a frame.
+        attachMedia(el) { media = el; attach(el); },
+        destroy() { attached.delete(media); }
+      };
+    }
+  }
+  const manifest = recordPreviewMaster('slow', Loader);
+  manifest.bind(new Main());
+  new manifest.pLoader().load({ type: 'manifest', url }, {}, { onSuccess() {} });
+  t.after(manifest.release);
+  const track = sourceTrack('slow', {}, () => assert.fail('unexpected frame'), decoder.borrowVideo);
+  track.update(12);
+  decoder.update(12, false);
+  t.mock.timers.tick(32);
+  assert.equal(attached.size, 1);
+  assert.ok(!attached.has(video));
+  decoder.update(12, true);
+  t.mock.timers.tick(32);
+  assert.ok(attached.has(video));
+  assert.deepEqual(counts, [1, 1]);
+  // Late discovery after the precise pipeline has started cannot take the decoder back.
+  assert.equal(sourceTrack('slow', {}, () => {}, decoder.borrowVideo), undefined);
+  track.dispose(); decoder.dispose();
+  assert.equal(attached.size, 0);
+});

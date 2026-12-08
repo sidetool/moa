@@ -74,6 +74,8 @@ async function proxyFixture(t: TestContext, scheme: string, port: number, pins: 
 }
 
 for (const route of ['direct', 'http', 'socks5']) test(route + ' reuses only fully read responses on the same validated pin', { timeout: 15_000 }, async t => {
+  let preview = false;
+  const referer = 'https://cdn.test/page?sig=fixture';
   const server = httpsServer({ key, cert }, (req, res) => {
     const tls = req.socket as TLSSocket;
     const hostname = req.url === '/key' ? 'alt.test' : 'cdn.test';
@@ -84,10 +86,13 @@ for (const route of ['direct', 'http', 'socks5']) test(route + ' reuses only ful
       res.writeHead(302, {location:'https://alt.test:' + port + '/key'}).end();
       return;
     }
-    if (req.url === '/key') {
+    if (req.url === '/key' || req.url === '/return') {
+      assert.equal(req.headers['x-provider-token'], preview ? undefined : 'fixture');
+      assert.equal(req.headers.referer, preview ? 'https://cdn.test/' : referer);
       assert.equal(req.headers.cookie, undefined);
       assert.equal(req.headers.authorization, undefined);
     }
+    if (req.url === '/key') { res.writeHead(302, {location:'https://cdn.test:' + port + '/return'}).end(); return; }
     assert.equal(req.headers.range, 'bytes=0-1');
     res.writeHead(206, { 'Content-Length': 2, 'Content-Range': 'bytes 0-1/20' });
     if (req.url === '/partial') res.write('a'); else res.end('ok');
@@ -153,12 +158,16 @@ for (const route of ['direct', 'http', 'socks5']) test(route + ' reuses only ful
   abandoned.destroy(); await destroyed;
   await whole();
   assert.equal(sockets, 4);
-  const redirected = await publicStream('https://cdn.test:' + port + '/redirect',
-    {range:'bytes=0-1', cookie:'fixture=1', authorization:'Bearer fixture'}, new AbortController().signal, proxy, pool);
-  assert.equal(redirected.credentialsStripped,true);
-  assert.equal(redirected.url, 'https://alt.test:' + port + '/key');
-  for await (const _chunk of redirected.response) { /* Fully consume before closing the session. */ }
-  assert.equal(sockets, 5);
+  for (const purpose of ['playback', 'preview'] as const) {
+    preview = purpose === 'preview';
+    const redirected = await publicStream('https://cdn.test:' + port + '/redirect',
+      {range:'bytes=0-1', cookie:'fixture=1', authorization:'Bearer fixture', 'x-provider-token':'fixture', referer},
+      new AbortController().signal, proxy, pool, preview ? purpose : undefined);
+    assert.equal(redirected.credentialsStripped,true);
+    assert.equal(redirected.url, 'https://cdn.test:' + port + '/return');
+    for await (const _chunk of redirected.response) { /* Fully consume before the next checkout. */ }
+    if (!preview) assert.equal(sockets, 6);
+  }
   const idleClosed = new Promise<void>(resolve => lastSocket.once('close', resolve));
   pool.close();
   await idleClosed;

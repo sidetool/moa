@@ -392,6 +392,8 @@ export interface PlaybackSession {
   previewSheet?: { url: string; interval: number; columns: number; rows: number; width: number; height: number };
   /** APK process must stay alive; client sends heartbeats while paused and can recreate an expired session once. */
   runtimeDependent?: boolean;
+  /** The first upstream media request may need a fresh extraction for this selection. */
+  reusedCandidate?: boolean;
   sessionId: string;
   episodeId: string;
   /** Shown in the player's title bar. */
