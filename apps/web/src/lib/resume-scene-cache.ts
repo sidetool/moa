@@ -1,0 +1,49 @@
+import { currentProfileId, fetchResumeScene } from "./api";
+import { sceneSessionState, subscribeResumeScenes } from "../player/playback/resume-scene";
+
+/**
+ * Continue Watching scenes are private (no-store), so the browser cache cannot keep them.
+ * Keep decoded object URLs for this page session instead: returning Home shows them at once.
+ * Keys carry account, profile, episode, save time and position, so a newer save is a new entry.
+ */
+const LIMIT = 40;
+const scenes = new Map<string, string>();
+const pending = new Map<string, Promise<string>>();
+let generation = 0;
+
+function clear() {
+  generation++;
+  for (const url of scenes.values()) URL.revokeObjectURL(url);
+  scenes.clear();
+  pending.clear();
+}
+// Sign-out, forgetting scenes and profile switches in another tab all drop what this tab holds.
+if (typeof window !== "undefined") subscribeResumeScenes(clear);
+
+export function cachedResumeScene(key: string) {
+  const url = scenes.get(key);
+  if (url) { scenes.delete(key); scenes.set(key, url); }
+  return url;
+}
+
+export function loadResumeScene(key: string, path: string, profile: string): Promise<string> {
+  const cached = cachedResumeScene(key);
+  if (cached) return Promise.resolve(cached);
+  const running = pending.get(key);
+  if (running) return running;
+  const started = generation;
+  // Not tied to one card: a swipe or quick navigation keeps the read so the next mount can use it.
+  const work = fetchResumeScene(path, profile, AbortSignal.timeout(20_000)).then(blob => {
+    if (started !== generation || sceneSessionState() !== "current" || currentProfileId() !== profile) throw new Error("stale-resume-scene");
+    const url = URL.createObjectURL(blob);
+    scenes.set(key, url);
+    while (scenes.size > LIMIT) {
+      const [oldest, old] = scenes.entries().next().value!;
+      scenes.delete(oldest);
+      URL.revokeObjectURL(old);
+    }
+    return url;
+  }).finally(() => { if (pending.get(key) === work) pending.delete(key); });
+  pending.set(key, work);
+  return work;
+}

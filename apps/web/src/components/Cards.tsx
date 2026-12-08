@@ -4,7 +4,8 @@ import { Info, Play } from "lucide-react";
 import { Link, useNavigate } from "react-router-dom";
 import type { MediaCard } from "@moa/shared";
 import { Artwork } from "./Artwork";
-import { currentProfileId, fetchResumeScene } from "../lib/api";
+import { currentProfileId } from "../lib/api";
+import { cachedResumeScene, loadResumeScene } from "../lib/resume-scene-cache";
 import { sceneSessionState, subscribeResumeScenes } from "../player/playback/resume-scene";
 import { ProgressBar, Skeleton } from "./ui";
 import { TYPE_LABEL, cx } from "../lib/format";
@@ -53,19 +54,14 @@ export function RankCard({ card, rank, eager }: { card: MediaCard; rank: number;
   );
 }
 
-function ResumeArtwork({ path, profile, card, anchor, eager }: { path: string; profile: string; card: MediaCard; anchor: RefObject<HTMLAnchorElement | null>; eager?: boolean }) {
-  const [image, setImage] = useState<string | null>();
+function ResumeArtwork({ sceneKey, path, profile, card, anchor, eager }: { sceneKey: string; path: string; profile: string; card: MediaCard; anchor: RefObject<HTMLAnchorElement | null>; eager?: boolean }) {
+  // A scene already read in this session shows at once; otherwise the title art holds the slot until it arrives.
+  const [ready] = useState(() => cachedResumeScene(sceneKey));
+  const [image, setImage] = useState<string | null | undefined>(ready);
   useEffect(() => {
-    const controller = new AbortController();
-    let objectUrl: string | undefined;
-    const load = async () => {
-      try {
-        const blob = await fetchResumeScene(path, profile, controller.signal);
-        if (controller.signal.aborted || sceneSessionState() !== 'current' || currentProfileId() !== profile) return;
-        objectUrl = URL.createObjectURL(blob);
-        setImage(objectUrl);
-      } catch { if (!controller.signal.aborted) setImage(null); }
-    };
+    if (ready) return;
+    let alive = true;
+    const load = () => loadResumeScene(sceneKey, path, profile).then(url => { if (alive) setImage(url); }, () => { if (alive) setImage(null); });
     // Scene reads need the profile header, so they cannot use native image laziness. A row clips its
     // off-screen cards, so observe against the row track and start about two cards ahead of a swipe.
     const node = anchor.current;
@@ -76,13 +72,10 @@ function ResumeArtwork({ path, profile, card, anchor, eager }: { path: string; p
     }, track ? { root: track, rootMargin: `0px ${ahead}px` } : undefined) : undefined;
     if (observer && anchor.current) observer.observe(anchor.current);
     else void load();
-    return () => {
-      observer?.disconnect();
-      controller.abort();
-      if (objectUrl) URL.revokeObjectURL(objectUrl);
-    };
-  }, [path, profile, anchor]);
-  return <Artwork src={image ?? undefined} fallbackSrc={image === undefined ? undefined : [card.backdrop, card.poster]} title={card.title} ratio="landscape" width={640} eager={eager} />;
+    return () => { alive = false; observer?.disconnect(); };
+  }, [ready, sceneKey, path, profile, anchor]);
+  if (ready) return <Artwork src={ready} fallbackSrc={[card.backdrop, card.poster]} title={card.title} ratio="landscape" width={640} eager={eager} />;
+  return <Artwork src={card.backdrop} fallbackSrc={card.poster} overlaySrc={image ?? undefined} title={card.title} ratio="landscape" width={640} eager={eager} />;
 }
 
 /** 16:9 card for "continue watching": one tap resumes, or starts the next episode after a finished one. */
@@ -98,7 +91,7 @@ export function LandscapeCard({ card, eager, resumeAccountId, showResumeScene = 
     <div className={cx("card landscape-card", card.badge === "LIVE" && "live-card")}>
       <Link ref={anchor} data-detail-intent={resume || card.episodePreview ? undefined : card.id} to={resume?.path ?? `/title/${encodeURIComponent(card.id)}`} state={resume ? undefined : cardState(card)} className="card-frame" aria-label={[card.title, resume?.label, action].filter(Boolean).join(" · ")}>
         {scene && profile && resumeAccountId
-          ? <ResumeArtwork key={JSON.stringify([resumeAccountId, profile, target?.episodeId, target?.updatedAt, target?.position, scene])} path={scene} profile={profile} card={card} anchor={anchor} eager={eager} />
+          ? <ResumeArtwork key={JSON.stringify([resumeAccountId, profile, target?.episodeId, target?.updatedAt, target?.position, scene])} sceneKey={JSON.stringify([resumeAccountId, profile, target?.episodeId, target?.updatedAt, target?.position, scene])} path={scene} profile={profile} card={card} anchor={anchor} eager={eager} />
           : <Artwork src={card.backdrop} fallbackSrc={card.poster} labelFallback={showResumeScene || !card.backdrop} title={card.title} ratio="landscape" width={640} eager={eager} />}
         {card.badge === "LIVE" && <span className="card-badge">LIVE</span>}
         <span className="card-play" aria-hidden="true"><Play size={22} fill="currentColor" /></span>
