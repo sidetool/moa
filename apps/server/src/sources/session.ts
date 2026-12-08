@@ -1,3 +1,4 @@
+import { SourceDocuments, type DocumentContext } from './documents.js';
 import { createHash } from 'node:crypto';
 import { compatibilityHttp, publicUrl, type SourceWebViewRequest } from './extensions/index.js';
 import type { CompatibilityHttpInput } from './extensions/index.js';
@@ -58,6 +59,7 @@ function challenge(response: Response) {
 
 /** Host-only memory. Nothing here is serialized into guest state, logs, or the database. */
 export class SourceSessions {
+  readonly documents = new SourceDocuments();
   private rows = new Map<string, Row>();
   private reaper = setInterval(() => this.prune(), 60_000).unref();
   constructor(private authenticate: (scope: string, proxy: string | undefined, request: SourceWebViewRequest, signal: AbortSignal) => Promise<unknown>,
@@ -66,7 +68,10 @@ export class SourceSessions {
     return createHash('sha256').update(JSON.stringify([scope, proxy || '', new URL(publicUrl(url)).origin])).digest('hex');
   }
   private prune() {
-    for (const [key, row] of this.rows) if (!row.refresh && Date.now() - row.touched > TTL) this.rows.delete(key);
+    for (const [key, row] of this.rows) if (!row.refresh && Date.now() - row.touched > TTL) {
+      this.documents.clear(row.scope);
+      this.rows.delete(key);
+    }
   }
   private row(scope: string, proxy: string | undefined, url: string) {
     this.prune(); const key = this.key(scope, proxy, url); let row = this.rows.get(key);
@@ -74,6 +79,7 @@ export class SourceSessions {
       if (this.rows.size >= MAX_ROWS) {
         const oldest = [...this.rows].filter(([, r]) => !r.refresh).sort((a, b) => a[1].touched - b[1].touched)[0];
         if (!oldest) throw new Error('source_rate_limited');
+        this.documents.clear(oldest[1].scope);
         this.rows.delete(oldest[0]);
       }
       row = { scope, origin: new URL(url).origin, touched: Date.now(), generation: 0, cooldown: 0, waiters: 0 }; this.rows.set(key, row);
@@ -88,9 +94,11 @@ export class SourceSessions {
     const host = new URL(url).hostname;
     const row = this.row(scope, proxy, url);
     row.state = { userAgent: value.userAgent, engine: value.engine, cookies: value.cookies.filter(c => validCookie(c, host) && !expired(c)).map(c => ({ ...c })) };
+    this.documents.clear(scope);
     row.generation++; row.cooldown = 0;
   }
   clear(scope?: string) {
+    this.documents.clear(scope);
     for (const [key, row] of this.rows) if (!scope || row.scope === scope) { row.abort?.abort(new Error('source_cancelled')); this.rows.delete(key); }
   }
   has(scope: string, proxy: string | undefined, url: string) {
@@ -130,9 +138,14 @@ export class SourceSessions {
       if (--row.waiters === 0) row.abort?.abort(new Error('source_cancelled'));
     }
   }
-  async request(scope: string, proxy: string | undefined, input: CompatibilityHttpInput, signal: AbortSignal, maximum = 4 * 1024 * 1024): Promise<Response> {
+  async request(scope: string, proxy: string | undefined, input: CompatibilityHttpInput, signal: AbortSignal, maximum = 4 * 1024 * 1024, documents?: DocumentContext): Promise<Response> {
     const opt = input.options?.browserSession;
-    if (!opt) return this.transport(input, signal, [], maximum, proxy);
+    if (!opt) {
+      const load = (requestSignal: AbortSignal) => this.transport(input, requestSignal, [], maximum, proxy);
+      return documents ? this.documents.request(scope, proxy, documents, input, signal, load) : load(signal);
+    }
+    // This branch injects vault credentials before each send and strips Set-Cookie afterwards.
+    // Keep the entire challenge/redirect exchange outside document sharing.
     const deadline = AbortSignal.timeout(115_000);
     signal = AbortSignal.any([signal, deadline]);
     const target = new URL(publicUrl(input.url)), bootstrap = new URL(publicUrl(opt.url));
@@ -166,7 +179,10 @@ export class SourceSessions {
       const response = await this.transport({ ...input, url: url.href, method, body, headers: outbound,
         options: { ...input.options, followRedirects: false, maxRedirects: 0 } }, signal, [], remaining, proxy, false);
       remaining -= response.bytes.length;
-      if (same) setCookies(state, url, response.headers['set-cookie']);
+      if (same && response.headers['set-cookie']) {
+        this.documents.clear(row.scope);
+        setCookies(state, url, response.headers['set-cookie']);
+      }
       const safeHeaders = { ...response.headers }; delete safeHeaders['set-cookie']; delete safeHeaders['set-cookie2'];
       if (!redirects.has(response.statusCode) || input.options?.followRedirects === false) return { ...response, headers: safeHeaders };
       if (n === max || !response.headers.location) throw new Error('source_redirect_limit');
