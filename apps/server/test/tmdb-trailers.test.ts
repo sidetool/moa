@@ -56,3 +56,41 @@ test('normal metadata refresh stores multiple candidates while preserving first-
     assert.equal(f.detail().trailer,'A'.repeat(11));assert.deepEqual(f.detail().trailers,['A'.repeat(11),'B'.repeat(11)]);
   }finally{await f.close();}
 });
+
+test('recognizes explicitly labelled official Korean trailers filed among supplemental videos', () => {
+  const clip = (id: string, name: string, fields = {}) => video(id.repeat(11), {
+    type: 'Clip', iso_639_1: 'ko', name, ...fields,
+  });
+  assert.deepEqual(trailerCandidates([clip('A', '공식 티저 예고편', {type:'Featurette'}), clip('B', '메인 예고편'),
+    clip('C', '메인 예고편 제작기'), clip('D', '인터뷰'), clip('E', '예고편', { official:false }),
+    clip('F', '예고편', { iso_639_1:'en' }), video('G'.repeat(11))]), ['A','B','G'].map(id => id.repeat(11)));
+});
+
+test('shorts keep legacy playback usable while upgrading issuer evidence once in the background',async()=>{
+  const gate=Promise.withResolvers<Response>();
+  let calls=0;
+  const f=await fixture(async()=>{calls++;return gate.promise;});
+  try {
+    const old='O'.repeat(11),en='E'.repeat(11);
+    f.db.run('UPDATE tmdb_titles SET card=?,detail=?',JSON.stringify({title:'별의 노래',adult:false}),JSON.stringify({trailers:[old]}));
+    const first=await f.tmdb.shortTrailers('movie',10);
+    assert.deepEqual(first.trailers,[old]);assert.equal(first.search,undefined);
+    await f.tmdb.shortTrailers('movie',10);assert.equal(calls,1);
+    gate.resolve(Response.json({title:'별의 노래',adult:false,release_date:'2024-01-01',production_companies:[{name:'Example Pictures'}],
+      videos:{results:[video(en)]}}));
+    await new Promise<void>(resolve=>setImmediate(resolve));
+    const fresh=await f.tmdb.shortTrailers('movie',10);
+    assert.deepEqual(fresh.search,{title:'별의 노래',year:2024,publishers:['Example Pictures']});
+    assert.deepEqual(fresh.trailers,[en]);assert.equal(fresh.englishFallback,en);assert.equal(calls,1);
+  } finally {await f.close();}
+});
+
+test('existing official Korean clips suppress external search on cold shorts metadata',async()=>{
+  const ko='K'.repeat(11);
+  const f=await fixture(async()=>Response.json({name:'별의 노래',adult:false,first_air_date:'2024-03-01',
+    networks:[{name:'Example'}], videos:{results:[video(ko,{iso_639_1:'ko',type:'Clip',name:'공식 예고편'})]}}));
+  try {
+    const result=await f.tmdb.shortTrailers('tv',11);
+    assert.deepEqual(result.trailers,[ko]);assert.equal(result.search,undefined);
+  } finally {await f.close();}
+});
