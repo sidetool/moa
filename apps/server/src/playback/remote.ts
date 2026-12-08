@@ -21,7 +21,7 @@ import type { OnlineSubtitles } from '../subtitles/online.js';
 import { ApiFailure } from '../util.js';
 
 const token = () => randomBytes(24).toString('base64url');
-interface Asset { role?: PreviewAsset; url: string; headers: Record<string,string>; subtitle?: 'ass' | 'vtt'; playlist?: string; subtitleText?: string; binary?: Buffer }
+interface Asset { role?: PreviewAsset; crossedOrigin?: boolean; url: string; headers: Record<string,string>; subtitle?: 'ass' | 'vtt'; playlist?: string; subtitleText?: string; binary?: Buffer }
 type RemoteEpisode = NonNullable<ReturnType<Sources['remoteEpisode']>>;
 interface SwitchContext { account: string; device?: string; location?: string; previousSessionId?: string; refreshRejectedCandidate?: boolean }
 interface CandidateList { videos: ExtractedVideos; key: string; until: number }
@@ -29,11 +29,11 @@ interface RemoteSession { firstMedia?: 'pending' | 'rejected'; owner?: SwitchCon
 function streamLabel(video: SourceVideo, index: number) {
   return video.quality || `서버 ${index + 1}`;
 }
-function childHeaders(item: SourceVideo, target: string, fallbackOrigin?: string) {
+function sourceChild(item: SourceVideo, url: string, fallbackOrigin?: string): Asset {
   const headers = item.headers || {};
   const source = URL.parse(item.url.startsWith('https:') ? item.url : item.originalUrl || fallbackOrigin || '');
-  return source?.protocol === 'https:' && !source.username && !source.password && source.origin === new URL(target).origin
-    ? headers : crossOriginHeaders(headers);
+  return source?.protocol === 'https:' && !source.username && !source.password && source.origin === new URL(url).origin
+    ? { url, headers } : { url, headers: crossOriginHeaders(headers, 'playback'), crossedOrigin: true };
 }
 /** Parse cue boundaries even when an extension removes blank lines while decrypting SRT. */
 function subtitleVtt(text: string) {
@@ -104,19 +104,18 @@ export class RemotePlayback {
     // Inline playlists have no network base; every remote URI was required to be absolute HTTPS.
     const body = rewritePlaylist(parsed.body, 'https://inline.invalid/', url => {
       const key = keys.get(url); if (key) return key;
-      return this.asset(id,s,{ url, headers: childHeaders(item, url) });
+      return this.asset(id,s,sourceChild(item, url));
     });
     const key = token(); s.assets.set(key, { url: '', headers: {}, playlist: body });
     return `/api/playback/${id}/remote/${key}`;
   }
-  private edl(id: string, s: RemoteSession, item: SourceVideo) {
+  private edl(id: string, s: RemoteSession, item: SourceVideo, streams: ReturnType<typeof parseEdl>) {
     const playlist = (body: string) => {
       const key = token(); s.assets.set(key, { url: '', headers: {}, playlist: body });
       return `/api/playback/${id}/remote/${key}`;
     };
-    const streams = parseEdl(item.url);
     if (streams[0].type === 'audio' || streams.slice(1).some(t => t.type !== 'audio')) throw new ApiFailure(502, 'unsupported-edl-streams');
-    const media = (stream: ReturnType<typeof parseEdl>[number]) => playlist(edlPlaylist(stream, url => this.asset(id,s,{ url, headers: childHeaders(item, url, streams[0].segments[0].url) })));
+    const media = (stream: ReturnType<typeof parseEdl>[number]) => playlist(edlPlaylist(stream, url => this.asset(id,s,sourceChild(item, url, streams[0].segments[0].url))));
     const audio = streams.slice(1).map((stream,i) => ({ url: media(stream), label: `Audio ${i+1}` }));
     for (const track of (item.audios || []).slice(0,16)) {
       if (!track.file.startsWith('edl://')) throw new ApiFailure(502, 'unsupported-edl-audio');
@@ -225,6 +224,7 @@ export class RemotePlayback {
     const live = Boolean(source.live), id = token();
     const state: RemoteSession = { firstMedia: reusedCandidate ? 'pending' : undefined, owner, candidates, apkLease: videos.apkLease, proxy: this.sources.proxy(mapping.source_id), profile, touched: this.clock(), renewAt: this.clock()+45_000, assets: new Map(), reverse: new Map(), abort: new AbortController(), response: {} as PlaybackSession };
     const headers = item.headers || {};
+    const edlStreams = item.url.startsWith('edl://') ? parseEdl(item.url) : undefined;
     const mime = item.url.startsWith('edl://') ? 'application/vnd.apple.mpegurl' : /\.mp4(?:\?|$)/i.test(item.url) ? 'video/mp4' : /\.webm(?:\?|$)/i.test(item.url) ? 'video/webm' : 'application/vnd.apple.mpegurl';
     let inlineBytes=0;
     const subtitles: SubtitleTrack[] = (item.subtitles || []).slice(0,32).flatMap((track,i) => {
@@ -243,11 +243,11 @@ export class RemotePlayback {
       const format = /\.(ass|ssa)(?:\?|$)/i.test(track.file) ? 'ass' : 'vtt';
       // HLS subtitle renditions are handled by hls.js, not a standalone <track>.
       if (/\.m3u8(?:\?|$)/i.test(track.file)) return [];
-      return [{ id: `extension-${i}`, label: track.label || `자막 ${i+1}`, lang: /한국|korean|\bko\b/i.test(track.label) ? 'ko' : undefined, format, source: 'extension', url: this.asset(id,state,{ url: track.file, headers: childHeaders(item, track.file), subtitle: format }) }];
+      return [{ id: `extension-${i}`, label: track.label || `자막 ${i+1}`, lang: /한국|korean|\bko\b/i.test(track.label) ? 'ko' : undefined, format, source: 'extension', url: this.asset(id,state,{ ...sourceChild(item, track.file, edlStreams?.[0].segments[0].url), subtitle: format }) }];
     });
     const saved = this.online?.saved(episodeId) || [];
     subtitles.unshift(...saved.map((row,i) => ({ ...this.online!.track(row, `/api/playback/${id}/subtitles/${row.id}.${row.format}`), default: i === 0 })));
-    state.response = { ...(reusedCandidate && { reusedCandidate }), supportsResumeScenes: !live, ...(videos.apkLease ? { runtimeDependent: true } : {}), sessionId: id, episodeId, mediaId: detail.id, mediaTitle: detail.title, mediaType: playbackMediaType(this.db, detail.id, detail.type), episodeTitle: ep.title, ...(live || detail.type === 'movie' ? {} : { episodeLabel: `S${ep.season}:E${ep.number}` }), live, streams: videos.map((v,i) => ({ id: String(i), label: streamLabel(v, i), ...(heights[i] === undefined ? {} : { height: heights[i] }) })), streamId: String(index), mode: 'direct', mime, url: item.url.startsWith('data:') ? this.inlineHls(id,state,item) : item.url.startsWith('edl://') ? this.edl(id,state,item) : this.asset(id,state,{ url: item.url, headers }), duration: ep.duration || 0, startPosition: live ? 0 : startOverride ?? (ep.progress?.completed ? 0 : ep.progress?.position || 0), subtitles, audioTracks: [], next: !live && next ? { episodeId: next.id, title: detail.title, label: next.title, thumb: next.thumb } : null };
+    state.response = { ...(reusedCandidate && { reusedCandidate }), supportsResumeScenes: !live, ...(videos.apkLease ? { runtimeDependent: true } : {}), sessionId: id, episodeId, mediaId: detail.id, mediaTitle: detail.title, mediaType: playbackMediaType(this.db, detail.id, detail.type), episodeTitle: ep.title, ...(live || detail.type === 'movie' ? {} : { episodeLabel: `S${ep.season}:E${ep.number}` }), live, streams: videos.map((v,i) => ({ id: String(i), label: streamLabel(v, i), ...(heights[i] === undefined ? {} : { height: heights[i] }) })), streamId: String(index), mode: 'direct', mime, url: item.url.startsWith('data:') ? this.inlineHls(id,state,item) : edlStreams ? this.edl(id,state,item,edlStreams) : this.asset(id,state,{ url: item.url, headers }), duration: ep.duration || 0, startPosition: live ? 0 : startOverride ?? (ep.progress?.completed ? 0 : ep.progress?.position || 0), subtitles, audioTracks: [], next: !live && next ? { episodeId: next.id, title: detail.title, label: next.title, thumb: next.thumb } : null };
     this.sessions.set(id,state); return state.response;
     } catch(error) { this.sources.apk?.release(videos.apkLease); throw error; }
   }
@@ -274,8 +274,12 @@ export class RemotePlayback {
     const firstMedia = s.firstMedia === 'pending' && !asset.subtitle && !asset.role;
     if (firstMedia) s.firstMedia = undefined;
     let upstream: Awaited<ReturnType<typeof publicStream>>;
-    try { upstream = new URL(asset.url).origin === APK_RELAY ? await this.sources.apk.stream(asset.url,s.apkLease,req.headers.range,signal) : await this.transport(asset.url, { ...asset.headers, ...(req.headers.range ? { Range: req.headers.range } : {}) },signal,s.proxy,s.pool ??= new StreamPool()); }
-    catch {
+    try {
+      const headers = { ...asset.headers, ...(req.headers.range ? { Range: req.headers.range } : {}) };
+      upstream = new URL(asset.url).origin === APK_RELAY
+        ? await this.sources.apk.stream(asset.url, s.apkLease, req.headers.range, signal)
+        : await this.transport(asset.url, headers, signal, s.proxy, s.pool ??= new StreamPool(), asset.role ? 'preview' : 'playback');
+    } catch {
       if (!signal.aborted) s.candidates = undefined;
       reply.raw.off('close',close);
       throw new ApiFailure(502,'stream-unavailable');
@@ -308,11 +312,15 @@ export class RemotePlayback {
         if (playlist) {
           const tracks: PreviewTrack[] | undefined = rootPlaylist ? [] : undefined;
           const origin = new URL(url).origin;
-          const redirected = upstream.credentialsStripped || new URL(asset.url).origin !== origin;
-          const publicHeaders = crossOriginHeaders(asset.headers);
-          body = rewritePlaylist(body,url,(target, role) => {
-            const headers = redirected || new URL(target).origin !== origin ? publicHeaders : asset.headers;
-            return this.asset(id,s,{ url: target, headers, role });
+          const crossedBefore = asset.crossedOrigin || upstream.credentialsStripped || new URL(asset.url).origin !== origin;
+          const playbackHeaders = crossOriginHeaders(asset.headers, 'playback');
+          const previewHeaders = crossOriginHeaders(asset.headers, 'preview');
+          body = rewritePlaylist(body,url,(target, childRole) => {
+            // Keys, maps and ordinary segment lines inherit the preview redirect policy too.
+            const role = childRole ?? (asset.role ? 'preview-resource' : undefined);
+            const crossedOrigin = crossedBefore || new URL(target).origin !== origin;
+            const headers = crossedOrigin ? (role ? previewHeaders : playbackHeaders) : asset.headers;
+            return this.asset(id,s,{ url: target, headers, role, ...(crossedOrigin && { crossedOrigin }) });
           }, asset.role, tracks);
           if (tracks) s.previewTracks = tracks;
         } else if (asset.subtitle === 'vtt' && !body.trimStart().startsWith('WEBVTT')) {

@@ -14,7 +14,7 @@ import { publicStream } from '../src/sources/extensions/stream.js';
 
 const tile = '#EXT-X-TILES:RESOLUTION=160x90,LAYOUT=4x3,DURATION=1.0';
 const master = [
-  '#EXTM3U', '#EXT-X-STREAM-INF:BANDWIDTH=999999', 'main.m3u8',
+  '#EXTM3U', '#EXT-X-STREAM-INF:BANDWIDTH=999999', 'https://other.invalid/main.m3u8',
   '#EXT-X-I-FRAME-STREAM-INF:BANDWIDTH=60000,CODECS="avc1.42e01e",URI="video-index"',
   '#EXT-X-IMAGE-STREAM-INF:RESOLUTION=160x90,URI="https://other.invalid/sheet-index",CODECS="jpeg",BANDWIDTH=10000',
   '#EXT-X-I-FRAME-STREAM-INF:CODECS="mjpg",URI="jpeg-index"',
@@ -54,14 +54,20 @@ test('observed renditions stay in the playback session, including extensionless 
   remotePlayback.sessions.set('fixture',state);
   const calls: string[] = [];
   let currentMaster = master, stripped = false, expectedPool: unknown;
-  t.mock.method(remotePlayback as unknown as {transport:typeof publicStream},'transport',async (url: string, sent: Record<string,string>, _signal: AbortSignal, proxy?: string, pool?:StreamPool) => {
+  let gatedStatus: number | undefined;
+  t.mock.method(remotePlayback as unknown as {transport:typeof publicStream},'transport',async (url: string, sent: Record<string,string>, _signal: AbortSignal, proxy?: string, pool?:StreamPool, purpose?: 'playback' | 'preview') => {
     calls.push(url);
     assert.equal(proxy,state.proxy); assert.ok(pool); expectedPool ??= pool; assert.equal(pool,expectedPool);
-    if (new URL(url).hostname === '127.0.0.1') return publicStream(url,sent,_signal,proxy,pool);
-    if (url.startsWith('https://other.invalid/') || new URL(url).pathname === '/sheet' || stripped && url !== original) {
-      assert.equal(sent['X-Provider-Token'],undefined); assert.equal(sent.Referer,'https://media.invalid/');
-      assert.equal(sent.Cookie,undefined); assert.equal(sent.Authorization,undefined);
-    } else { assert.equal(sent.Referer,assetHeaders.Referer); assert.equal(sent['X-Provider-Token'],'fixture'); assert.equal(sent.Cookie,assetHeaders.Cookie); assert.equal(sent.Authorization,assetHeaders.Authorization); }
+    if (new URL(url).hostname === '127.0.0.1') return publicStream(url,sent,_signal,proxy,pool,purpose);
+    const path = new URL(url).pathname;
+    const preview = !['/root/master.m3u8','/main.m3u8','/main-key','/segment'].includes(path);
+    assert.equal(purpose, preview ? 'preview' : 'playback');
+    const crossed = new URL(url).origin !== new URL(original).origin ||
+      ['/sheet','/main-key','/segment'].includes(path) || stripped && url !== original;
+    assert.equal(sent.Referer, preview && crossed ? 'https://media.invalid/' : assetHeaders.Referer);
+    assert.equal(sent['X-Provider-Token'], preview && crossed ? undefined : 'fixture');
+    assert.equal(sent.Cookie,crossed ? undefined : assetHeaders.Cookie);
+    assert.equal(sent.Authorization,crossed ? undefined : assetHeaders.Authorization);
     let body: Buffer | string, status = 200;
     const h: Record<string,string> = {'content-type':'application/octet-stream'};
     switch (new URL(url).pathname) {
@@ -74,6 +80,11 @@ test('observed renditions stay in the playback session, including extensionless 
       case '/root/fragment':
         assert.equal(sent.Range,`bytes=20-${19+fragment.length}`);
         status=206; body=fragment; h['content-range']=`bytes 20-${19+fragment.length}/${40+fragment.length}`; break;
+      case '/main.m3u8':
+        body = '#EXTM3U\n#EXT-X-I-FRAME-STREAM-INF:URI="gated"\n#EXT-X-KEY:METHOD=AES-128,URI="https://media.invalid/main-key"\n#EXTINF:2,\nhttps://media.invalid/segment';
+        break;
+      case '/gated': body=''; gatedStatus = status = sent['X-Provider-Token'] ? 200 : 403; break;
+      case '/main-key': case '/segment': body=Buffer.from('media'); break;
       case '/sheet-index': body=images; break;
       case '/key': body=Buffer.alloc(16); break;
       case '/sheet':
@@ -101,6 +112,15 @@ test('observed renditions stay in the playback session, including extensionless 
   assert.deepEqual(tracks.map(t=>t.kind),['iframe','image','iframe']);
   assert.deepEqual(tracks[1],{kind:'image',codecs:'jpeg',bandwidth:10000,width:160,height:90,url:tracks[1].url});
   for (const t of tracks) { assert.ok(t.url.startsWith(prefix)); assert.ok(result.body.includes('URI="'+t.url+'"')); }
+  const mainUrl = result.body.split('\n').find(line => line.startsWith(prefix))!;
+  const main = await get(mainUrl);
+  assert.equal(main.statusCode,200);
+  const gated = /#EXT-X-I-FRAME-STREAM-INF:URI="([^"]+)"/.exec(main.body)![1];
+  assert.equal((await get(gated)).statusCode,502);
+  assert.equal(gatedStatus,403);
+  const mainKey = /#EXT-X-KEY:[^\n]*URI="([^"]+)"/.exec(main.body)![1];
+  const segment = main.body.split('\n').find(line => line.startsWith(prefix))!;
+  for (const url of [mainKey, segment]) assert.equal((await get(url)).body, 'media');
   const list = await get(tracks[1].url);
   assert.match(list.headers['content-type'] as string,/mpegurl/); assert.ok(list.body.includes(tile)); assert.ok(list.body.includes(`#EXT-X-BYTERANGE:${jpeg.length}@8`));
   const keyUrl = /URI="([^"]+)"/.exec(list.body)![1];

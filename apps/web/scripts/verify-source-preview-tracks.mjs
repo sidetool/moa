@@ -69,11 +69,17 @@ try {
           res.end(JSON.stringify({ observed: true, tracks: [{ kind: 'image', url: '/api/playback/native/remote/track' }] }));
           return;
         }
-        const m = /^\/api\/playback\/(none|renewed|expired|tile|video|mjpg|native|slow)\/remote\/([\w-]+)$/.exec(req.url);
+        const m = /^\/api\/playback\/(none|renewed|expired|tile|video|mjpg|native|slow|denied-video)\/remote\/([\w-]+)$/.exec(req.url);
         if (!m) return next();
         const [, mode, key] = m;
         hits.set(mode + '/' + key, (hits.get(mode + '/' + key) || 0) + 1);
         try {
+          // RemotePlayback returns 502 when the preview origin rejects the restricted headers.
+          if ((mode === 'expired' || mode === 'denied-video') && key === 'track') {
+            res.statusCode = 502;
+            res.end();
+            return;
+          }
           if (mode === 'slow' && key === 'track') await new Promise(resolve => setTimeout(resolve, 800));
           const { type, body } = await asset(mode, key);
           res.setHeader('Content-Type', type);
@@ -84,7 +90,7 @@ try {
   });
   await server.listen();
   browser = await chromium.launch({ executablePath: process.env.MOA_BROWSER_EXECUTABLE, args: ['--autoplay-policy=no-user-gesture-required'] });
-  for (const mode of ['none', 'renewed', 'expired', 'tile', 'mjpg', 'video', 'slow']) {
+  for (const mode of ['none', 'renewed', 'expired', 'tile', 'mjpg', 'video', 'slow', 'denied-video']) {
     const page = await browser.newPage();
     await page.goto(server.resolvedUrls.local[0] + 'fixture');
     const result = await page.evaluate(async mode => {
@@ -136,6 +142,10 @@ try {
           frames.push([at, r > b ? 'red' : 'blue']);
         }, decoder.borrowVideo);
         track?.update(15.1);
+        if (mode === 'expired' || mode === 'denied-video') {
+          const trackUrl = new URL('/api/playback/' + mode + '/remote/track', location.href);
+          await until(() => performance.getEntriesByName(trackUrl.href).length > 0);
+        }
         if (mode === 'tile' || mode === 'mjpg' || mode === 'video') {
           await until(() => frames.length);
           track.update(5.1);

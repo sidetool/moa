@@ -39,8 +39,13 @@ async function openStream(url: URL, addr: LookupAddress, headers: Record<string,
   }
 }
 
-/** Only representation and range hints can follow a resource to another origin. */
-export function crossOriginHeaders(input: Record<string, string>) {
+type StreamPurpose = 'playback' | 'preview';
+
+export function crossOriginHeaders(input: Record<string, string>, purpose: StreamPurpose) {
+  if (purpose === 'playback') {
+    return Object.fromEntries(Object.entries(input).filter(([name]) => !/^(cookie|authorization)$/i.test(name)));
+  }
+  // Automatically fetched preview renditions only need representation and range hints.
   const headers: Record<string, string> = {};
   for (const [name, value] of Object.entries(input)) {
     const key = name.toLowerCase();
@@ -57,7 +62,7 @@ export function crossOriginHeaders(input: Record<string, string>) {
 }
 
 /** Stream large media without buffering it. Every redirect uses validated addresses for its own host. */
-export async function publicStream(address: string, input: Record<string, string>, signal: AbortSignal, proxy?: string, pool?: StreamPool): Promise<{ response: IncomingMessage; url: string; credentialsStripped?: boolean }> {
+export async function publicStream(address: string, input: Record<string, string>, signal: AbortSignal, proxy?: string, pool?: StreamPool, purpose: StreamPurpose = 'playback'): Promise<{ response: IncomingMessage; url: string; credentialsStripped?: boolean }> {
   let url = new URL(address);
   let credentialsStripped = false;
   let headers: Record<string, string> = { 'user-agent': 'Mozilla/5.0', 'accept-encoding': 'identity' };
@@ -84,7 +89,7 @@ export async function publicStream(address: string, input: Record<string, string
       const location = response.headers.location; response.destroy();
       if (!location || redirects === 5) throw new Error('source_redirect_limit');
       const next = new URL(location, url);
-      if (next.origin !== url.origin) { credentialsStripped = true; headers = { ...crossOriginHeaders(headers), 'accept-encoding': 'identity' }; }
+      if (next.origin !== url.origin) { credentialsStripped = true; headers = { ...crossOriginHeaders(headers, purpose), 'accept-encoding': 'identity' }; }
       url = next; continue;
     }
     return { response, url: url.href, ...(credentialsStripped && {credentialsStripped}) };

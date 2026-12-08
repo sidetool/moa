@@ -1,7 +1,7 @@
 import type { IncomingMessage } from 'node:http';
 import { ApiFailure } from '../util.js';
 
-export type PreviewAsset = 'image-list' | 'iframe-list' | 'image' | 'iframe-segment';
+export type PreviewAsset = 'image-list' | 'iframe-list' | 'image' | 'iframe-segment' | 'preview-resource';
 export interface PreviewTrack {
   kind: 'image' | 'iframe';
   url: string;
@@ -48,7 +48,7 @@ function previewDeclaration(line: string, base: string, map: Mapper, kind: Previ
   try {
     for (const uri of uris) {
       const primary = uri.name === 'URI';
-      const local = map(uri.target, primary ? role : undefined);
+      const local = map(uri.target, primary ? role : 'preview-resource');
       if (primary) url = local;
       rewritten += line.slice(pos, uri.start) + local;
       pos = uri.end;

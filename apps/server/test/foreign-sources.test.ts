@@ -23,7 +23,7 @@ test('EDL byte quoting, timings, stream partitions and explicit unsupported erro
 
 test('foreign matching, rule upgrades, Korean overlays/search/subtitle queries and EDL sessions', async () => {
   const temp = await mkdtemp(path.join(os.tmpdir(),'moa-foreign-test-')), db = new Store(temp), catalog = new Catalog(db);
-  const sources = new Sources(db,catalog,async () => ({ result: [{url:edl('video'),headers:{Referer:'https://player.example.com/'},audios:[{file:edl('audio'),label:'Japanese'}],subtitles:[{file:'https://cdn.test/en.ass',label:'English'}]}], changes:{} }));
+  const sources = new Sources(db,catalog,async () => ({ result: [{url:edl('video'),headers:{Referer:'https://player.example.com/watch?proof=fixture','X-Source-Token':'fixture',Cookie:'fixture=1',Authorization:'fixture'},audios:[{file:edl('audio','https://audio.test/segment'),label:'Japanese'}],subtitles:[{file:'https://subs.test/en.ass',label:'English'}]}], changes:{} }));
   const entry = JSON.stringify({name:'Example Source A',lang:'en'});
   db.run('INSERT INTO source_entries(id,repository,entry,code,enabled) VALUES(?,?,?,?,1)','source','https://repo.test/anime_index.json',entry,'fixture');
   db.run('INSERT INTO profiles(id,name,color,kids,created_at) VALUES(?,?,?,?,?)','p','P','blue',0,'2026');
@@ -80,7 +80,15 @@ test('foreign matching, rule upgrades, Korean overlays/search/subtitle queries a
     assert.equal(playlists.length,3); assert.ok(playlists.some(p => p.includes('TYPE=AUDIO')));
     assert.equal(session.subtitles[0].format,'ass');
     assert.equal(session.mediaType,'anime');
-    assert.ok([...state.assets.values()].some(a => a.headers.Referer === 'https://player.example.com/'));
+    const mediaAssets = [...state.assets.values()].filter(asset => asset.url);
+    assert.equal(mediaAssets.length, 3);
+    for (const asset of mediaAssets) {
+      assert.equal(asset.headers.Referer, 'https://player.example.com/watch?proof=fixture');
+      assert.equal(asset.headers['X-Source-Token'], 'fixture');
+      const sameOrigin = new URL(asset.url).hostname === 'cdn.test';
+      assert.equal(asset.headers.Cookie, sameOrigin ? 'fixture=1' : undefined);
+      assert.equal(asset.headers.Authorization, sameOrigin ? 'fixture' : undefined);
+    }
     assert.equal(searchTerms('Sky Explorers Final Season').targets[0].text,'Sky Explorers');
     assert.equal(localizedTitle('하늘 탐험대','Sky Explorers Season 3 Part 2'),'하늘 탐험대 시즌 3 파트 2');
   } finally { online?.close();remote.close();tmdb.close();await sources.close();db.close();await rm(temp,{recursive:true,force:true}); }

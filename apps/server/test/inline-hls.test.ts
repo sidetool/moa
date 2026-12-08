@@ -87,7 +87,7 @@ test('real JS runtime and Sources.videos reach playback; inline credentials stay
     return remote.proxy(req,reply,p.id,p.asset);
   });
   const twoOrigins=body.replace('#EXT-X-ENDLIST','#EXTINF:5,\nhttps://cdn.example.net/two.ts\n#EXT-X-ENDLIST');
-  const headers={aUtHoRiZaTiOn:'Bearer fixture',cOoKiE:'fixture=yes',Referer:'https://source.example/','User-Agent':'fixture'};
+  const headers={aUtHoRiZaTiOn:'Bearer fixture',cOoKiE:'fixture=yes','X-Source-Token':'fixture',Referer:'https://source.example/player?signed=fixture','User-Agent':'fixture'};
   try {
     for (const [prefix,originalUrl] of [
       ['data:','https://media.example.com/list.m3u8'],
@@ -114,6 +114,7 @@ test('real JS runtime and Sources.videos reach playback; inline credentials stay
       for(const call of calls){
         assert.equal(call.proxy,'socks5://proxy.example:1080');
         assert.equal(call.headers.Referer,headers.Referer);
+        assert.equal(call.headers['X-Source-Token'],'fixture');
         assert.equal(call.headers['User-Agent'],'fixture');
         assert.equal(call.headers.Range,'bytes=0-6');
         const keep=originalUrl==='https://media.example.com/list.m3u8' && new URL(call.url).hostname==='media.example.com';
