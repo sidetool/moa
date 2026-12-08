@@ -122,11 +122,11 @@ export class RemotePlayback {
     }
     return playlist(edlMaster(media(streams[0]), audio));
   }
-  async create(profile: string, episodeId: string, startOverride?: number, requestedStream?: string, prepared?: () => ExtractedVideos | undefined): Promise<PlaybackSession> {
+  async create(profile: string, episodeId: string, startOverride?: number, requestedStream?: string, prepared?: () => ExtractedVideos | undefined, account?: string): Promise<PlaybackSession> {
     const mapping = this.sources.remoteEpisode(episodeId);
     if (!mapping) throw new ApiFailure(404, 'episode-not-found');
     if ([...this.sessions.values()].filter(s => s.profile === profile).length >= 6) throw new ApiFailure(429, 'too-many-playback-sessions');
-    const videos = prepared?.() ?? await this.sources.videos(episodeId);
+    const videos = prepared?.() ?? await this.sources.videos(episodeId, account ? { account, profile } : undefined);
     try {
     if (!videos.length) throw new ApiFailure(502, 'no-streams');
     const heights = videos.map(video => sourceVideoHeight(video.quality));

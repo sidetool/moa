@@ -75,7 +75,7 @@ export function registerPlaybackRoutes(app: FastifyInstance, { db, pins, catalog
       if (episode) catalog.kids.assert(episode.media_id, profile(req));
     }
     const openSource=()=>sources.remoteEpisode(body.episodeId)
-      ? remotePlayback.create(profile(req), body.episodeId, body.startPosition, body.streamId, prepared)
+      ? remotePlayback.create(profile(req), body.episodeId, body.startPosition, body.streamId, prepared, req.moaAccount.id)
       : playback.create(profile(req), body.episodeId, body.capabilities, body.audioTrackId, body.startPosition);
     const result=body.location==='source'?await openSource():await downloads.withSaved(body.episodeId,async asset=>{
       if(asset)return playback.create(profile(req),body.episodeId,body.capabilities,body.audioTrackId,body.startPosition,asset);

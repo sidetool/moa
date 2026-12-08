@@ -4,6 +4,7 @@ import { SourceIdentities } from './identity.js';
 import { tryBackgroundExtension } from './extensions/vendor/host.mjs';
 import { BackgroundDeferred, SourceQueue, type SourceLane } from './queue.js';
 import { isInlineHls } from '../playback/inline-hls.js';
+import type { DocumentViewer, DocumentContext } from './documents.js';
 import { SourceBrowser } from './browser.js';
 import { CacheStats } from '../system/cache-stats.js';
 import { SourceReadCache } from './cache.js';
@@ -90,8 +91,9 @@ export class Sources {
     this.networkSaving = work;
     return work;
   }
-  private browserInvocation(id: string, proxy: string | undefined) {
-    return this.db.get('SELECT browser FROM source_network WHERE source_id=?',id)?.browser ? this.browser.invocation(id,proxy) : {};
+  private browserInvocation(id: string, proxy: string | undefined, documents?: DocumentContext) {
+    const enabled = Boolean(this.db.get('SELECT browser FROM source_network WHERE source_id=?',id)?.browser);
+    return enabled || documents ? this.browser.invocation(id, proxy, documents, enabled) : {};
   }
   saveNetwork(proxy: string, revision: number) {
     let value: string; try { value = parseOutboundProxy(proxy) || ''; } catch { throw new ApiFailure(400,'invalid-proxy-address'); }
@@ -327,6 +329,7 @@ export class Sources {
     this.db.run('INSERT OR REPLACE INTO source_health VALUES(?,?,?,?,?)',id,Number(ok),now(),action,ok ? null : code);
   }
   invalidate(id: string) {
+    this.browser.sessions.documents.clear(id);
     this.cancelPreload(id);
     this.navigationRevision.set(id,(this.navigationRevision.get(id)||0)+1);
     for(const [key,value] of this.failedNavigation)if(value.source===id)this.failedNavigation.delete(key);
@@ -345,7 +348,7 @@ export class Sources {
     if (values.enabled === false) this.browser.clear(id);
     this.invalidate(id); return this.list().find(s => s.id === id)!;
   }
-  private async call(id: string, action: string, params: Record<string, unknown> = {}, read?: SpeculativeRead) {
+  private async call(id: string, action: string, params: Record<string, unknown> = {}, read?: SpeculativeRead, viewer?: DocumentViewer) {
     const r = this.row(id), preferences = guestPreferences(JSON.parse(r.preferences));
     const entry = JSON.parse(r.installed_entry || r.entry);
     if (read && (entry.format !== 'mangayomi-js' || !this.supportsBackground(id))) {
@@ -360,7 +363,11 @@ export class Sources {
     });
     let result;
     const proxy = this.proxy(id);
-    const browser = ['metadata','preferences'].includes(action) ? {} : this.browserInvocation(r.id,proxy);
+    const documents = viewer && r.sha256 && {
+      ...viewer, version: key(entry.version, r.sha256, r.preferences, String(this.navigationRevision.get(id) ?? 0)),
+      seed: action === 'detail',
+    };
+    const browser = ['metadata','preferences'].includes(action) ? {} : this.browserInvocation(r.id, proxy, documents);
     try { if(operation)this.stats.external(id,operation); result = await this.runtime({ entry: JSON.parse(r.installed_entry), source: r.code, preferences, action, params, outboundProxy: proxy, signal: read?.signal ?? this.abort.signal, ...browser }); } catch(error) {if (!read) this.recordHealth(id,false,action,error);throw error;}
     read?.signal.throwIfAborted();
     // Calls have independent guest processes. Commit only their delta against current storage;
@@ -518,7 +525,7 @@ export class Sources {
     this.db.run('INSERT INTO source_media(media_id,source_id,url) VALUES(?,?,?) ON CONFLICT(media_id) DO UPDATE SET url=excluded.url', id, sourceId, url);
     return id;
   }
-  private async navigationCall(id: string, action: 'detail'|'videos', url: string, params: Record<string,unknown> = {}, read?: SpeculativeRead) {
+  private async navigationCall(id: string, action: 'detail'|'videos', url: string, params: Record<string,unknown> = {}, read?: SpeculativeRead, viewer?: DocumentViewer) {
     const row=this.row(id), entry=JSON.parse(row.installed_entry || row.entry);
     const revision=this.navigationRevision.get(id)||0;
     const current=()=>{
@@ -531,7 +538,7 @@ export class Sources {
     const field=action==='detail'?'workUrl':'episodeUrl', failureKey=key(id,action,url,resolved);
     const invoke=async(value:string)=>{
       current();
-      const result=await (action==='detail'?this.readCall(id,action,{...params,[field]:value}):this.call(id,action,{...params,[field]:value},read));
+      const result=await (action==='detail'?this.readCall(id,action,{...params,[field]:value},viewer):this.call(id,action,{...params,[field]:value},read,viewer));
       try { current(); } catch(error) { if(action==='videos')void this.apk.release((result as ExtractedVideos)?.apkLease);throw error; }
       return result;
     };
@@ -550,14 +557,14 @@ export class Sources {
     }
     return {result:await invoke(url),url,current};
   }
-  private async readCall(id:string,action:string,params:Record<string,unknown>={}) {
+  private async readCall(id:string,action:string,params:Record<string,unknown>={},viewer?:DocumentViewer) {
     const started=Date.now();
-    try { return await this.call(id,action,params); }
+    try { return await this.call(id,action,params,undefined,viewer); }
     catch(error) {
       const code=error instanceof Error?error.message:'';
       // One quick retry for a transient read failure; never replay installation, settings or extraction.
       if(Date.now()-started>1500 || !/^(source_connection_failed|source-busy|execution_busy|apk_worker_busy|apk_network_failed|ECONNRESET|EPIPE)$/.test(code))throw error;
-      await delay(250,undefined,{signal:this.abort.signal});return this.call(id,action,params);
+      await delay(250,undefined,{signal:this.abort.signal});return this.call(id,action,params,undefined,viewer);
     }
   }
   // Filter positions can change at the source; coalesce concurrent reads but always revalidate.
@@ -678,15 +685,16 @@ export class Sources {
     const mapping=this.db.get('SELECT source_id FROM source_media WHERE media_id=?',id);
     return Boolean(mapping && this.reads.pending(mapping.source_id,'detail:'+id));
   }
-  detail(id:string, force = false, lane: 'interactive' | 'background' = 'interactive') {
+  detail(id:string, force = false, lane: 'interactive' | 'background' = 'interactive', viewer?: DocumentViewer) {
     const mapping=this.db.get('SELECT source_id FROM source_media WHERE media_id=?',id);
-    return mapping?this.trackRead(mapping.source_id,()=>this.detailRead(id, force, lane)):Promise.resolve();
+    return mapping?this.trackRead(mapping.source_id,()=>this.detailRead(id, force, lane, viewer)):Promise.resolve();
   }
-  private async detailRead(id: string, force: boolean, lane: 'interactive' | 'background') {
+  private async detailRead(id: string, force: boolean, lane: 'interactive' | 'background', viewer?: DocumentViewer) {
     const mapping = this.db.get('SELECT * FROM source_media WHERE media_id=?', id);
     if (!mapping) return;
     if (this.removing.has(mapping.source_id)) throw new ApiFailure(409, 'source-removing');
     this.row(mapping.source_id);
+    if (force) this.browser.sessions.documents.clear(mapping.source_id);
     const cacheKey='detail:'+id;
     // Reuse successful details from before the persistent shared cache migration.
     const hasEpisodes = Boolean(this.db.get('SELECT 1 FROM available_episodes WHERE media_id=? LIMIT 1', id));
@@ -700,7 +708,7 @@ export class Sources {
       const entry = JSON.parse(row.installed_entry || row.entry);
       const title=this.db.get('SELECT title FROM media WHERE id=?',id)?.title||'';
       const currentUrl=this.db.get('SELECT url FROM source_media WHERE media_id=?',id)!.url;
-      const navigation=await this.navigationCall(mapping.source_id,'detail',currentUrl,{title});
+      const navigation=await this.navigationCall(mapping.source_id,'detail',currentUrl,{title},undefined, force || background ? undefined : viewer);
       const raw = navigation.result as SourceItem;
       current();this.row(mapping.source_id);
       // Only a complete listing can withdraw previously playable episodes.
@@ -755,13 +763,13 @@ export class Sources {
       String(this.navigationRevision.get(mapping.source_id) ?? 0), this.proxy(mapping.source_id) ?? '');
   }
 
-  tryPrepareVideos(episodeId: string, cancel: AbortSignal) {
+  tryPrepareVideos(episodeId: string, cancel: AbortSignal, viewer?: DocumentViewer) {
     const mapping = this.remoteEpisode(episodeId);
     if (!mapping || !this.videoPreparationKey(episodeId)) return;
     const read: SpeculativeRead = { signal: AbortSignal.any([this.abort.signal, cancel]), writes: [] };
     return this.tryBackground(mapping.source_id, async (): Promise<PreparedVideos> => {
       read.signal.throwIfAborted();
-      const videos = await this.extractVideos(episodeId, read);
+      const videos = await this.extractVideos(episodeId, read, viewer);
       return { videos, commit: () => {
         read.signal.throwIfAborted();
         this.db.transaction(() => { for (const write of read.writes) write(); });
@@ -769,15 +777,15 @@ export class Sources {
     });
   }
 
-  async videos(episodeId: string) {
+  async videos(episodeId: string, viewer?: DocumentViewer) {
     const source = this.remoteEpisode(episodeId);
     if (!source) throw new ApiFailure(404, 'episode-not-found');
-    return this.serial(source.source_id, () => this.extractVideos(episodeId), 'interactive');
+    return this.serial(source.source_id, () => this.extractVideos(episodeId, undefined, viewer), 'interactive');
   }
 
-  private async extractVideos(episodeId: string, read?: SpeculativeRead) {
+  private async extractVideos(episodeId: string, read?: SpeculativeRead, viewer?: DocumentViewer) {
     const mapping=this.remoteEpisode(episodeId); if(!mapping)throw new ApiFailure(404,'episode-not-found');
-    const navigation=await this.navigationCall(mapping.source_id,'videos',mapping.url,{},read);
+    const navigation=await this.navigationCall(mapping.source_id,'videos',mapping.url,{},read,viewer);
     const videos = navigation.result as ExtractedVideos;
     try { navigation.current(); } catch(error) { void this.apk.release(videos?.apkLease);throw error; }
     if (!Array.isArray(videos)) throw new ApiFailure(502, 'source-invalid-response');

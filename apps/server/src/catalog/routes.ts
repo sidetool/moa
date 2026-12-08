@@ -81,7 +81,7 @@ export function registerCatalogRoutes(app: FastifyInstance, { db, catalog, group
   app.get('/api/media/:id', { schema: { params: idParams() } }, async req => {
     const id = params(req).id, viewer = profile(req);
     assertVisible(id,req);
-    await sources.detail(id);
+    await sources.detail(id, false, 'interactive', { account: req.moaAccount.id, profile: viewer });
     await tmdb.ensureDetail(id,5000);
     assertVisible(id,req);
     return { ...catalog.detail(id,viewer), refreshing:sources.detailRefreshing(id) || tmdb.detailRefreshing(id) };

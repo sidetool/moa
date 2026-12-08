@@ -130,7 +130,7 @@ export class PlaybackPreparations {
     }
     if (!key) return { prepareId: null };
     const abort = new AbortController();
-    const work = this.sources.tryPrepareVideos(body.episodeId, abort.signal);
+    const work = this.sources.tryPrepareVideos(body.episodeId, abort.signal, { account, profile });
     if (!work) return { prepareId: null };
     // In-flight handles can be adopted immediately. Completion tightens this public upper bound.
     const row: Entry = { id: randomUUID(), account, profile, device, body, key, abort, claimed: false,
