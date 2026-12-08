@@ -1,3 +1,4 @@
+import { formatAudioPriority } from './trailer-audio.js';
 import { Readable } from 'node:stream';
 import { capturedMasters, ExtractorPool, SharedExtractorFailure, type ExtractorOptions } from './extractor.js';
 export { extractorFailure } from './extractor.js';
@@ -53,7 +54,7 @@ export function selectNativeTrailer(value:any,id:string):NativeTrailer {
   const formats=(Array.isArray(value.formats)?value.formats:[]).filter((f:any)=>
     f&&!f.has_drm&&/^avc1/.test(f.vcodec)&&/^mp4a/.test(f.acodec)&&f.ext==='mp4'&&f.height>0&&f.height<=720&&
     ['https','m3u8_native','m3u8'].includes(f.protocol));
-  formats.sort((a:any,b:any)=>b.height-a.height);
+  formats.sort((a:any,b:any)=>formatAudioPriority(b)-formatAudioPriority(a) || b.height-a.height);
   for(const f of formats){
     try{
       const url=trailerMediaUrl(f.url),headers:Record<string,string>={};
