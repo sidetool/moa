@@ -82,10 +82,16 @@ function useSession(episodeId: string, startOverride: number | null, initialLoca
   const initialSession = useRef(true);
   const viewing = useRef<Pick<PlaybackSession, "episodeId" | "continueVisibility" | "watchRevision"> | null>(null);
   const failedStreams = useRef(new Set<string>());
+  const switchFrom = useRef<string | undefined>(undefined);
+  useEffect(() => () => {
+    if (switchFrom.current) void retirePlayback(switchFrom.current);
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
     let created: PlaybackSession | null = null;
+    const previousSessionId = switchFrom.current;
+    switchFrom.current = undefined;
     setError(null);
     preparePlayback(async () => {
       if (cancelled) return;
@@ -95,7 +101,7 @@ function useSession(episodeId: string, startOverride: number | null, initialLoca
       initialSession.current = false;
       const result = await api<Session>("/playback", {
         method: "POST",
-        body: { episodeId, prepareId, capabilities: detectCapabilities(compatible), audioTrackId, streamId, ...(location !== "auto" ? { location } : {}), ...(resumeAt.current !== null ? { startPosition: resumeAt.current } : {}) }
+        body: { episodeId, prepareId, previousSessionId, capabilities: detectCapabilities(compatible), audioTrackId, streamId, ...(location !== "auto" ? { location } : {}), ...(resumeAt.current !== null ? { startPosition: resumeAt.current } : {}) }
       });
       created = result;
       if (cancelled) await retirePlayback(result.sessionId, result.runtimeDependent);
@@ -105,15 +111,26 @@ function useSession(episodeId: string, startOverride: number | null, initialLoca
         rememberPlaybackFormat(result);
         setSession({ ...result, ...viewing.current, resumeFromHistory });
       }
-    }).catch(e => { if (!cancelled) setError(e instanceof ApiError && e.code === "permission-denied" ? "영상 보기 권한이 없어요. 관리자에게 문의해 주세요." : e instanceof ApiError && e.code === "kids-restricted" ? KIDS_RESTRICTED : e instanceof ApiError && e.code === "apk_playback_capacity" ? "다른 기기에서 재생 중입니다. 재생이 끝난 뒤 다시 시도해 주세요." : e instanceof ApiError && e.code === "no-streams" ? "소스에서 재생할 영상을 찾지 못했습니다." : e instanceof ApiError && ["unsupported-stream-format", "unsupported-inline-hls"].includes(e.code) ? "소스가 반환한 영상 형식을 지원하지 않습니다." : "재생을 준비하지 못했습니다."); });
+    }).catch(e => { if (!cancelled) setError(e instanceof ApiError && e.code === "permission-denied" ? "영상 보기 권한이 없어요. 관리자에게 문의해 주세요." : e instanceof ApiError && e.code === "kids-restricted" ? KIDS_RESTRICTED : e instanceof ApiError && e.code === "apk_playback_capacity" ? "다른 기기에서 재생 중입니다. 재생이 끝난 뒤 다시 시도해 주세요." : e instanceof ApiError && e.code === "no-streams" ? "소스에서 재생할 영상을 찾지 못했습니다." : e instanceof ApiError && ["unsupported-stream-format", "unsupported-inline-hls"].includes(e.code) ? "소스가 반환한 영상 형식을 지원하지 않습니다." : "재생을 준비하지 못했습니다."); }).finally(() => {
+      if (previousSessionId) void retirePlayback(previousSessionId);
+    });
     return () => {
       cancelled = true;
-      if (created) void retirePlayback(created.sessionId, created.runtimeDependent);
+      if (created && created.sessionId !== switchFrom.current) void retirePlayback(created.sessionId, created.runtimeDependent);
     };
   }, [episodeId, audioTrackId, streamId, compatible, attempt, location, nextPreparation, queryClient]);
 
   const switchAudio = (id: string, at: number) => { failedStreams.current.clear(); resumeAt.current = at; setSession(null); setAudioTrackId(id); };
-  const switchStream = (id: string, at: number) => { failedStreams.current.clear(); resumeAt.current = at; setSession(null); setStreamId(id); };
+  const switchStream = (id: string, at: number) => {
+    // Only an explicit switch from a healthy source can carry its candidates into the next POST.
+    if (session && !session.runtimeDependent && !session.saved && !failedStreams.current.has(session.streamId ?? '0')) {
+      switchFrom.current = session.sessionId;
+    }
+    failedStreams.current.clear();
+    resumeAt.current = at;
+    setSession(null);
+    setStreamId(id);
+  };
   const advanceStream = (at: number) => {
     if (!session?.streams?.length) return false;
     const current = session.streamId ?? '0';
