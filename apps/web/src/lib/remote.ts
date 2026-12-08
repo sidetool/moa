@@ -174,7 +174,11 @@ export function installRemoteNavigation(router: ReturnType<typeof createBrowserR
       event.preventDefault();event.stopImmediatePropagation();
       const root=scope(), choices=items(root), active=document.activeElement as HTMLElement;
       if (!choices.includes(active)) { focus(choices[0]); return; }
-      focus(nearest(active,choices,key,root.matches(modalSelector)));
+      const next = nearest(active,choices,key,root.matches(modalSelector));
+      focus(next);
+      if (!event.repeat && next && next !== active && document.activeElement === next) {
+        next.dispatchEvent(new Event('moa:directional-focus', { bubbles: true }));
+      }
     } else if (key==='Enter' && (!target.matches('input,textarea,select,[contenteditable="true"]') || target.matches('input[type="checkbox"],input[type="radio"]'))) {
       event.preventDefault();event.stopImmediatePropagation();
       if (event.repeat) return;

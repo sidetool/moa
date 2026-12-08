@@ -78,7 +78,7 @@ export function Hero({ items }: { items: MediaCard[] }) {
           <Button variant="primary" size="l" data-remote-entry icon={<Play size={22} fill="currentColor" />} onClick={() => navigate(playPath(card))}>
             {resume?.kind === "next" ? "다음 회차 보기" : resume ? "이어보기" : "재생"}
           </Button>
-          <Button variant="secondary" size="l" icon={<Info size={22} />} onClick={() => navigate(`/title/${encodeURIComponent(card.id)}`, { state: cardState(card) })}>
+          <Button variant="secondary" size="l" data-detail-intent={card.episodePreview ? undefined : card.id} icon={<Info size={22} />} onClick={() => navigate(`/title/${encodeURIComponent(card.id)}`, { state: cardState(card) })}>
             상세 정보
           </Button>
         </div>

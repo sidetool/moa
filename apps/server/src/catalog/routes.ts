@@ -78,11 +78,25 @@ export function registerCatalogRoutes(app: FastifyInstance, { db, catalog, group
   });
   app.get('/api/episodes/:id/context', {schema:{params:idParams()}}, async req=>{const e=db.get('SELECT media_id,season,number FROM episodes WHERE id=?',params(req).id);if(!e)throw new ApiFailure(404,'episode-not-found');return {mediaId:e.media_id,season:e.season,number:e.number};});
   app.get('/api/media/:id/franchise', { schema: { params: idParams() } }, async req => franchises.get(params(req).id, profile(req)));
-  app.get('/api/media/:id', { schema: { params: idParams() } }, async req => {
+  // A speculative GET can join the source cache, but may only start new work in B's spare lane.
+  const nextIntent = new Map<string, number>();
+  app.get('/api/media/:id', { schema: { params: idParams() } }, async (req, reply) => {
     const id = params(req).id, viewer = profile(req);
     assertVisible(id,req);
-    await sources.detail(id, false, 'interactive', { account: req.moaAccount.id, profile: viewer });
-    await tmdb.ensureDetail(id,5000);
+    const intent = req.headers['x-moa-detail-intent'] === '1';
+    reply.header('Cache-Control', 'private, no-store');
+    if (intent && req.headers['save-data'] === 'on') throw new ApiFailure(412, 'detail-intent-disabled');
+    if (intent && !sources.detailRefreshing(id)) {
+      const source = db.get('SELECT source_id FROM source_media WHERE media_id=?', id)?.source_id ?? 'local';
+      const key = JSON.stringify([req.moaAccount.id, source]);
+      const now = Date.now();
+      for (const [key, until] of nextIntent) if (until <= now) nextIntent.delete(key);
+      if (nextIntent.has(key)) throw new ApiFailure(429, 'detail-intent-busy');
+      nextIntent.set(key, now + 30_000);
+    }
+    await sources.detail(id, false, intent ? 'background' : 'interactive', { account: req.moaAccount.id, profile: viewer });
+    if (intent && reply.raw.destroyed) return;
+    await tmdb.ensureDetail(id, intent ? 0 : 5000, intent ? 'background' : undefined);
     assertVisible(id,req);
     return { ...catalog.detail(id,viewer), refreshing:sources.detailRefreshing(id) || tmdb.detailRefreshing(id) };
   });

@@ -1,4 +1,5 @@
 import { installPlaybackFullscreen } from "./lib/playback-fullscreen";
+import { installDetailIntent } from './features/catalog/detail-intent-input';
 import { installRemoteNavigation } from "./lib/remote";
 import { useBrowsingPosition } from "./lib/browsing-position";
 import { StrictMode, useEffect, type ReactNode } from "react";
@@ -102,9 +103,10 @@ const router = createBrowserRouter([{ element: <BrowsingLayout />, children: [
 const disposeWatchStatus = listenForWatchStatus(queryClient);
 const disposeContinueChanges = listenForContinueChanges(queryClient);
 const disposeScenePreference = listenForScenePreference(queryClient);
+const disposeDetailIntent = installDetailIntent(queryClient, router);
 const disposeRemote = installRemoteNavigation(router);
 const disposeFullscreen = installPlaybackFullscreen(router);
-if (import.meta.hot) import.meta.hot.dispose(() => { disposeRemote(); disposeFullscreen(); disposeScenePreference(); disposeContinueChanges(); disposeWatchStatus(); });
+if (import.meta.hot) import.meta.hot.dispose(() => { disposeDetailIntent(); disposeRemote(); disposeFullscreen(); disposeScenePreference(); disposeContinueChanges(); disposeWatchStatus(); });
 
 createRoot(document.getElementById("root")!).render(
   <StrictMode>

@@ -1,3 +1,4 @@
+import { detailMountPolicy, mediaKey, readMedia } from './detail-intent';
 import { recommendationsKey } from './recommendations';
 import { catalogReadOptions } from './catalog-refresh';
 import { deviceSettingsPatch, loadDevicePrefs, saveDevicePrefs, useDevicePrefs, useTitleGrouping, type DevicePrefs } from "../lib/device-prefs";
@@ -10,7 +11,7 @@ export const keys = {
   me: ["me"] as const,
   profiles: ["profiles"] as const,
   home: (type?: MediaType) => ["home", type ?? "all"] as const,
-  media: (id: string) => ["media", id] as const,
+  media: mediaKey,
   list: (params: Record<string, string | number | undefined>) => ["media-list", params] as const,
   genres: (type?: MediaType) => ["genres", type ?? "all"] as const,
   search: (q: string) => ["search", q] as const,
@@ -38,7 +39,10 @@ export const useHome = (type?: MediaType, providers?: string[], personalScope: "
 };
 
 export const useMedia = (id: string) => {
-  const query = useQuery({ ...catalogReadOptions, retry:false, queryKey: keys.media(id), queryFn: ({ signal }) => api<MediaDetail>(`/media/${encodeURIComponent(id)}`, { signal }), enabled: id !== "" });
+  const profile = currentProfileId();
+  const query = useQuery({ ...catalogReadOptions, retry: false, queryKey: mediaKey(id, profile),
+    queryFn: ({ signal }) => readMedia(id, profile, signal), enabled: !!id,
+    refetchOnMount: q => detailMountPolicy(id, profile, q.state.data) });
   const denied = query.error instanceof ApiError && ([401,403,404].includes(query.error.status) || query.error.code === 'source-removing');
   return denied ? { ...query, data: undefined } : query;
 };

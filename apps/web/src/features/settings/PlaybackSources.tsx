@@ -1,5 +1,6 @@
 import {useEffect,useRef,useState} from 'react';
 import {useQuery} from '@tanstack/react-query';
+import {mediaKey} from '../../api/detail-intent';
 import type {MediaDetail,TitleGroup} from '@moa/shared';
 import {api} from '../../lib/api';
 import {Button,Select} from '../../components/ui';
@@ -11,7 +12,7 @@ export function PlaybackSources({episodeId,position,onClose,onPlay}:{episodeId:s
  const context=useQuery({queryKey:['episode-context',episodeId],queryFn:()=>api<{mediaId:string;season:number;number:number}>(`/episodes/${episodeId}/context`)});
  const group=useQuery({queryKey:['title-group',context.data?.mediaId],queryFn:()=>api<TitleGroup>(`/media/${context.data!.mediaId}/group`),enabled:!!context.data});
  const [selected,setSelected]=useState(''),[episode,setEpisode]=useState(''),[resume,setResume]=useState(true);
- const detail=useQuery({queryKey:['media',selected],queryFn:()=>api<MediaDetail>(`/media/${selected}`),enabled:!!selected,retry:false});
+ const detail=useQuery({queryKey:mediaKey(selected),queryFn:()=>api<MediaDetail>(`/media/${selected}`),enabled:!!selected,retry:false});
  const episodes=detail.data?.seasons.flatMap(s=>s.episodes)||[];
  const match=episodes.filter(e=>e.season===context.data?.season&&e.number===context.data?.number);
  const target=episode || (match.length===1?match[0].id:'');
