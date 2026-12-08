@@ -94,7 +94,7 @@ export function registerCatalogRoutes(app: FastifyInstance, { db, catalog, group
       if (nextIntent.has(key)) throw new ApiFailure(429, 'detail-intent-busy');
       nextIntent.set(key, now + 30_000);
     }
-    await sources.detail(id, false, intent ? 'background' : 'interactive', { account: req.moaAccount.id, profile: viewer });
+    await sources.detail(id, false, intent ? 'spare' : 'interactive', { account: req.moaAccount.id, profile: viewer });
     if (intent && reply.raw.destroyed) return;
     await tmdb.ensureDetail(id, intent ? 0 : 5000, intent ? 'background' : undefined);
     assertVisible(id,req);
