@@ -71,7 +71,7 @@ async function cli(binary: string, id: string, proxy: string, signal: AbortSigna
   catch { throw extractorFailure(''); }
 }
 
-const listingFields = 'id,title,channel,duration,channel_is_verified';
+const listingFields = 'id,title,channel,duration,channel_is_verified,channel_follower_count';
 export async function trailerListing(binary: string, title: string, proxy: string, signal: AbortSignal): Promise<unknown[]> {
   const args = argumentsFor(proxy, listingFields, '^youtube:search$,^youtube$');
   const output = await cliOutput(binary, [...args, '--flat-playlist', '--', `ytsearch5:${title} 예고편`], signal);
