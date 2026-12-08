@@ -16,7 +16,10 @@ export function setCurrentProfileId(id: string | null) {
     if (id) localStorage.setItem(PROFILE_KEY, id);
     else localStorage.removeItem(PROFILE_KEY);
   } catch { /* private mode */ }
+  if (typeof window !== "undefined") window.dispatchEvent(new Event(PROFILE_CHANGED));
 }
+/** Same-tab profile switches; other tabs see the storage event for `moa.profile`. */
+export const PROFILE_CHANGED = "moa:profile-changed";
 
 export class ApiError extends Error {
   constructor(public status: number, public code: string, message?: string) {

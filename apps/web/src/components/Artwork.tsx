@@ -15,6 +15,8 @@ interface Props {
   labelFallback?: boolean;
   /** Image laid over the artwork that fades in once decoded, e.g. a Continue Watching scene. */
   overlaySrc?: string;
+  /** The primary image is already in memory: show it without the fade. */
+  instant?: boolean;
 }
 
 /**
@@ -22,9 +24,9 @@ interface Props {
  * fallbacks: a poster slot without a poster reuses the backdrop (cropped);
  * with no image at all it draws a typographic card.
  */
-export function Artwork({ src, fallbackSrc, title, ratio, width, className, eager, labelFallback = true, overlaySrc }: Props) {
+export function Artwork({ src, fallbackSrc, title, ratio, width, className, eager, labelFallback = true, overlaySrc, instant }: Props) {
   const [failed, setFailed] = useState<string[]>([]);
-  const [loaded, setLoaded] = useState<string>();
+  const [loaded, setLoaded] = useState<string | undefined>(() => instant ? sized(src, width) : undefined);
   const [overlay, setOverlay] = useState<{ src: string; ok: boolean }>();
   const candidates = [src, ...(Array.isArray(fallbackSrc) ? fallbackSrc : [fallbackSrc])];
   const url = candidates.map(candidate => sized(candidate, width)).find(candidate => candidate && !failed.includes(candidate));

@@ -74,7 +74,7 @@ function ResumeArtwork({ sceneKey, path, profile, card, anchor, eager }: { scene
     else void load();
     return () => { alive = false; observer?.disconnect(); };
   }, [ready, sceneKey, path, profile, anchor]);
-  if (ready) return <Artwork src={ready} fallbackSrc={[card.backdrop, card.poster]} title={card.title} ratio="landscape" width={640} eager={eager} />;
+  if (ready) return <Artwork instant src={ready} fallbackSrc={[card.backdrop, card.poster]} title={card.title} ratio="landscape" width={640} eager={eager} />;
   return <Artwork src={card.backdrop} fallbackSrc={card.poster} overlaySrc={image ?? undefined} title={card.title} ratio="landscape" width={640} eager={eager} />;
 }
 
