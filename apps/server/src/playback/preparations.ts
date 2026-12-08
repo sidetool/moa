@@ -50,8 +50,8 @@ function urlExpiry(address: string): number {
   return expiry;
 }
 
-function usableUntil(videos: SourceVideo[], now: number) {
-  let until = now + retention;
+export function candidateUrlDeadline(videos: SourceVideo[]) {
+  let until = Infinity;
   const check = (address: string) => { until = Math.min(until, urlExpiry(address) - expiryMargin); };
   const media = (address: string) => {
     if (address.startsWith('edl://')) {
@@ -138,7 +138,7 @@ export class PlaybackPreparations {
     this.entry = row;
     row.result = work.then(prepared => {
       if (!prepared.videos.length || !this.valid(row)) return;
-      row.expiresAt = Math.min(row.expiresAt, usableUntil(prepared.videos, this.now()));
+      row.expiresAt = Math.min(row.expiresAt, this.now() + retention, candidateUrlDeadline(prepared.videos));
       if (this.now() < row.expiresAt) return prepared;
     }).catch(() => undefined).then(value => {
       if (!value) this.discard(row);
