@@ -162,7 +162,7 @@ export class Shorts {
         const limit = background ? 1 : 4 + Number(Boolean(this.prefetchWork));
         if(this.pending.size >= limit)throw new ApiFailure(503,'shorts-busy');
         work=this.tmdb.shortTrailers(parts[1] as MetadataKind,Number(parts[2]), background ? 'background' : 'foreground').then(result=>{
-          if(!this.closed&&revision===this.tmdb.configurationRevision){
+          if(!result.stale&&!this.closed&&revision===this.tmdb.configurationRevision){
             this.videoCache.set(key,{value:result,expires:this.now()+6*3600_000});
             while(this.videoCache.size>256)this.videoCache.delete(this.videoCache.keys().next().value!);
           }

@@ -1,3 +1,4 @@
+import { outsideExtensionTask } from './extensions/vendor/host.mjs';
 import { ApiFailure } from '../util.js';
 
 export class BackgroundDeferred extends ApiFailure {
@@ -16,12 +17,13 @@ export class SourceQueue {
     if (queue.jobs.filter(job => job.lane === lane).length + Number(queue.active.has(lane)) >= 8) return Promise.reject(new Error('source-busy'));
     this.queues.set(id, queue);
     return new Promise<T>((resolve, reject) => {
-      queue.jobs.push({ lane, start: () => {
+      // Register the task and its queue-pump continuation outside the previous job's lane.
+      queue.jobs.push({ lane, start: () => outsideExtensionTask(() => {
         queue.active.add(lane);
         Promise.resolve().then(task).then(resolve, reject).finally(() => {
           queue.active.delete(lane); this.pump(id, queue);
         });
-      } });
+      }) });
       this.pump(id, queue);
     });
   }

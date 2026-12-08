@@ -26,16 +26,33 @@ const admission = new ExtensionAdmission();
 // Reserve a process for a user waiting on a title/player, even if both list slots are occupied.
 const interactiveAdmission = new ExtensionAdmission({ concurrency: 1, queueLimit: 8 });
 
-const spareContext = new AsyncLocalStorage();
+const laneContext = new AsyncLocalStorage();
+
+// Scheduled list/detail reads use the ordinary pool so playback retains its own slot.
+export function runBackgroundExtensionTask(task) {
+  return laneContext.run('background', task);
+}
+
+export function outsideExtensionTask(callback) {
+  return laneContext.exit(callback);
+}
 
 // Borrow one ordinary slot. The second ordinary slot and the interactive slot
 // stay available, even until an abandoned helper has actually closed.
-export function tryBackgroundExtension(task) {
+export function tryBackgroundExtension(task, schedule) {
   if (interactiveAdmission.active) return;
   const release = admission.reserveIdle();
   if (!release) return;
   try {
-    return Promise.resolve(spareContext.run(true, task)).finally(release);
+    return Promise.resolve(schedule(async () => {
+      const reservation = { open: true, helper: undefined };
+      try { return await laneContext.run(reservation, task); }
+      finally {
+        reservation.open = false;
+        // A caller can abandon its invocation before the helper closes.
+        await reservation.helper?.catch(() => {});
+      }
+    })).finally(release);
   } catch (error) {
     release();
     throw error;
@@ -48,9 +65,14 @@ export async function runExtension(input) {
     throw new ExtensionRuntimeError('invalid_invocation');
   try {
     jsonText(input.input ?? null, invocationJsonLimit(input.profile));
-    if (spareContext.getStore()) return await executeExtension(input);
-    const lane = input.profile === 'mangayomi-v1' && ['detail', 'chapters', 'videos'].includes(input.input?.action) ? interactiveAdmission : admission;
-    return await lane.run(() => executeExtension(input), input.signal);
+    const context = laneContext.getStore();
+    if (context?.open && !context.helper) {
+      context.helper = laneContext.exit(() => executeExtension(input));
+      try { return await context.helper; }
+      finally { context.helper = undefined; }
+    }
+    const lane = context !== 'background' && input.profile === 'mangayomi-v1' && ['detail', 'chapters', 'videos'].includes(input.input?.action) ? interactiveAdmission : admission;
+    return await laneContext.exit(() => lane.run(() => executeExtension(input), input.signal));
   } catch (error) {
     if (error instanceof ExtensionRuntimeError) throw error;
     throw new ExtensionRuntimeError(

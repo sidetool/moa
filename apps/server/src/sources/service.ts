@@ -1,7 +1,7 @@
 import { catalogFreshMs } from '../system/catalog-refresh.js';
 import { ByeDpi } from '../network/byedpi.js';
 import { SourceIdentities } from './identity.js';
-import { tryBackgroundExtension } from './extensions/vendor/host.mjs';
+import { runBackgroundExtensionTask, tryBackgroundExtension } from './extensions/vendor/host.mjs';
 import { BackgroundDeferred, SourceQueue, type SourceLane } from './queue.js';
 import { isInlineHls } from '../playback/inline-hls.js';
 import type { DocumentViewer, DocumentContext } from './documents.js';
@@ -166,7 +166,7 @@ export class Sources {
 
   private tryBackground<T>(id: string, task: () => Promise<T>) {
     if (this.removing.has(id) || !this.queues.idle(id) || !this.supportsBackground(id)) return;
-    return tryBackgroundExtension(() => this.queues.run(id, 'background', task));
+    return tryBackgroundExtension(task, reserved => this.queues.run(id, 'background', reserved));
   }
 
   async serial<T>(id: string, task: () => Promise<T>, lane: SourceLane | 'spare' = 'exclusive'): Promise<T> {
@@ -178,7 +178,10 @@ export class Sources {
     }
     // APK packages share native worker state and retain their exclusive package lane.
     if (lane !== 'exclusive' && JSON.parse(this.row(id).installed_entry || this.row(id).entry).format === 'aniyomi-apk') lane = 'exclusive';
-    try { return await this.queues.run(id, lane, () => { this.abort.signal.throwIfAborted(); return task(); }); }
+    try { return await this.queues.run(id, lane, () => {
+      this.abort.signal.throwIfAborted();
+      return lane === 'background' ? runBackgroundExtensionTask(task) : task();
+    }); }
     catch (error) { if (error instanceof Error && error.message === 'source-busy') throw new ApiFailure(429,'source-busy'); throw error; }
   }
   private removalIds(ids: string[]) {
@@ -568,13 +571,15 @@ export class Sources {
     }
   }
   // Filter positions can change at the source; coalesce concurrent reads but always revalidate.
-  private async schema(id: string, lowPriority = false): Promise<BrowseSchema> {
+  private async schema(id: string, preloadSignal?: AbortSignal): Promise<BrowseSchema> {
     if (this.removing.has(id)) return Promise.reject(new ApiFailure(409, 'source-removing'));
     this.row(id);
     return this.reads.read(id,'schema',{freshMs:0,staleMs:0,background:false,fallback:false,cache:false},current=>this.serial(id,async()=>{
+      // A foreground reader sharing a cancelled, still-queued preload can retry its own flight.
+      if (preloadSignal?.aborted) throw new BackgroundDeferred();
       current();
       const schema = await this.schemaValue(id); current(); return schema;
-    }, lowPriority ? 'spare' : 'background'));
+    }, 'background'));
   }
   private async schemaValue(id:string):Promise<BrowseSchema> {
     const raw=await this.readCall(id,'filters') as {browse:Omit<BrowseSchema,'revision'>};
@@ -600,10 +605,12 @@ export class Sources {
     return this.trackRead(id,()=>this.browseRead(id,profile,mode,page,query,selection,preferCached));
   }
   private async browseRead(id: string, profile: string, mode: string, page: number, query: string, selection?: BrowseSelection, preferCached = false) {
-    const result = await this.browsePage(id, mode, page, query, selection, preferCached);
+    const result = await this.browsePage(id, mode, page, query, { selection, preferCached });
     return {items:this.catalog.cardsById(result.ids, profile),page,hasNextPage:result.more,refreshing:result.refreshing, cached:result.cached};
   }
-  private async browsePage(id: string, mode: string, page: number, query: string, selection?: BrowseSelection, preferCached = false, lowPriority = false) {
+  private async browsePage(id: string, mode: string, page: number, query: string, { selection, preferCached, preloadSignal }: {
+    selection?: BrowseSelection; preferCached?: boolean; preloadSignal?: AbortSignal;
+  }) {
     if (this.removing.has(id)) throw new ApiFailure(409, 'source-removing');
     this.row(id);
     // Validation also shares its schema read. Do it outside the source lane to avoid nested queue waits.
@@ -611,7 +618,8 @@ export class Sources {
     if(query || selection?.filters.length)mode='search';
     const cacheKey='browse:'+key(mode,String(page),query,JSON.stringify(selection||null));
     const cached = this.reads.has(id, cacheKey);
-    const result=await this.reads.read(id,cacheKey,{freshMs:catalogFreshMs(this.db,mode==='search'?6*60*60_000:5*60_000),staleMs:Infinity,background:this.supportsBackground(id),empty:value=>!(value as {ids:string[]}).ids.length,operation:mode==='search'?'search':'list'},(current,background)=>this.serial(id,async()=>{
+    const result=await this.reads.read(id,cacheKey,{freshMs:catalogFreshMs(this.db,mode==='search'?6*60*60_000:5*60_000),staleMs:Infinity,background:!preloadSignal && this.supportsBackground(id),fallback:!preloadSignal,empty:value=>!(value as {ids:string[]}).ids.length,operation:mode==='search'?'search':'list'},(current,background)=>this.serial(id,async()=>{
+      if (preloadSignal?.aborted) throw new BackgroundDeferred();
       current();this.row(id);
       // A preference update can enter the lane after the first validation. Check again before using positional values.
       if(selection)await this.checkFilters(id,selection,await this.schemaValue(id));
@@ -624,7 +632,7 @@ export class Sources {
       const ids:string[]=[];
       this.db.transaction(()=>{for(const item of items){const mid=this.putItem(id,item);if(mid&&!ids.includes(mid))ids.push(mid);}});
       return {ids,more:Boolean(raw.hasNextPage)};
-    }, background || lowPriority ? 'spare' : 'background'));
+    }, background ? 'spare' : 'background'));
     this.row(id);
     return {...result, cached, refreshing:this.reads.pending(id,cacheKey)};
   }
@@ -649,13 +657,13 @@ export class Sources {
     this.preloads.set(id, job);
     const signal = AbortSignal.any([job.abort.signal, this.abort.signal]);
     job.work = this.trackRead(id, async () => {
-      const schema = await this.schema(id,true);
+      const schema = await this.retryBusyRead(() => this.schema(id, signal), signal);
       const mode = schema.availableModes.includes('popular') ? 'popular' : schema.availableModes.includes('latest') ? 'latest' : undefined;
       if (!mode) throw new ApiFailure(400, 'source-preload-unavailable');
       const seen = new Set<string>(), started = Date.now();
       for (let page = 1; page <= 500; page++) {
         signal.throwIfAborted();
-        const result = await this.browsePage(id, mode, page, '', undefined, false, true);
+        const result = await this.retryBusyRead(() => this.browsePage(id, mode, page, '', { preloadSignal: signal }), signal);
         signal.throwIfAborted();
         const before = seen.size;
         for (const mid of result.ids) seen.add(mid);
@@ -672,6 +680,14 @@ export class Sources {
     }).finally(() => { job.status.updatedAt = now(); job.work = undefined; });
     return this.preloadStatus(id);
   }
+  private async retryBusyRead<T>(read: () => Promise<T>, signal: AbortSignal) {
+    try { return await read(); }
+    catch (error) {
+      if (!(error instanceof ApiFailure && error.error === 'source-busy')) throw error;
+      await delay(250, undefined, { signal });
+      return read();
+    }
+  }
   detailFreshMs(id: string) {
     return catalogFreshMs(this.db, this.catalog.details.policy(id).freshMs);
   }
@@ -679,11 +695,13 @@ export class Sources {
     const mapping=this.db.get('SELECT source_id FROM source_media WHERE media_id=?',id);
     return Boolean(mapping && this.reads.pending(mapping.source_id,'detail:'+id));
   }
-  detail(id:string, force = false, lane: 'interactive' | 'background' = 'interactive', viewer?: DocumentViewer) {
+  detail(id:string, force = false, lane: 'interactive' | 'background' | 'spare' = 'interactive', viewer?: DocumentViewer) {
     const mapping=this.db.get('SELECT source_id FROM source_media WHERE media_id=?',id);
-    return mapping?this.trackRead(mapping.source_id,()=>this.detailRead(id, force, lane, viewer)):Promise.resolve();
+    if (!mapping) return Promise.resolve();
+    const read = () => this.detailRead(id, force, lane, viewer);
+    return this.trackRead(mapping.source_id, () => lane === 'background' ? this.retryBusyRead(read, this.abort.signal) : read());
   }
-  private async detailRead(id: string, force: boolean, lane: 'interactive' | 'background', viewer?: DocumentViewer) {
+  private async detailRead(id: string, force: boolean, lane: 'interactive' | 'background' | 'spare', viewer?: DocumentViewer) {
     const mapping = this.db.get('SELECT * FROM source_media WHERE media_id=?', id);
     if (!mapping) return;
     if (this.removing.has(mapping.source_id)) throw new ApiFailure(409, 'source-removing');
@@ -740,7 +758,7 @@ export class Sources {
         this.db.run('UPDATE source_media SET detail_at=? WHERE media_id=?', Date.now(), id);
       });
       return parsed.length > 0;
-    }, background || lane === 'background' ? 'spare' : lane));
+    }, background ? 'spare' : lane));
   }
   remoteEpisode(episodeId: string, includeWithdrawn = false) {
     const episodes = includeWithdrawn ? 'episodes' : 'available_episodes';

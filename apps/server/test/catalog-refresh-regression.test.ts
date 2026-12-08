@@ -10,6 +10,7 @@ import { Catalog } from '../src/catalog/service.js';
 import { TitleGroups } from '../src/catalog/title-groups.js';
 import { Store } from '../src/db.js';
 import { WatchlistRefresh } from '../src/profiles/watchlist-refresh.js';
+import { SourceBrowser } from '../src/sources/browser.js';
 import type { invokeMangayomi } from '../src/sources/extensions/index.js';
 import { Sources } from '../src/sources/service.js';
 import { setCatalogRefreshSettings } from '../src/system/catalog-refresh.js';
@@ -521,6 +522,87 @@ test('watchlist checks use completed-title freshness and share the per-minute bu
   assert.ok(!started.some(id => id.endsWith('00')), 'stable completed shows are still fresh after two hours');
 });
 
+for (const format of ['browser JS', 'APK'] as const) {
+  test(`${format} preloads idle pages, waits at the next page and refreshes watched episodes`, async t => {
+    const dir = await workDirectory(), db = new Store(dir), catalog = new Catalog(db);
+    const browser = new SourceBrowser({});
+    t.mock.getter(browser, 'configured', () => true);
+    const pages: number[] = [];
+    let schemaReads = 0;
+    const release = Promise.withResolvers<void>();
+    const holding = Promise.withResolvers<void>();
+    let contend = false;
+    const result = (action: string, params?: Record<string, unknown>) => {
+      if (action === 'filters') { schemaReads++; return { browse: { filters: [], availableModes: ['popular'] } }; }
+      if (action === 'detail') return { name: 'Title 1', chapters: [1, 2].map(number => ({ number, name: String(number), url: '/ep/' + number })) };
+      assert.equal(action, 'list');
+      const page = Number(params?.page);
+      pages.push(page);
+      if (contend && page === 1) {
+        void sources.serial('fixture', async () => { holding.resolve(); await release.promise; });
+      }
+      return { list: [{ name: 'Title ' + page, link: '/title/' + page }], hasNextPage: page === 1 };
+    };
+    const sources: Sources = new Sources(db, catalog, async input => {
+      assert.equal(format, 'browser JS');
+      assert.equal(typeof input.webview, 'function');
+      return { result: result(input.action, input.params), changes: {} };
+    }, undefined, undefined, undefined, browser);
+    const scheduler = new WatchlistRefresh(db, sources, new TitleGroups(catalog));
+    t.after(async () => {
+      release.resolve(); await scheduler.close(); await sources.close(); db.close(); await rm(dir, { recursive: true });
+    });
+    seedSource(db, 'fixture');
+    if (format === 'APK') {
+      const entry = JSON.stringify({ ...JSON.parse(sources.row('fixture').entry), format: 'aniyomi-apk', package: { pkg: 'fixture' } });
+      db.run('UPDATE source_entries SET entry=?,installed_entry=? WHERE id=?', entry, entry, 'fixture');
+      db.run('INSERT INTO source_apk VALUES(?,?)', 'fixture', 'package');
+      t.mock.method(sources.apk, 'call', async (pkg, _entry, action, params) => {
+        assert.equal(pkg, 'package');
+        return result(action, params);
+      });
+    } else db.run('INSERT INTO source_network(source_id,browser) VALUES(?,1)', 'fixture');
+
+    const preload = () => {
+      sources.preload('fixture');
+      return sources['preloads'].get('fixture')!.work!;
+    };
+    await preload();
+    assert.equal(sources.preloadStatus('fixture').state, 'completed');
+    assert.deepEqual(pages, [1, 2]);
+
+    sources.invalidate('fixture');
+    contend = true;
+    const work = preload();
+    await Promise.race([holding.promise, work]);
+    // Keep the exclusive operation active across the delay between pages.
+    await setTimeout(350);
+    assert.equal(sources.preloadStatus('fixture').state, 'running');
+    assert.deepEqual(pages, [1, 2, 1]);
+    release.resolve(); await work;
+    assert.equal(sources.preloadStatus('fixture').state, 'completed');
+    assert.deepEqual(pages, [1, 2, 1, 2]);
+
+    const unlock = Promise.withResolvers<void>();
+    const exclusive = sources.serial('fixture', () => unlock.promise);
+    const cancelled = preload();
+    await setImmediate();
+    sources.cancelPreload('fixture');
+    unlock.resolve(); await exclusive; await cancelled;
+    assert.equal(sources.preloadStatus('fixture').state, 'cancelled');
+    assert.equal(schemaReads, 2, 'a cancelled, queued preload never invokes the source');
+
+    const id = db.get("SELECT media_id FROM source_media WHERE url='/title/1'")!.media_id;
+    db.run("INSERT INTO profiles(id,name,color,kids,created_at) VALUES('viewer','Viewer','blue',0,'2026')");
+    db.run("INSERT INTO episodes VALUES('watched',?,1,1,'1',1200,NULL)", id);
+    db.run("INSERT INTO watchlist VALUES('viewer',?,'2026')", id);
+    db.run("INSERT INTO progress VALUES('viewer','watched',1200,1200,1,'2026')");
+    assert.equal(scheduler.request('viewer').running, true);
+    await scheduler['worker'];
+    assert.ok(db.get('SELECT 1 FROM available_episodes WHERE media_id=? AND number=2', id));
+  });
+}
+
 test('a running background detail never serializes another source’s foreground videos', async t => {
   const { invokeMangayomi } = await import('../src/sources/extensions/index.js');
   const dir = await workDirectory();
@@ -553,7 +635,7 @@ test('a running background detail never serializes another source’s foreground
       setTimeout(6000, undefined, { ref: false }).then(() => { throw Error('foreground waited for blocked refresh'); }),
     ]);
     assert.equal(videos.length, 1);
-    const refused = sources.detail('two', true, 'background');
+    const refused = sources.detail('two', true, 'spare');
     const opened = sources.detail('two', true);
     await assert.rejects(refused, /source-busy/);
     await opened;
