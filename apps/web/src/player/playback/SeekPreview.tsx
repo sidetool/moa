@@ -81,7 +81,7 @@ export function SeekPreview({ session, seconds, duration, cache, buffering }: { 
       if (!native && !playback?.main.iframeVariants.length && !playback?.master.text.includes('#EXT-X-IMAGE-STREAM-INF:')) return;
       void import('./preview-source-track').then(({ sourceTrack }) => {
         if (disposed || !trackCanvas.current || cache.nearest(latest, 0, true)) return;
-        track.current = sourceTrack(session.sessionId, trackCanvas.current, setTrackTime);
+        track.current = sourceTrack(session.sessionId, trackCanvas.current, setTrackTime, gesture.borrowVideo);
         track.current?.update(latest);
       }).catch(() => {});
     };

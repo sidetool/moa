@@ -31,7 +31,7 @@ async function asset(mode, key) {
     type = 'image/jpeg';
     body = await readFile(join(fixture, 'tile.jpg'));
   } else if (key === 'level' || key === 'track') {
-    const dir = key === 'level' ? 'main' : mode;
+    const dir = key === 'level' ? 'main' : mode === 'slow' ? 'video' : mode;
     body = (await readFile(join(fixture, dir, 'index.m3u8'), 'utf8'))
       .replace('init.mp4', prefix + dir + '-init').replace(/seg(\d+)\.m4s/g, prefix + dir + '-$1');
     if (key === 'track') body = body.replace('#EXTM3U', '#EXTM3U\n#EXT-X-I-FRAMES-ONLY');
@@ -69,11 +69,12 @@ try {
           res.end(JSON.stringify({ observed: true, tracks: [{ kind: 'image', url: '/api/playback/native/remote/track' }] }));
           return;
         }
-        const m = /^\/api\/playback\/(none|renewed|expired|tile|video|mjpg|native)\/remote\/([\w-]+)$/.exec(req.url);
+        const m = /^\/api\/playback\/(none|renewed|expired|tile|video|mjpg|native|slow)\/remote\/([\w-]+)$/.exec(req.url);
         if (!m) return next();
         const [, mode, key] = m;
         hits.set(mode + '/' + key, (hits.get(mode + '/' + key) || 0) + 1);
         try {
+          if (mode === 'slow' && key === 'track') await new Promise(resolve => setTimeout(resolve, 800));
           const { type, body } = await asset(mode, key);
           res.setHeader('Content-Type', type);
           res.end(body);
@@ -83,7 +84,7 @@ try {
   });
   await server.listen();
   browser = await chromium.launch({ executablePath: process.env.MOA_BROWSER_EXECUTABLE, args: ['--autoplay-policy=no-user-gesture-required'] });
-  for (const mode of ['none', 'renewed', 'expired', 'tile', 'mjpg', 'video']) {
+  for (const mode of ['none', 'renewed', 'expired', 'tile', 'mjpg', 'video', 'slow']) {
     const page = await browser.newPage();
     await page.goto(server.resolvedUrls.local[0] + 'fixture');
     const result = await page.evaluate(async mode => {
@@ -103,6 +104,8 @@ try {
         }
       };
       let track, decoder, exact;
+      const attachments = [];
+      let restore;
       try {
         await media.play();
         await until(() => media.currentTime > .1);
@@ -114,27 +117,44 @@ try {
           const details = previewPlayback(mode).main.latestLevelDetails;
           details.m3u8 = details.m3u8.replaceAll('/remote/main-', '/remote/expired-');
         }
+        if (mode === 'slow') {
+          const { previewPlayback } = await import('/src/player/playback/preview-playlists.ts');
+          const prototype = previewPlayback(mode).main.constructor.prototype;
+          const attachMedia = prototype.attachMedia, players = new Set();
+          prototype.attachMedia = function (...args) {
+            const result = attachMedia.apply(this, args);
+            players.add(this);
+            attachments.push([...players].filter(player => player.media).length);
+            return result;
+          };
+          restore = () => { prototype.attachMedia = attachMedia; };
+        }
+        decoder = gestureDecoder(document.createElement('video'), document.createElement('canvas'), session, cache,
+          frame => { exact = frame?.exactAt; }, at => { throw Error('Failed exact seek to ' + at); });
         track = sourceTrack(mode, canvas, at => {
           const [r, , b] = canvas.getContext('2d').getImageData(80, 45, 1, 1).data;
           frames.push([at, r > b ? 'red' : 'blue']);
-        });
+        }, decoder.borrowVideo);
         track?.update(15.1);
         if (mode === 'tile' || mode === 'mjpg' || mode === 'video') {
           await until(() => frames.length);
           track.update(5.1);
           await until(() => frames.length === 2);
         }
-        decoder = gestureDecoder(document.createElement('video'), document.createElement('canvas'), session, cache,
-          frame => { exact = frame?.exactAt; }, at => { throw Error('Failed exact seek to ' + at); });
+        if (mode === 'slow') {
+          decoder.update(5.1, false);
+          await new Promise(resolve => setTimeout(resolve, 180));
+        }
         decoder.update(5.1, true);
         await until(() => exact === 5.1);
-        return { frames, exact };
-      } finally { decoder?.dispose(); track?.dispose(); cache.clear(); engine.destroy(); }
+        return { frames, exact, attachments };
+      } finally { decoder?.dispose(); track?.dispose(); restore?.(); cache.clear(); engine.destroy(); }
     }, mode);
     const expected = mode === 'tile' ? [[12, 'blue'], [4, 'red']] :
       mode === 'mjpg' || mode === 'video' ? [[14, 'blue'], [4, 'red']] : [];
     assert.deepEqual(result.frames, expected);
     assert.equal(result.exact, 5.1);
+    if (mode === 'slow') assert.deepEqual(result.attachments, [1, 1]);
     for (const key of ['master', 'level']) assert.equal(hits.get(mode + '/' + key), mode === 'renewed' ? 2 : 1, mode + ' ' + key);
     if (mode === 'renewed') assert.ok(hits.get('renewed/expired-init') > 0);
     if (mode === 'tile') assert.equal(hits.get('tile/sheet'), 1);

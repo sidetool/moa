@@ -22,6 +22,7 @@ export function gestureDecoder(video: HTMLVideoElement, canvas: HTMLCanvasElemen
   show: (ready?: ReadyFrame) => void, failed: (position: number) => void, hasSourceFrame?: (position: number) => boolean) {
   let hls: Hls | undefined;
   let attached = false;
+  let releaseVideoTrack: (() => void) | undefined;
   let disposed = false;
   let latest: Goal | undefined;
   let active: number | undefined;
@@ -160,7 +161,7 @@ export function gestureDecoder(video: HTMLVideoElement, canvas: HTMLCanvasElemen
     const { at, settled } = latest;
     // Progressive MP4 seeks can each open a remote Range. While moving, use only
     // existing frames; after a dwell seek straight to the fractional target.
-    if (!settled && (isMp4 || hasSourceFrame?.(at))) return;
+    if (!settled && (isMp4 || releaseVideoTrack || hasSourceFrame?.(at))) return;
     const cached = cache.nearest(at, settled ? 0 : NEAR_SECONDS, settled);
     warming = false;
     let position = at;
@@ -184,6 +185,7 @@ export function gestureDecoder(video: HTMLVideoElement, canvas: HTMLCanvasElemen
       lastAttempt = position;
       lastExact = settled;
     }
+    releaseVideoTrack?.();
     surface.beforeSeek();
     active = position;
     requested = at;
@@ -208,6 +210,15 @@ export function gestureDecoder(video: HTMLVideoElement, canvas: HTMLCanvasElemen
   video.addEventListener('error', fail);
   return {
     isMp4,
+    borrowVideo(release: () => void) {
+      if (disposed || attached || latest?.settled || releaseVideoTrack) return;
+      releaseVideoTrack = release;
+      return () => {
+        if (releaseVideoTrack !== release) return;
+        releaseVideoTrack = undefined;
+        schedule();
+      };
+    },
     update(at: number, settled: boolean) {
       if (latest?.at !== at && !attached) lastAttempt = undefined;
       latest = { at, settled };
@@ -215,6 +226,7 @@ export function gestureDecoder(video: HTMLVideoElement, canvas: HTMLCanvasElemen
     },
     dispose() {
       disposed = true;
+      releaseVideoTrack?.();
       view.clearTimeout(kick);
       surface.dispose();
       video.removeEventListener('loadedmetadata', seek);

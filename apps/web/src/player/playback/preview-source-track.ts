@@ -8,6 +8,7 @@ import { atTime, completeVod, previewNative, previewPlayback } from './preview-p
 
 type Playback = NonNullable<ReturnType<typeof previewPlayback>>;
 type Crop = [number, number, number, number];
+type BorrowVideo = (dispose: () => void) => (() => void) | undefined;
 type Paint = (source: CanvasImageSource, crop: Crop, position: number) => void;
 
 const tileCaches = new WeakMap<object, {
@@ -85,7 +86,7 @@ function trackConfig(main: Hls, valid: (url: string) => boolean): Partial<HlsCon
   };
 }
 
-function iframeTrack(playback: Playback, sessionId: string, paint: Paint, current: () => boolean) {
+function iframeTrack(playback: Playback, sessionId: string, paint: Paint, current: () => boolean, borrowVideo?: BorrowVideo) {
   const { main, master } = playback;
   const valid = (url: string) => !!sessionAsset(url, master.url, sessionId);
   const variants = main.iframeVariants;
@@ -102,13 +103,14 @@ function iframeTrack(playback: Playback, sessionId: string, paint: Paint, curren
   let latest = 0, requested: number | undefined, lastFrag: Fragment | undefined, stopped = false;
   let callback: number | undefined, timer = 0;
   let mediaAttached = false;
+  let returnVideo: (() => void) | undefined;
   const dispose = () => {
     if (stopped) return;
     stopped = true;
     window.clearTimeout(timer);
     if (callback !== undefined) video?.cancelVideoFrameCallback(callback);
     imagePlayer?.detachImage();
-    player.destroy();
+    try { player.destroy(); } finally { returnVideo?.(); }
   };
   function request(at: number) {
     latest = at;
@@ -165,7 +167,13 @@ function iframeTrack(playback: Playback, sessionId: string, paint: Paint, curren
     } else finish();
   });
   if (image) imagePlayer!.attachImage(image);
-  if (video) { video.muted = true; video.playsInline = true; videoPlayer!.attachMedia(video); }
+  if (video) {
+    returnVideo = borrowVideo?.(dispose);
+    if (!returnVideo) { dispose(); return; }
+    video.muted = true;
+    video.playsInline = true;
+    try { videoPlayer!.attachMedia(video); } catch { dispose(); return; }
+  }
   return { update: request, dispose };
 }
 
@@ -204,7 +212,7 @@ function nativeImageTrack(playback: NonNullable<ReturnType<typeof previewNative>
 
 /** Lazily discover tracks from the main player's already loaded master. The normal
  * decoder runs on its usual schedule whenever the optional track has no picture. */
-export function sourceTrack(sessionId: string, canvas: HTMLCanvasElement, show: (position?: number) => void) {
+export function sourceTrack(sessionId: string, canvas: HTMLCanvasElement, show: (position?: number) => void, borrowVideo?: BorrowVideo) {
   const playback = previewPlayback(sessionId);
   const native = previewNative(sessionId);
   if (!playback && !native) return;
@@ -232,7 +240,7 @@ export function sourceTrack(sessionId: string, canvas: HTMLCanvasElement, show: 
   const uri = playback && imagePlaylistUri(playback.master.text, playback.master.url, sessionId);
   const track = playback
     ? uri ? tileTrack(playback.master, sessionId, uri, paint, current, () => vodTimeline(playback.main.latestLevelDetails))
-      : iframeTrack(playback, sessionId, paint, current)
+      : iframeTrack(playback, sessionId, paint, current, borrowVideo)
     : nativeImageTrack(native!, sessionId, paint, current);
   if (!track) return;
   return {
