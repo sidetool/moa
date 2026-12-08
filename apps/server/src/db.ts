@@ -12,6 +12,9 @@ export class Store {
     this.db = database ?? new DatabaseSync(path.join(dataDir, 'moa.db'));
     this.db.exec(`PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;
       CREATE TABLE IF NOT EXISTS profiles(id TEXT PRIMARY KEY,name TEXT NOT NULL,color TEXT NOT NULL,kids INTEGER NOT NULL,created_at TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS profile_photos(
+        profile_id TEXT PRIMARY KEY REFERENCES profiles(id) ON DELETE CASCADE,hash TEXT NOT NULL,
+        mime TEXT NOT NULL,image BLOB NOT NULL,updated_at TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS admin_settings(key TEXT PRIMARY KEY,value TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS settings(id TEXT PRIMARY KEY REFERENCES profiles(id) ON DELETE CASCADE,value TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS device_settings(account_id TEXT NOT NULL,profile_id TEXT NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,device_id TEXT NOT NULL,value TEXT NOT NULL,PRIMARY KEY(account_id,profile_id,device_id));
