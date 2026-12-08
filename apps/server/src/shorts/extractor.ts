@@ -12,11 +12,12 @@ export interface ExtractorOptions {
   workerFile?: string;
   timeoutMs?: number;
 }
-function argumentsFor(proxy: string) {
+const playbackFields = 'id,title,duration,is_live,has_drm,formats,http_headers,subtitles,automatic_captions';
+function argumentsFor(proxy: string, fields = playbackFields, extractor = '^youtube$') {
   return ['--ignore-config', '--no-plugin-dirs', '--no-cache-dir', '--no-playlist', '--no-warnings', '--no-progress',
-    '--use-extractors', '^youtube$', '--no-remote-components', '--no-js-runtimes', '--js-runtimes', `node:${process.execPath}`,
+    '--use-extractors', extractor, '--no-remote-components', '--no-js-runtimes', '--js-runtimes', `node:${process.execPath}`,
     '--extractor-args', 'youtube:skip=translated_subs', '--socket-timeout', '12', '--retries', '0', '--extractor-retries', '0',
-    '--print', '%(.{id,title,duration,is_live,has_drm,formats,http_headers,subtitles,automatic_captions})j',
+    '--print', `%(.{${fields}})j`,
     '--skip-download', '--proxy', proxy];
 }
 function killTree(child: ChildProcess) {
@@ -38,10 +39,10 @@ export function extractorFailure(stderr: string): ApiFailure {
   if (/video unavailable|video is unavailable|private video|has been removed|not available in your country|requested format is not available/i.test(stderr)) return new ApiFailure(422, 'shorts-native-unsupported');
   return new ApiFailure(502, 'shorts-native-unavailable');
 }
-function cli(binary: string, id: string, proxy: string, signal: AbortSignal): Promise<unknown> {
+function cliOutput(binary: string, args: string[], signal: AbortSignal): Promise<string> {
   signal.throwIfAborted();
   return new Promise((resolve, reject) => {
-    const child = spawn(binary, [...argumentsFor(proxy), '--', `https://www.youtube.com/watch?v=${id}`],
+    const child = spawn(binary, args,
       { ...childOptions, stdio: ['ignore', 'pipe', 'pipe'] });
     let size = 0, stderr = '';
     const chunks: Buffer[] = [];
@@ -59,10 +60,28 @@ function cli(binary: string, id: string, proxy: string, signal: AbortSignal): Pr
       signal.removeEventListener('abort', abort);
       killTree(child);
       if (code !== 0) return reject(extractorFailure(stderr));
-      try { resolve(JSON.parse(Buffer.concat(chunks).toString())); }
-      catch { reject(extractorFailure('')); }
+      resolve(Buffer.concat(chunks).toString().trim());
     });
   });
+}
+
+async function cli(binary: string, id: string, proxy: string, signal: AbortSignal): Promise<unknown> {
+  const output = await cliOutput(binary, [...argumentsFor(proxy), '--', `https://www.youtube.com/watch?v=${id}`], signal);
+  try { return JSON.parse(output); }
+  catch { throw extractorFailure(''); }
+}
+
+const listingFields = 'id,title,channel,duration,channel_is_verified';
+export async function trailerListing(binary: string, title: string, proxy: string, signal: AbortSignal): Promise<unknown[]> {
+  const args = argumentsFor(proxy, listingFields, '^youtube:search$,^youtube$');
+  const output = await cliOutput(binary, [...args, '--flat-playlist', '--', `ytsearch5:${title} 예고편`], signal);
+  return output ? output.split('\n').slice(0, 5).map(line => JSON.parse(line)) : [];
+}
+
+export async function trailerDetails(binary: string, id: string, proxy: string, signal: AbortSignal): Promise<unknown> {
+  if (!/^[A-Za-z0-9_-]{11}$/.test(id)) throw new ApiFailure(400, 'invalid-trailer');
+  const fields = listingFields + ',upload_date,release_year,live_status,age_limit,availability,has_drm,_has_drm,vcodec';
+  return JSON.parse(await cliOutput(binary, [...argumentsFor(proxy, fields), '--', `https://www.youtube.com/watch?v=${id}`], signal));
 }
 
 // Transport/startup failures may use the CLI. A normal upstream rejection must not repeat extraction.
