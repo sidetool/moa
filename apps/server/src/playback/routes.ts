@@ -62,8 +62,8 @@ export function registerPlaybackRoutes(app: FastifyInstance, { db, pins, catalog
     remotePlayback.preparations.cancel(req.moaAccount.id, profile(req), params(req).prepareId);
     return reply.code(204).send();
   });
-  app.post('/api/playback', { schema: { body: object({ ...playbackFields, prepareId: string }, required) } }, async req => {
-    const body = req.body as PlaybackRequest & { prepareId?: string };
+  app.post('/api/playback', { schema: { body: object({ ...playbackFields, prepareId: string, previousSessionId: string }, required) } }, async req => {
+    const body = req.body as PlaybackRequest & { prepareId?: string; previousSessionId?: string };
     const episode = db.get('SELECT media_id FROM episodes WHERE id=?', body.episodeId);
     if (episode) catalog.kids.assert(episode.media_id, profile(req));
     // Capture before opening a slow source. A hide while this request is in flight wins.
@@ -75,7 +75,9 @@ export function registerPlaybackRoutes(app: FastifyInstance, { db, pins, catalog
       if (episode) catalog.kids.assert(episode.media_id, profile(req));
     }
     const openSource=()=>sources.remoteEpisode(body.episodeId)
-      ? remotePlayback.create(profile(req), body.episodeId, body.startPosition, body.streamId, prepared, req.moaAccount.id)
+      ? remotePlayback.create(profile(req), body.episodeId, body.startPosition, body.streamId, prepared, {
+        account: req.moaAccount.id, device: requestDevice(req), location: body.location ?? 'auto', previousSessionId: body.previousSessionId
+      })
       : playback.create(profile(req), body.episodeId, body.capabilities, body.audioTrackId, body.startPosition);
     const result=body.location==='source'?await openSource():await downloads.withSaved(body.episodeId,async asset=>{
       if(asset)return playback.create(profile(req),body.episodeId,body.capabilities,body.audioTrackId,body.startPosition,asset);

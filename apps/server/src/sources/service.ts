@@ -753,14 +753,21 @@ export class Sources {
     return this.db.get(`SELECT s.source_id,s.media_id,e.url FROM source_episodes e JOIN ${episodes} ep ON ep.id=e.episode_id
       JOIN source_media s ON s.media_id=ep.media_id WHERE e.episode_id=?`, episodeId);
   }
+  videoCandidateKey(mapping: NonNullable<ReturnType<Sources['remoteEpisode']>>, forPreparation = false) {
+    if (this.removing.has(mapping.source_id)) return;
+    const row = this.db.get(`SELECT e.sha256,e.preferences,n.browser FROM source_entries e LEFT JOIN source_network n ON n.source_id=e.id
+      WHERE e.id=? AND e.enabled=1 AND e.code IS NOT NULL AND (?=0 OR (e.live=0 AND COALESCE(n.browser,0)=0))
+      AND json_extract(COALESCE(e.installed_entry,e.entry),'$.format')='mangayomi-js'`, mapping.source_id, Number(forPreparation));
+    if (!row) return;
+    const credentials = row.browser ? this.browser.sessions.credentialKey(mapping.source_id) : '';
+    if (credentials === undefined) return;
+    return key(mapping.source_id, mapping.media_id, mapping.url, row.sha256, row.preferences, credentials,
+      String(this.navigationRevision.get(mapping.source_id) ?? 0), this.proxy(mapping.source_id) ?? '');
+  }
+
   videoPreparationKey(episodeId: string) {
     const mapping = this.remoteEpisode(episodeId);
-    if (!mapping || this.removing.has(mapping.source_id)) return;
-    if (!this.supportsBackground(mapping.source_id)) return;
-    const row = this.db.get('SELECT sha256,preferences FROM source_entries WHERE id=? AND live=0', mapping.source_id);
-    if (!row) return;
-    return key(mapping.source_id, mapping.media_id, mapping.url, row.sha256, row.preferences,
-      String(this.navigationRevision.get(mapping.source_id) ?? 0), this.proxy(mapping.source_id) ?? '');
+    return mapping && this.videoCandidateKey(mapping, true);
   }
 
   tryPrepareVideos(episodeId: string, cancel: AbortSignal, viewer?: DocumentViewer) {

@@ -187,7 +187,7 @@ export async function buildApp(overrides: Partial<Config> = {}, logger = true, s
   registerTranslationRoutes(app, { jimaku, translations, subtitleLibrary });
 
   app.get('/api/health', async () => ({ ok: true, version: '0.1.0' }));
-  registerSettingsRoutes(app, { db, onSettingsChange: (account, profile, device) => remotePlayback.preparations.settingsChanged(account, profile, device) });
+  registerSettingsRoutes(app, { db, onSettingsChange: (account, profile, device) => remotePlayback.settingsChanged(account, profile, device) });
   registerCatalogRoutes(app, { db, catalog, groups, tmdb, sources, franchises, youtube, pins });
   registerLibraryRoutes(app, { db, cfg, library, playback });
   registerPlaybackRoutes(app, { db, pins, catalog, sources, playback, remotePlayback, downloads, subtitleLibrary, online, translations, casting, enrichment, generalMarkers });
