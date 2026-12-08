@@ -1,6 +1,7 @@
 // Development-only API stand-in (VITE_MOCK=1). It answers the same contract
 // as apps/server so screens can be built before the server lands.
 import type { DownloadJob, DownloadQuality, DownloadStatus, RecommendationItem, ShortsItem, VideoSource, Episode, EpisodeProgress, HistoryEntry, HomeResponse, MediaCard, MediaDetail, PlaybackSession, Profile, ProviderRef, Row, Settings, SubtitleTrack } from "@moa/shared";
+import { isPhotoAvatar, overrideProfilePhoto } from "../lib/profile-photo";
 import type { JimakuCandidate, JimakuSearch, TranslationConfig, TranslationJob } from "./translation";
 import { DEFAULT_DEVICE_SETTINGS, MAX_RESUME_SCENE_LENGTH, PROFILE_HEADER, TRANSLATION_MAX_KEYS } from "@moa/shared";
 
@@ -478,6 +479,18 @@ export function installMockApi() {
     await delay(350 + Math.random() * 450); // keep skeletons visible
     const path = url.pathname.slice(4);
     const method = init?.method ?? "GET";
+    const photo = /^\/profiles\/([^/]+)\/photo$/.exec(path);
+    if (photo && (method === "PUT" || method === "DELETE")) {
+      const id = decodeURIComponent(photo[1]), p = profiles.find(p => p.id === id);
+      if (!p) return json({ error: 'profile-not-found' }, 404);
+      if (profilePins.has(id) && unlockedProfile !== id) return json({ error: 'profile-locked' }, 401);
+      const avatar = method === "PUT" && init?.body instanceof Blob
+        ? `photo:${Array.from(crypto.getRandomValues(new Uint8Array(8)), b => b.toString(16).padStart(2, "0")).join("")}` : null;
+      if (avatar) overrideProfilePhoto(avatar, URL.createObjectURL(init!.body as Blob));
+      const updated = { ...p, avatar: avatar ?? (isPhotoAvatar(p.avatar) ? null : p.avatar) };
+      profiles = profiles.map(item => item.id === id ? updated : item);
+      return method === "PUT" ? json(updated) : json(null, 204);
+    }
     const body = init?.body ? JSON.parse(String(init.body)) : {};
     if (path === "/health") return json({ ok: true, version: "mock" });
     if (path === "/admin/components" && method === "GET") return json(componentStatus());

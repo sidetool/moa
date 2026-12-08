@@ -1,5 +1,5 @@
 import type { ProgressUpdate, Profile } from '@moa/shared';
-import type { FastifyInstance } from 'fastify';
+import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { randomUUID } from 'node:crypto';
 import type { Catalog } from '../catalog/service.js';
 import type { TitleGroups } from '../catalog/title-groups.js';
@@ -13,6 +13,7 @@ import type { OnlineSubtitles } from '../subtitles/online.js';
 import type { Translations } from '../translation/service.js';
 import { ApiFailure, now } from '../util.js';
 import type { ProfilePins } from './pin.js';
+import { encodePhoto, maxPhotoBytes, photoMime } from './photos.js';
 import { hashPin } from './pin.js';
 import { deleteHistory, watchRevision } from './watch-status.js';
 import { completion } from './progress.js';
@@ -22,7 +23,7 @@ import { watchlistUpdates } from './watchlist-updates.js';
 import type { Recommendations } from './recommendations.js';
 
 const COLORS = ['red', 'blue', 'green', 'amber', 'violet', 'teal'];
-const profileFields = { pin: { type: ['string', 'null'], pattern: '^[0-9]{4,8}$' }, avatar: { type: ['string', 'null'], pattern: '^[a-z]+-[0-9]{1,2}$', maxLength: 64 }, name: { ...string, pattern: '\\S' }, color: { type: 'string', enum: COLORS }, kids: { type: 'boolean' } };
+const profileFields = { pin: { type: ['string', 'null'], pattern: '^[0-9]{4,8}$' }, avatar: { type: ['string', 'null'], pattern: '^(?:[a-z]+-[0-9]{1,2}|photo:[0-9a-f]{16})$', maxLength: 64 }, name: { ...string, pattern: '\\S' }, color: { type: 'string', enum: COLORS }, kids: { type: 'boolean' } };
 const toProfile = (p: Record<string, any>): Profile => ({ id: p.id, name: p.name, color: p.color, kids: Boolean(p.kids), createdAt: p.created_at, avatar: p.avatar ?? null, hasPin: Boolean(p.pin_hash) });
 
 export function registerProfileRoutes(app: FastifyInstance, { db, cfg, pins, online, translations, remotePlayback, playback, recommendations, catalog, groups, sources }: {
@@ -50,6 +51,57 @@ export function registerProfileRoutes(app: FastifyInstance, { db, cfg, pins, onl
     for (const row of db.all('SELECT id FROM profiles WHERE account_id=?', params(req).id)) await removeProfile(row.id);
     return reply.code(204).send();
   });
+  function editableProfile(id: string, req: FastifyRequest) {
+    const row = db.get('SELECT * FROM profiles WHERE id=? AND account_id=?', id, req.moaAccount.id);
+    if (!row) throw new ApiFailure(404, 'profile-not-found');
+    pins.assert(id, req);
+    return row;
+  }
+  app.register(async upload => {
+    upload.addContentTypeParser(/^image\//i, { parseAs: 'buffer' }, (_req, bytes, done) => done(null, bytes));
+    upload.setErrorHandler((error, _req, reply) => {
+      if ((error as { code?: string }).code === 'FST_ERR_CTP_BODY_TOO_LARGE') return reply.code(413).send({ error: 'image-too-large' });
+      throw error;
+    });
+    upload.put('/api/profiles/:id/photo', {
+      bodyLimit: maxPhotoBytes, schema: { params: idParams() },
+      onRequest: async req => {
+        editableProfile(params(req).id, req);
+        if (!photoMime.test(req.headers['content-type']?.split(';')[0].trim() ?? '')) throw new ApiFailure(415, 'unsupported-image');
+      },
+    }, async req => {
+      const id = params(req).id;
+      const { data, hash } = await encodePhoto(req.body as Buffer, req.headers['content-type']!.split(';')[0].trim().toLowerCase());
+      db.transaction(() => {
+        editableProfile(id, req); // The owner or PIN grant can change while sharp decodes.
+        db.run(`INSERT INTO profile_photos(profile_id,hash,mime,image,updated_at) VALUES(?,?,'image/webp',?,?)
+          ON CONFLICT(profile_id) DO UPDATE SET hash=excluded.hash,mime=excluded.mime,image=excluded.image,updated_at=excluded.updated_at`, id, hash, data, now());
+        db.run('UPDATE profiles SET avatar=? WHERE id=?', 'photo:' + hash, id);
+      });
+      return toProfile(db.get('SELECT * FROM profiles WHERE id=?', id)!);
+    });
+  });
+  app.get('/api/profiles/:id/photo', { schema: { params: idParams() } }, async (req, reply) => {
+    reply.header('Cache-Control', 'private, no-store').header('Vary', 'Cookie, X-Moa-Account');
+    const row = db.get(`SELECT f.hash,f.mime,f.image FROM profile_photos f JOIN profiles p ON p.id=f.profile_id
+      WHERE p.id=? AND p.account_id=?`, params(req).id, req.moaAccount.id);
+    const version = query(req).v;
+    if (!row || (version !== undefined && version !== row.hash)) throw new ApiFailure(404, 'photo-not-found');
+    if (version === row.hash) reply.header('Cache-Control', 'private, max-age=31536000, immutable');
+    const etag = '"' + row.hash + '"';
+    reply.header('ETag', etag).header('X-Content-Type-Options', 'nosniff');
+    if (req.headers['if-none-match'] === etag) return reply.code(304).send();
+    return reply.type(row.mime).send(Buffer.from(row.image));
+  });
+  app.delete('/api/profiles/:id/photo', { schema: { params: idParams() } }, async (req, reply) => {
+    const id = params(req).id;
+    db.transaction(() => {
+      const row = editableProfile(id, req);
+      db.run('DELETE FROM profile_photos WHERE profile_id=?', id);
+      if (row.avatar?.startsWith('photo:')) db.run('UPDATE profiles SET avatar=NULL WHERE id=?', id);
+    });
+    return reply.code(204).send();
+  });
   app.get('/api/profiles', async req => db.all('SELECT * FROM profiles WHERE account_id=? ORDER BY created_at,id', req.moaAccount.id).map(toProfile));
   app.post('/api/profiles/lock', async (req, reply) => { pins.lock(req, reply); remotePlayback.preparations.profileChanged(req.moaAccount.id, '', requestDevice(req)); return reply.code(204).send(); });
   app.post('/api/profiles/:id/unlock', { schema: { params: idParams(), body: object({ pin: { type: 'string', pattern: '^[0-9]{4,8}$' } }, ['pin']) } }, async (req, reply) => {
@@ -61,6 +113,7 @@ export function registerProfileRoutes(app: FastifyInstance, { db, cfg, pins, onl
   });
   app.post('/api/profiles', { schema: { body: object(profileFields, ['name']) } }, async (req, reply) => {
     const body = req.body as { name: string; color?: string; kids?: boolean; avatar?: string | null; pin?: string | null };
+    if (body.avatar?.startsWith('photo:')) throw new ApiFailure(400, 'invalid-avatar');
     const pinHash = body.pin ? await hashPin(body.pin) : null;
     const id = randomUUID();
     db.transaction(() => {
@@ -77,12 +130,19 @@ export function registerProfileRoutes(app: FastifyInstance, { db, cfg, pins, onl
     return reply.code(201).send(toProfile(db.get('SELECT * FROM profiles WHERE id=?', id)!));
   });
   app.patch('/api/profiles/:id', { schema: { params: idParams(), body: object(profileFields) } }, async (req, reply) => {
-    const id = params(req).id, old = db.get('SELECT * FROM profiles WHERE id=? AND account_id=?', id, req.moaAccount.id); if (!old) throw new ApiFailure(404, 'profile-not-found');
-    pins.assert(id, req);
+    const id = params(req).id;
+    editableProfile(id, req);
     const body = req.body as Partial<Profile> & { pin?: string | null };
-    const pinHash = body.pin === undefined ? old.pin_hash : body.pin === null ? null : await hashPin(body.pin);
-    pins.assert(id, req);
-    db.run('UPDATE profiles SET name=?,color=?,kids=?,avatar=?,pin_hash=? WHERE id=?', body.name?.trim() ?? old.name, body.color ?? old.color, body.kids !== undefined ? Number(body.kids) : old.kids, body.avatar === undefined ? old.avatar : body.avatar, pinHash, id);
+    const pinHash = body.pin ? await hashPin(body.pin) : null;
+    db.transaction(() => {
+      const old = editableProfile(id, req);
+      if (body.avatar?.startsWith('photo:')) {
+        if (!db.get('SELECT 1 FROM profile_photos WHERE profile_id=? AND hash=?', id, body.avatar.slice(6))) throw new ApiFailure(400, 'invalid-avatar');
+      } else if (body.avatar !== undefined) db.run('DELETE FROM profile_photos WHERE profile_id=?', id);
+      db.run('UPDATE profiles SET name=?,color=?,kids=?,avatar=?,pin_hash=? WHERE id=?', body.name?.trim() ?? old.name,
+        body.color ?? old.color, body.kids !== undefined ? Number(body.kids) : old.kids,
+        body.avatar === undefined ? old.avatar : body.avatar, body.pin === undefined ? old.pin_hash : pinHash, id);
+    });
     if (body.pin !== undefined) { pins.invalidate(id); pins.grant(id, req, reply); }
     return toProfile(db.get('SELECT * FROM profiles WHERE id=?', id)!);
   });

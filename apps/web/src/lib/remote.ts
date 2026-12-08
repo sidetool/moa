@@ -143,8 +143,10 @@ export function installRemoteNavigation(router: ReturnType<typeof createBrowserR
     const target=event.target instanceof HTMLElement ? event.target : document.activeElement as HTMLElement;
     const typing=target.matches('textarea,input:not([type="range"]):not([type="checkbox"]):not([type="radio"]),[contenteditable="true"]');
     const select = target.matches('select,[role="combobox"]');
-    if (remotePreference()==='auto' && !document.querySelector('.player') && arrow && !typing && !select) { directionalInput=true; paintMode(); }
-    if (!isRemoteMode()) return;
+    // Direct-manipulation surfaces (e.g. a photo crop) move their content with arrows instead of focus.
+    const ownsArrows = arrow && !!target.closest('[data-own-arrows]');
+    if (remotePreference()==='auto' && !document.querySelector('.player') && arrow && !typing && !select && !ownsArrows) { directionalInput=true; paintMode(); }
+    if (!isRemoteMode() || ownsArrows) return;
     if (arrow || key==='Enter') { autoFocused=false; }
     const back=key==='Back' || (key==='Backspace' && !typing);
     if (!arrow && !back && key!=='Enter' && !key.startsWith('Media')) return;
