@@ -29,7 +29,7 @@ const init = box('ftyp', Buffer.from('iso6'));
 const fragment = Buffer.concat([box('moof'),box('mdat',jpeg)]);
 const sheetRange = `bytes=8-${7 + jpeg.length}`;
 const sheetContentRange = `bytes 8-${7 + jpeg.length}/${8 + jpeg.length}`;
-const images = ['#EXTM3U','#EXT-X-IMAGES-ONLY','#EXT-X-KEY:METHOD=AES-128,URI="key"',tile,`#EXT-X-BYTERANGE:${jpeg.length}@8`,'#EXTINF:12,','sheet','#EXT-X-ENDLIST'].join('\n');
+const images = ['#EXTM3U','#EXT-X-IMAGES-ONLY','#EXT-X-KEY:METHOD=AES-128,URI="key"',tile,`#EXT-X-BYTERANGE:${jpeg.length}@8`,'#EXTINF:12,','https://media.invalid/sheet','#EXT-X-ENDLIST'].join('\n');
 const original = 'https://media.invalid/root/master.m3u8';
 const prefix = '/api/playback/fixture/remote/';
 function incoming(chunks: Buffer[], headers: Record<string,string>, status = 200) {
@@ -48,7 +48,7 @@ test('observed renditions stay in the playback session, including extensionless 
   const create = async (headers: typeof owner) => (await app.inject({method:'POST',url:'/api/profiles',headers,payload:{name:'Viewer'}})).json().id;
   const profile = await create(owner), sibling = await create(owner), foreign = await create(other);
   const headers = {...owner,'x-moa-profile':profile};
-  const assetHeaders = {Cookie:'local=1',Authorization:'Bearer fixture',Referer:'https://media.invalid/'};
+  const assetHeaders = {Cookie:'local=1',Authorization:'Bearer fixture','X-Provider-Token':'fixture',Referer:'https://media.invalid/player?sig=fixture'};
   const state = {profile,touched:Date.now(),assets:new Map([['root',{url:original,headers:assetHeaders}]]),reverse:new Map(),
     proxy:'socks5://proxy.invalid',abort:new AbortController(),response:{url:prefix+'root'} as PlaybackSession};
   remotePlayback.sessions.set('fixture',state);
@@ -58,10 +58,10 @@ test('observed renditions stay in the playback session, including extensionless 
     calls.push(url);
     assert.equal(proxy,state.proxy); assert.ok(pool); expectedPool ??= pool; assert.equal(pool,expectedPool);
     if (new URL(url).hostname === '127.0.0.1') return publicStream(url,sent,_signal,proxy,pool);
-    assert.equal(sent.Referer,assetHeaders.Referer);
-    if (url.startsWith('https://other.invalid/') || stripped && url !== original) {
+    if (url.startsWith('https://other.invalid/') || new URL(url).pathname === '/sheet' || stripped && url !== original) {
+      assert.equal(sent['X-Provider-Token'],undefined); assert.equal(sent.Referer,'https://media.invalid/');
       assert.equal(sent.Cookie,undefined); assert.equal(sent.Authorization,undefined);
-    } else { assert.equal(sent.Cookie,assetHeaders.Cookie); assert.equal(sent.Authorization,assetHeaders.Authorization); }
+    } else { assert.equal(sent.Referer,assetHeaders.Referer); assert.equal(sent['X-Provider-Token'],'fixture'); assert.equal(sent.Cookie,assetHeaders.Cookie); assert.equal(sent.Authorization,assetHeaders.Authorization); }
     let body: Buffer | string, status = 200;
     const h: Record<string,string> = {'content-type':'application/octet-stream'};
     switch (new URL(url).pathname) {

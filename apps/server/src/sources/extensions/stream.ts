@@ -39,6 +39,23 @@ async function openStream(url: URL, addr: LookupAddress, headers: Record<string,
   }
 }
 
+/** Only representation and range hints can follow a resource to another origin. */
+export function crossOriginHeaders(input: Record<string, string>) {
+  const headers: Record<string, string> = {};
+  for (const [name, value] of Object.entries(input)) {
+    const key = name.toLowerCase();
+    if (['accept', 'accept-language', 'user-agent', 'range'].includes(key)) headers[name] = value;
+    if (key === 'origin' || key === 'referer') {
+      try {
+        const url = new URL(value);
+        if (url.protocol === 'https:' || url.protocol === 'http:')
+          headers[name] = url.origin + (key === 'referer' ? '/' : '');
+      } catch { /* An invalid referrer has no origin to forward. */ }
+    }
+  }
+  return headers;
+}
+
 /** Stream large media without buffering it. Every redirect uses validated addresses for its own host. */
 export async function publicStream(address: string, input: Record<string, string>, signal: AbortSignal, proxy?: string, pool?: StreamPool): Promise<{ response: IncomingMessage; url: string; credentialsStripped?: boolean }> {
   let url = new URL(address);
@@ -67,7 +84,7 @@ export async function publicStream(address: string, input: Record<string, string
       const location = response.headers.location; response.destroy();
       if (!location || redirects === 5) throw new Error('source_redirect_limit');
       const next = new URL(location, url);
-      if (next.origin !== url.origin) { credentialsStripped = true; headers = { ...headers }; delete headers.cookie; delete headers.authorization; }
+      if (next.origin !== url.origin) { credentialsStripped = true; headers = { ...crossOriginHeaders(headers), 'accept-encoding': 'identity' }; }
       url = next; continue;
     }
     return { response, url: url.href, ...(credentialsStripped && {credentialsStripped}) };
