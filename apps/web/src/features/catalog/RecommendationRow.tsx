@@ -6,15 +6,21 @@ import { useSettings } from "../../api/queries";
 import { dismissRecommendation, recommendationTarget, undoDismissRecommendation, useRecommendations } from "../../api/recommendations";
 import { Artwork } from "../../components/Artwork";
 import { RowShell } from "../../components/Row";
+import { currentProfileId } from "../../lib/api";
 import { cx } from "../../lib/format";
 
 type Hidden = "pending" | "hidden" | "failed";
 
 /** Home row of picks from this profile's history and watchlist. Hidden entirely unless the server has real picks. */
 export function RecommendationRow() {
+  const profileId = currentProfileId();
+  return profileId ? <ProfileRecommendations key={profileId} profileId={profileId} /> : null;
+}
+
+function ProfileRecommendations({ profileId }: { profileId: string }) {
   const settings = useSettings().data;
   const enabled = Boolean(settings) && settings?.recommendationsEnabled !== false;
-  const recommendations = useRecommendations(enabled);
+  const recommendations = useRecommendations(profileId, enabled);
   // Dismissed cards stay in place as an undo tile until the next refresh drops them.
   const [hidden, setHidden] = useState<Record<string, Hidden>>({});
   const items = recommendations.data?.status === "ready" ? recommendations.data.items : [];
@@ -22,12 +28,12 @@ export function RecommendationRow() {
 
   const dismiss = (key: string) => {
     setHidden(old => ({ ...old, [key]: "pending" }));
-    dismissRecommendation(key).then(() => setHidden(old => ({ ...old, [key]: "hidden" })), () => setHidden(old => ({ ...old, [key]: "failed" })));
+    dismissRecommendation(profileId, key).then(() => setHidden(old => ({ ...old, [key]: "hidden" })), () => setHidden(old => ({ ...old, [key]: "failed" })));
   };
   const undo = (key: string) => {
     const previous = hidden[key];
     setHidden(({ [key]: _, ...rest }) => rest);
-    if (previous === "hidden") undoDismissRecommendation(key).catch(() => setHidden(old => ({ ...old, [key]: "hidden" })));
+    if (previous === "hidden") undoDismissRecommendation(profileId, key).catch(() => setHidden(old => ({ ...old, [key]: "hidden" })));
   };
 
   return (
