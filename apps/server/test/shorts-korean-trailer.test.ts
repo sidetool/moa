@@ -11,6 +11,8 @@ const matches = (patch: Record<string,unknown>) => verifiedTrailer(target,video.
 
 test('match requires exact work, Korean trailer marker, authenticated issuer and consistent year', () => {
   assert.ok(matches({}));
+  assert.ok(matches({channel:'가상배급사', description:'배급: 가상배급사'}));
+  assert.equal(matches({channel:'가상배급사',description:'배급: 다른회사'}),false);
   assert.ok(matches({ title: '[푸른 밤: 파트 2] (2024) 한글자막 티저', upload_date:'20231201' }));
   for (const patch of [
     {title:'푸른 밤 예고편'}, {title:'푸른 밤: 파트 20 공식 예고편'}, {title:'푸른 밤: 파트2 시즌2 예고편'},
@@ -33,6 +35,6 @@ test('search identity uses non-adult localized TMDB metadata and excludes incomp
   const data = { title:target.title, release_date:'2024-01-01', adult:false, production_companies:[{name:'Example Pictures'}] };
   assert.deepEqual(trailerSearchTitle(data),target);
   for (const patch of [{adult:true},{adult:undefined},{title:'English'},{title:'주소 https://example.invalid'},
-    {title:'작품 example.invalid'},{title:'작품\n숨김'},{production_companies:[]},{release_date:''}])
+    {title:'작품 example.invalid'},{title:'작품\n숨김'},{release_date:''}])
     assert.equal(trailerSearchTitle({...data,...patch}),undefined);
 });

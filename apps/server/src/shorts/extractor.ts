@@ -80,7 +80,7 @@ export async function trailerListing(binary: string, title: string, proxy: strin
 
 export async function trailerDetails(binary: string, id: string, proxy: string, signal: AbortSignal): Promise<unknown> {
   if (!/^[A-Za-z0-9_-]{11}$/.test(id)) throw new ApiFailure(400, 'invalid-trailer');
-  const fields = listingFields + ',upload_date,release_year,live_status,age_limit,availability,has_drm,_has_drm,vcodec';
+  const fields = listingFields + ',description,upload_date,release_year,live_status,age_limit,availability,has_drm,_has_drm,vcodec';
   return JSON.parse(await cliOutput(binary, [...argumentsFor(proxy, fields), '--', `https://www.youtube.com/watch?v=${id}`], signal));
 }
 

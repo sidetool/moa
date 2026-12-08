@@ -15,26 +15,34 @@ function matchesPublisher(channel: string, publishers: string[]) {
   return brand.length >= 2 && publishers.some(name => issuerKey(name) === brand);
 }
 
+function creditedDistributor(description: unknown, channel: string) {
+  if (typeof description !== 'string') return false;
+  return description.split('\n').some(line => {
+    const credit = /^\s*(?:수입(?:\s*[·/및]\s*배급)?|배급(?:사)?|제공)\s*[:：]\s*(.{2,100})\s*$/u.exec(line);
+    return credit && compact(credit[1]) === compact(channel);
+  });
+}
+
 function candidate(target: TrailerSearchTitle, raw: unknown) {
   if (!raw || typeof raw !== 'object') return;
   const v = raw as Record<string,unknown>;
   if (typeof v.id !== 'string' || !/^[\w-]{11}$/.test(v.id) || typeof v.title !== 'string'
     || typeof v.channel !== 'string' || typeof v.duration !== 'number' || !Number.isFinite(v.duration)
-    || v.duration <= 0 || v.duration > 240 || !matchesPublisher(v.channel, target.publishers)) return;
+    || v.duration <= 0 || v.duration > 240) return;
   const text = compact(v.title), name = compact(target.title);
   if (!text.startsWith(name) || commentary.test(text) || commentary.test(compact(v.channel))) return;
-  if (!/korea|코리아|한국/i.test(v.channel) && !/한국어|한글자막|한국자막|우리말더빙/.test(text)) return;
+  if (!/korea|[가-힣]/iu.test(v.channel) && !/한국어|한글자막|한국자막|우리말더빙/.test(text)) return;
   const rest = text.slice(name.length);
   const years = rest.match(/(?:19|20)\d{2}/g) ?? [];
   if (years.some(year => Number(year) !== target.year)) return;
   const label = rest.replace(/^(?:19|20)\d{2}년?/, '');
   if (!marker.test(label) || /시즌\d|season\d|파트\d|part\d|\d기|\d부작|\d편모음/.test(label)) return;
-  return { id:v.id, hasYear:years.length > 0, teaserOnly:text.includes('티저') };
+  return { id:v.id, issuer:matchesPublisher(v.channel, target.publishers), hasYear:years.length > 0, teaserOnly:text.includes('티저') };
 }
 
 export function shortlist(target: TrailerSearchTitle, rows: unknown[]) {
   const candidates = rows.map(row => candidate(target, row)).filter(v => v !== undefined);
-  candidates.sort((a,b) => Number(a.teaserOnly) - Number(b.teaserOnly));
+  candidates.sort((a,b) => Number(b.issuer) - Number(a.issuer) || Number(a.teaserOnly) - Number(b.teaserOnly));
   return [...new Set(candidates.map(v => v.id))].slice(0,2);
 }
 
@@ -42,9 +50,10 @@ export function verifiedTrailer(target: TrailerSearchTitle, id: string, raw: unk
   const match = candidate(target, raw);
   if (!match || match.id !== id) return false;
   const v = raw as Record<string,unknown>;
+  if (!match.issuer && !creditedDistributor(v.description, String(v.channel))) return false;
   if (v.channel_is_verified !== true || v.live_status !== 'not_live' || v.age_limit !== 0
     || v.availability !== 'public' || v.has_drm !== false || v._has_drm
-    || typeof v.vcodec !== 'string' || v.vcodec === 'none') return false;
+    || typeof v.vcodec !== 'string' || !v.vcodec || v.vcodec === 'none') return false;
   if (v.release_year != null && v.release_year !== target.year) return false;
   return match.hasYear || v.release_year === target.year
     || (typeof v.upload_date === 'string' && /^\d{8}$/.test(v.upload_date) && Number(v.upload_date.slice(0,4)) === target.year);

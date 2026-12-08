@@ -32,5 +32,5 @@ export function trailerSearchTitle(data: any): TrailerSearchTitle | undefined {
     || typeof date !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(date)) return;
   const publishers = [data.production_companies, data.networks].flatMap(group =>
     Array.isArray(group) ? group.map(row => row?.name).filter((name): name is string => typeof name === 'string' && !!name.trim()) : []);
-  if (publishers.length) return { title, year: Number(date.slice(0,4)), publishers };
+  return { title, year: Number(date.slice(0,4)), publishers };
 }
