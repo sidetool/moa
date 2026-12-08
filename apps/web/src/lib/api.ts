@@ -1,4 +1,4 @@
-import { MAX_RESUME_SCENE_LENGTH, PROFILE_HEADER, type ProgressUpdate } from "@moa/shared";
+import { MAX_RESUME_SCENE_LENGTH, PROFILE_HEADER, type Profile, type ProgressUpdate } from "@moa/shared";
 import { transformPluginCatalog } from '../features/plugins/plugin-hooks';
 import { clearResumeScenes } from '../player/playback/resume-scene';
 import { deviceId } from './device-id';
@@ -95,6 +95,16 @@ async function request<T>(path: string, init: ApiInit, auth: boolean): Promise<T
   if (!response.ok) await handleError(response, profile);
   const data = await response.json().catch(() => ({}));
   return (!auth && currentProfileId() === profile ? await transformPluginCatalog(path, data, profile) : data) as T;
+}
+
+/** Replace a profile's picture with an already cropped image. The response is the updated profile. */
+export async function uploadProfilePhoto(id: string, image: Blob): Promise<Profile> {
+  const profile = currentProfileId();
+  const headers: Record<string, string> = { Accept: "application/json", "Content-Type": image.type || "image/jpeg", 'X-Moa-Device': deviceId() };
+  if (profile) headers[PROFILE_HEADER] = profile;
+  const response = await fetch(`/api/profiles/${encodeURIComponent(id)}/photo`, { method: "PUT", headers, body: image, credentials: "same-origin" });
+  if (!response.ok) await handleError(response, profile);
+  return response.json() as Promise<Profile>;
 }
 
 async function handleError(response: Response, profile: string | null): Promise<never> {

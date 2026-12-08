@@ -12,11 +12,19 @@ import { PROFILE_COLOR, cx } from "../../lib/format";
 import { settledQuery, useSearchSubmit, useSettledQuery } from "../../lib/search-input";
 import { PluginScripts, PluginShortcuts } from '../plugins/WebsitePlugins';
 import { AvatarArt, avatarSpec } from "../../components/avatars";
+import { isPhotoAvatar, profilePhotoUrl } from "../../lib/profile-photo";
 import { UpdateNotice } from './UpdateNotice';
 
 
 
-export function Avatar({ profile, size = 32 }: { profile?: Pick<Profile, "name" | "color" | "avatar">; size?: number }) {
+type AvatarProfile = Pick<Profile, "name" | "color" | "avatar"> & { id?: string; /** A local preview not yet uploaded. */ photoUrl?: string };
+
+export function Avatar({ profile, size = 32 }: { profile?: AvatarProfile; size?: number }) {
+  const photo = profile?.photoUrl ?? (profile?.id && isPhotoAvatar(profile.avatar) ? profilePhotoUrl(profile.id, profile.avatar) : undefined);
+  const [failed, setFailed] = useState<string>();
+  if (photo && failed !== photo) return <span className="avatar has-photo" style={{ width: size, height: size }} aria-hidden="true">
+    <img src={photo} alt="" draggable={false} decoding="async" onError={() => setFailed(photo)} />
+  </span>;
   if (profile?.avatar && avatarSpec(profile.avatar)) return <span className="avatar has-art" style={{ width: size, height: size }} aria-hidden="true"><AvatarArt id={profile.avatar} /></span>;
   return (
     <span className="avatar" style={{ width: size, height: size, background: PROFILE_COLOR[profile?.color ?? "violet"] ?? PROFILE_COLOR.violet, fontSize: size * .42 }} aria-hidden="true">
