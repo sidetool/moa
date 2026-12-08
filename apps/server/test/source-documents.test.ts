@@ -212,6 +212,12 @@ test('independent detail and video guests reuse the document and obtain new play
   assert.deepEqual([documents, approvals], [1, 2]);
   assert.equal((await sources.videos(episode, { ...viewer, profile: 'other' }))[0].quality, '2');
   assert.equal((await sources.videos(episode))[0].quality, '3');
+  // Old installations may not have a digest. The installed script still identifies the version.
+  db.run("UPDATE source_entries SET sha256=NULL WHERE id='source'");
+  sources.invalidate('source');
+  db.run("DELETE FROM source_detail_observations WHERE media_id=?", media);
+  await sources.detail(media, false, 'interactive', viewer);
+  assert.equal((await sources.videos(episode, viewer))[0].quality, '4');
   await sources.detail(media, true);
-  assert.equal((await sources.videos(episode, viewer))[0].quality, '6');
+  assert.equal((await sources.videos(episode, viewer))[0].quality, '7');
 });

@@ -92,6 +92,7 @@ test('detail revision fragments are omitted on the wire, including after redirec
   try {
     const result = await compatibilityHttp({ url: origin + '/detail#fixture_detail_v2' }, AbortSignal.timeout(5000), [origin]);
     assert.equal(result.bytes.toString(), 'detail');
+    assert.equal(result.redirected, true);
     assert.deepEqual(paths, ['/detail', '/next?lang=ko']);
   } finally { await new Promise<void>(resolve => server.close(() => resolve())); }
 });

@@ -363,8 +363,8 @@ export class Sources {
     });
     let result;
     const proxy = this.proxy(id);
-    const documents = viewer && r.sha256 && {
-      ...viewer, version: key(entry.version, r.sha256, r.preferences, String(this.navigationRevision.get(id) ?? 0)),
+    const documents = viewer && {
+      ...viewer, version: key(entry.version, r.sha256 || key(r.code), r.preferences, String(this.navigationRevision.get(id) ?? 0)),
       seed: action === 'detail',
     };
     const browser = ['metadata','preferences'].includes(action) ? {} : this.browserInvocation(r.id, proxy, documents);
