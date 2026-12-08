@@ -672,12 +672,6 @@ export class Sources {
     }).finally(() => { job.status.updatedAt = now(); job.work = undefined; });
     return this.preloadStatus(id);
   }
-  assertDetailAvailable(id:string) {
-    const mapping = this.db.get('SELECT source_id FROM source_media WHERE media_id=?', id);
-    if (!mapping) return;
-    if (this.removing.has(mapping.source_id)) throw new ApiFailure(409, 'source-removing');
-    this.row(mapping.source_id);
-  }
   detailFreshMs(id: string) {
     return catalogFreshMs(this.db, this.catalog.details.policy(id).freshMs);
   }

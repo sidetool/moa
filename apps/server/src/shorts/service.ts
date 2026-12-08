@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import type { MetadataKind, ShortsFeed, ShortsItem, ShortsCategory } from '@moa/shared';
+import type { Catalog } from '../catalog/service.js';
 import type { Store } from '../db.js';
 import type { Tmdb } from '../metadata/tmdb.js';
 import type { Recommendations } from '../profiles/recommendations.js';
@@ -19,9 +20,11 @@ export class Shorts {
   private popularRetry=new Map<ShortsCategory,number>();
   private popularPending=new Map<ShortsCategory,Promise<ShortsItem[]>>();
   private closed = false;
-  constructor(private db:Store,private tmdb:Pick<Tmdb,'enabled'|'configurationRevision'|'shortTrailers'|'shortPopular'>,
+  private db: Store;
+  constructor(private catalog:Catalog,private tmdb:Pick<Tmdb,'enabled'|'configurationRevision'|'shortTrailers'|'shortPopular'>,
     private recommendations:Pick<Recommendations,'get'>,
     private youtube:Pick<YouTubeTrailers,'check'>,private now=Date.now){
+    const db = this.db = catalog.db;
     db.db.exec(`CREATE TABLE IF NOT EXISTS shorts_seen(
       profile_id TEXT NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
       external_key TEXT NOT NULL,seen_at INTEGER NOT NULL,
@@ -123,11 +126,14 @@ export class Shorts {
       const item=pool[index];if(excluded.has(item.key))continue;
       const cached=this.db.get('SELECT card FROM tmdb_titles WHERE kind=? AND tmdb_id=?',item.kind,item.tmdbId);
       if(cached&&JSON.parse(cached.card).adult)continue;
-      const match=this.db.get(`SELECT m.id FROM media m JOIN tmdb_links l ON l.media_id=m.id AND l.status IN ('auto','manual')
-        WHERE l.kind=? AND l.tmdb_id=? ORDER BY m.added_at DESC LIMIT 1`,item.kind,item.tmdbId);
-      items.push({...item,...(match?{mediaId:match.id,href:`/title/${encodeURIComponent(match.id)}`}:{})});
+      items.push(item);
     }
-    return {status:unavailable&&!pool.length?'unavailable':'ready',items,nextCursor:index<pool.length?String(index):null};
+    const editions = this.catalog.preferredEditions(items.map(item => ({kind:item.kind,id:item.tmdbId})), profile);
+    const linked = items.map(item => {
+      const mediaId = editions.get(item.key);
+      return mediaId ? {...item,mediaId,href:`/title/${encodeURIComponent(mediaId)}`} : item;
+    });
+    return {status:unavailable&&!pool.length?'unavailable':'ready',items:linked,nextCursor:index<pool.length?String(index):null};
   }
   async trailers(profile:string,key:string):Promise<TrailerCheck>{
     this.assert(profile);

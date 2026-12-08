@@ -1,3 +1,5 @@
+import { Shorts } from '../src/shorts/service.js';
+import { Catalog } from '../src/catalog/service.js';
 import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
@@ -15,8 +17,9 @@ async function fixture(t: TestContext) {
   const db = new Store(dir, new DatabaseSync(':memory:'));
   t.after(async () => { db.close(); await rm(dir, { recursive: true, force: true }); });
   for (const id of ['viewer', 'other', 'kids']) db.run('INSERT INTO profiles(id,name,color,kids,created_at) VALUES(?,?,?,?,?)', id, id, '#fff', Number(id === 'kids'), '2026');
+  const catalog = new Catalog(db);
   const tmdb = { enabled: true, ensureDetail: async (_id: string) => {} };
-  const service = new Recommendations(db, tmdb, () => clock);
+  const service = new Recommendations(catalog, tmdb, () => clock);
   const detail = (id: number, similar: unknown[] = [], certification = 'ALL') => db.run('INSERT OR REPLACE INTO tmdb_titles VALUES(?,?,?,?,?)', 'movie', id, JSON.stringify({ certification }), JSON.stringify({ similar }), clock);
   const title = (id: string, externalId: number, profile = 'viewer', position = 400, updated = '2026-10-10T00:00:00.000Z') => {
     db.run('INSERT INTO media VALUES(?,NULL,?,?,?,?)', id, id, 'movie', '{}', updated);
@@ -24,7 +27,7 @@ async function fixture(t: TestContext) {
     db.run("INSERT INTO tmdb_links(media_id,kind,tmdb_id,status,checked_at) VALUES(?,'movie',?,'manual',?)", id, externalId, clock);
     if (position >= 0) db.run('INSERT INTO progress VALUES(?,?,?,?,?,?)', profile, id, position, 1200, 0, updated);
   };
-  return { db, service, tmdb, title, detail };
+  return { catalog, db, service, tmdb, title, detail };
 }
 const keys = (service: Recommendations, profile = 'viewer') => service.get(profile).items.map(r => r.key);
 
@@ -183,10 +186,10 @@ test('uncached lower-ranked seeds are warmed without bypassing the two-request c
 });
 
 test('AniList is opt-in supplementation, preserves TMDB order/IDs and obeys per-profile exclusions',async t=>{
-  const {db,tmdb,title,detail}=await fixture(t);title('seed',1);detail(1,[candidate(10)]);
+  const {catalog,db,tmdb,title,detail}=await fixture(t);title('seed',1);detail(1,[candidate(10)]);
   db.run('UPDATE tmdb_titles SET card=? WHERE tmdb_id=1',JSON.stringify({genreIds:[16],title:'한국어 애니 제목',originalTitle:'Synthetic Anime',year:2024,certification:'ALL'}));
   let calls=0;const supplemental={busy:false,close(){},lookup(){calls++;return [candidate(10),{...candidate(20),genreIds:[16]},candidate(30)];}};
-  const service=new Recommendations(db,tmdb,()=>clock,supplemental);
+  const service=new Recommendations(catalog,tmdb,()=>clock,supplemental);
   assert.deepEqual(keys(service),['movie:10']);assert.equal(calls,0);
   db.run('INSERT INTO settings VALUES(?,?)','viewer',JSON.stringify({anilistRecommendationsEnabled:true}));
   assert.deepEqual(keys(service),['movie:10','movie:20','movie:30']);assert.equal(service.get('viewer').items[1].reason,'한국어 애니 제목 기반 애니 추천 · AniList');
@@ -200,11 +203,44 @@ test('AniList is opt-in supplementation, preserves TMDB order/IDs and obeys per-
 });
 
 test('AniList is not consulted for season-specific and unidentified evidence',async t=>{
-  const {db,tmdb,title,detail}=await fixture(t);title('seed',1);detail(1,[candidate(10)]);
+  const {catalog,db,tmdb,title,detail}=await fixture(t);title('seed',1);detail(1,[candidate(10)]);
   db.run('INSERT INTO settings VALUES(?,?)','viewer',JSON.stringify({anilistRecommendationsEnabled:true}));
-  let calls=0;const service=new Recommendations(db,tmdb,()=>clock,{busy:false,close(){},lookup(){calls++;return[];}});
+  let calls=0;const service=new Recommendations(catalog,tmdb,()=>clock,{busy:false,close(){},lookup(){calls++;return[];}});
   service.get('viewer');assert.equal(calls,0);
   db.run('UPDATE tmdb_titles SET card=? WHERE tmdb_id=1',JSON.stringify({genreIds:[16],title:'Localized',originalTitle:'Synthetic Anime',year:2024}));
   db.run("UPDATE tmdb_links SET season=2 WHERE media_id='seed'");service.get('viewer');assert.equal(calls,0);
   service.close();
+});
+
+test('home and shorts choose a detail-visible edition with available episodes before a newer alias', async t => {
+  const { catalog, db, service, title, detail } = await fixture(t);
+  title('seed', 1);
+  detail(1, [{...candidate(10), genreIds:[18]}]);
+  detail(10);
+  db.db.exec(`CREATE TABLE source_entries(id TEXT PRIMARY KEY, enabled INTEGER, code TEXT);
+    CREATE TABLE source_media(media_id TEXT PRIMARY KEY, source_id TEXT);
+    INSERT INTO source_entries VALUES ('a',1,'fixture'),('b',0,'fixture'),('c',1,NULL);`);
+  for (const [index, source] of ['a','a','a','b','c'].entries()) {
+    const id = 'edition-' + index;
+    title(id, 10, 'viewer', -1, '2026-10-0' + (index + 1));
+    db.run('INSERT INTO source_media VALUES(?,?)', id, source);
+  }
+  // A retained progress row for a withdrawn episode is not evidence of availability.
+  catalog.details.observe('edition-1', [], false);
+  db.run('DELETE FROM episodes WHERE media_id=?', 'edition-2');
+  assert.throws(() => catalog.assertDetailAvailable('edition-3'), {statusCode:404});
+  assert.throws(() => catalog.assertDetailAvailable('edition-4'), {statusCode:404});
+  db.run("INSERT INTO settings VALUES('viewer',?)", JSON.stringify({shortsEnabled:true, shortsMode:'personal'}));
+  const shorts = new Shorts(catalog, {
+    enabled:true, configurationRevision:0, shortPopular:async () => [], shortTrailers:async () => ({adult:false, trailers:[]})
+  }, service, {check:async () => ({checked:true, trailers:[]})});
+  t.after(() => shorts.close());
+  const targets = async () => [service.get('viewer').items[0].href, (await shorts.feed('viewer')).items[0].href];
+  assert.deepEqual(await targets(), ['/title/edition-0','/title/edition-0']);
+  db.run("INSERT INTO progress SELECT 'kids',episode_id,position,duration,completed,updated_at FROM progress WHERE profile_id='viewer'");
+  db.run('UPDATE media SET metadata=? WHERE id=?', JSON.stringify({adult:true}), 'edition-0');
+  assert.equal(service.get('kids').items[0].href, '/title/edition-2');
+  catalog.removingSources = new Set(['a']);
+  assert.throws(() => catalog.assertDetailAvailable('edition-0'), {statusCode:409});
+  assert.deepEqual(await targets(), ['/search?q=Candidate%2010','/search?q=Candidate%2010']);
 });

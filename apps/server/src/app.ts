@@ -87,7 +87,7 @@ export async function buildApp(overrides: Partial<Config> = {}, logger = true, s
   const nativeShorts = new NativeShorts(cfg.shortsExtractor ? ytDlpExtractor(cfg.shortsExtractor, {mode: cfg.shortsExtractorMode}) : undefined);
   catalog.metadata = tmdb.enabled;
   const anilist = new AniListClient(services.reviews?.fetch);
-  const recommendations = new Recommendations(db, tmdb, Date.now, new AniListRecommendations(q=>tmdb.search(q),undefined,Date.now,anilist));
+  const recommendations = new Recommendations(catalog, tmdb, Date.now, new AniListRecommendations(q=>tmdb.search(q),undefined,Date.now,anilist));
   const groups = new TitleGroups(catalog);
   const franchises = new Franchises(catalog, groups, sources, tmdb);
   // Session tokens live only in memory. Remove their obsolete segments after a restart.
@@ -169,7 +169,7 @@ export async function buildApp(overrides: Partial<Config> = {}, logger = true, s
   });
   const watchlistRefresh = registerProfileRoutes(app, { db, cfg, pins, online, translations, remotePlayback, playback, recommendations, catalog, groups, sources });
   const discovery = new PluginDiscovery(db, tmdb);
-  const shorts = new Shorts(db, tmdb, recommendations, youtube);
+  const shorts = new Shorts(catalog, tmdb, recommendations, youtube);
   registerShortsRoutes(app, { db, shorts, nativeShorts, sources, pins, translations });
   registerWebsitePlugins(app, db, discovery,
     new PluginPeople(db, tmdb, Date.now, { catalog, groups }),

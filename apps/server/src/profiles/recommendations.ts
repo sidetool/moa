@@ -1,4 +1,5 @@
 import type { MetadataCandidate, RecommendationItem, RecommendationsResponse } from '@moa/shared';
+import type { Catalog } from '../catalog/service.js';
 import { Store } from '../db.js';
 import { KidsPolicy } from './kids.js';
 import { ApiFailure } from '../util.js';
@@ -17,7 +18,9 @@ export class Recommendations {
   private watchlist: WatchlistReader;
   private anime?:Pick<AniListRecommendations,'lookup'|'busy'|'close'>;
   close(){this.anime?.close();}
-  constructor(private db: Store, private tmdb: Pick<Tmdb, 'enabled' | 'ensureDetail'> & Partial<Pick<Tmdb,'search'>>, private clock = Date.now, anime?:Pick<AniListRecommendations,'lookup'|'busy'|'close'>) {
+  private db: Store;
+  constructor(private catalog: Catalog, private tmdb: Pick<Tmdb, 'enabled' | 'ensureDetail'> & Partial<Pick<Tmdb,'search'>>, private clock = Date.now, anime?:Pick<AniListRecommendations,'lookup'|'busy'|'close'>) {
+    const db = this.db = catalog.db;
     this.anime=anime??(tmdb.search?new AniListRecommendations(q=>tmdb.search!(q)):undefined);
     this.kids = new KidsPolicy(db); this.history=new HistoryReader(db); this.watchlist=new WatchlistReader(db);
     db.db.exec(`CREATE TABLE IF NOT EXISTS recommendation_feedback(profile_id TEXT NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,external_key TEXT NOT NULL,created_at INTEGER NOT NULL,PRIMARY KEY(profile_id,external_key));`);
@@ -122,10 +125,10 @@ export class Recommendations {
         if(added>=12-animationCount||chosen.length>=40)break;
       }
     }
+    const editions = this.catalog.preferredEditions(chosen.map(([, r]) => r.item), profile);
     const items:RecommendationItem[]=chosen.map(([key,r])=>{
-      const matches=this.db.all("SELECT m.id FROM media m JOIN tmdb_links l ON l.media_id=m.id AND l.status IN ('auto','manual') WHERE l.kind=? AND l.tmdb_id=? ORDER BY m.added_at DESC",r.item.kind,r.item.id);
-      const match=this.kids.filter(matches,profile)[0];
-      return {...r.item,key,reason:r.reason,href:match?`/title/${encodeURIComponent(match.id)}`:`/search?q=${encodeURIComponent(r.item.title)}`};
+      const id = editions.get(key);
+      return {...r.item,key,reason:r.reason,href:id?`/title/${encodeURIComponent(id)}`:`/search?q=${encodeURIComponent(r.item.title)}`};
     });
     return {items,status:'ready',...(this.warming.size||this.anime?.busy?{refreshAfterMs:3000}:{})};
   }

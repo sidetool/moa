@@ -42,6 +42,38 @@ export class Catalog {
     this.kids = new KidsPolicy(db);
     this.details = new DetailPolicy(db);
   }
+  private detailSourceErrors(ids: string[]) {
+    const blocked = new Map<string, 'source-removing' | 'source-unavailable'>();
+    if (!ids.length || !this.db.get("SELECT 1 FROM sqlite_master WHERE name='source_media'")) return blocked;
+    const rows = this.db.all(`SELECT sm.media_id, sm.source_id, se.enabled AND se.code != '' AS installed_enabled
+      FROM source_media sm LEFT JOIN source_entries se ON se.id=sm.source_id
+      WHERE sm.media_id IN (SELECT value FROM json_each(?))`, JSON.stringify(ids));
+    for (const row of rows) {
+      if (this.removingSources?.has(row.source_id)) blocked.set(row.media_id, 'source-removing');
+      else if (!row.installed_enabled) blocked.set(row.media_id, 'source-unavailable');
+    }
+    return blocked;
+  }
+  assertDetailAvailable(id: string) {
+    const error = this.detailSourceErrors([id]).get(id);
+    if (error) throw new ApiFailure(error === 'source-removing' ? 409 : 404, error);
+  }
+  preferredEditions(items: { kind: string; id: number }[], profile: string) {
+    const editions = new Map<string, string>();
+    if (!items.length) return editions;
+    const rows = this.db.all(`SELECT m.id,l.kind,l.tmdb_id FROM tmdb_links l JOIN media m ON m.id=l.media_id
+      WHERE l.status IN ('auto','manual') AND (l.kind,l.tmdb_id) IN
+        (SELECT json_extract(value,'$[0]'),json_extract(value,'$[1]') FROM json_each(?))
+      ORDER BY EXISTS(SELECT 1 FROM available_episodes e WHERE e.media_id=m.id) DESC, m.added_at DESC, m.id`,
+      JSON.stringify(items.map(item => [item.kind, item.id])));
+    const allowed = this.kids.filter(rows, profile);
+    const blocked = this.detailSourceErrors(allowed.map(row => row.id));
+    for (const row of allowed) {
+      const key = `${row.kind}:${row.tmdb_id}`;
+      if (!blocked.has(row.id) && !editions.has(key)) editions.set(key, row.id);
+    }
+    return editions;
+  }
   private episodeListings(ids: string[], profile: string) {
     const listings = new Map<string, Listing>();
     const rows = this.db.all(`SELECT e.*,p.position,p.duration AS progress_duration,p.completed,p.updated_at,w.episode_id AS withdrawn
