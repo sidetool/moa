@@ -93,6 +93,17 @@ export class SourceSessions {
   clear(scope?: string) {
     for (const [key, row] of this.rows) if (!scope || row.scope === scope) { row.abort?.abort(new Error('source_cancelled')); this.rows.delete(key); }
   }
+  credentialKey(scope: string) {
+    this.prune();
+    const hash = createHash('sha256');
+    for (const [key, row] of this.rows) {
+      if (row.scope !== scope) continue;
+      if (row.refresh) return;
+      if (row.state) hash.update(JSON.stringify([key, row.generation, row.state.userAgent, row.state.engine,
+        row.state.cookies.filter(cookie => !expired(cookie))]));
+    }
+    return hash.digest('hex');
+  }
   has(scope: string, proxy: string | undefined, url: string) {
     this.prune();
     return Boolean(this.rows.get(this.key(scope, proxy, url))?.state);

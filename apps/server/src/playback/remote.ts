@@ -21,6 +21,7 @@ import { ApiFailure } from '../util.js';
 
 const token = () => randomBytes(24).toString('base64url');
 interface Asset { role?: PreviewAsset; url: string; headers: Record<string,string>; subtitle?: 'ass' | 'vtt'; playlist?: string; subtitleText?: string; binary?: Buffer }
+type RemoteEpisode = NonNullable<ReturnType<Sources['remoteEpisode']>>;
 interface SwitchContext { account: string; device?: string; location?: string; previousSessionId?: string }
 interface CandidateList { videos: ExtractedVideos; key: string; until: number }
 interface RemoteSession { owner?: SwitchContext; candidates?: CandidateList; previewTracks?: PreviewTrack[]; pool?: StreamPool; leaseLost?: boolean; renewAt?: number; renewing?: boolean; renewFailures?: number; apkLease?: string; proxy?: string; profile: string; touched: number; assets: Map<string,Asset>; reverse: Map<string,string>; abort: AbortController; response: PlaybackSession }
@@ -135,8 +136,7 @@ export class RemotePlayback {
       }
     }
   }
-  private candidateKey(profile: string, episodeId: string, owner: SwitchContext) {
-    const mapping = this.sources.remoteEpisode(episodeId);
+  private candidateKey(profile: string, mapping: RemoteEpisode | undefined, owner: SwitchContext) {
     const source = mapping && this.sources.videoCandidateKey(mapping);
     if (!source) return;
     const policy = this.db.get('SELECT kids,pin_hash FROM profiles WHERE id=? AND account_id=?', profile, owner.account);
@@ -150,15 +150,19 @@ export class RemotePlayback {
     prepared?: () => ExtractedVideos | undefined, owner?: SwitchContext): Promise<PlaybackSession> {
     const mapping = this.sources.remoteEpisode(episodeId);
     if (!mapping) throw new ApiFailure(404, 'episode-not-found');
-    const key = owner && this.candidateKey(profile, episodeId, owner);
+    const key = owner && this.candidateKey(profile, mapping, owner);
     const previousId = owner?.previousSessionId;
     const previous = previousId && this.sessions.get(previousId);
     let candidates: CandidateList | undefined;
     let replacing: string | undefined;
+    let selectedLabel: string | undefined;
     if (previous && owner && requestedStream !== undefined && !previous.apkLease &&
         previous.profile === profile && previous.response.episodeId === episodeId &&
         previous.owner?.account === owner.account && previous.owner.device === owner.device &&
         previous.owner.location === owner.location) {
+      const selected = previous.response.streams?.find(stream => stream.id === requestedStream);
+      if (!selected) throw new ApiFailure(400, 'invalid-stream');
+      selectedLabel = selected.label;
       if (previous.candidates && previous.candidates.key === key && this.clock() < previous.candidates.until) {
         candidates = previous.candidates;
       }
@@ -169,18 +173,24 @@ export class RemotePlayback {
     if (candidates) {
       try {
         return this.open(profile, episodeId, mapping, candidates.videos, startOverride, requestedStream, owner, candidates, replacing);
-      } catch {
+      } catch (error) {
+        if (error instanceof ApiFailure && error.statusCode < 500) throw error;
         candidates = undefined;
       }
     }
     const revision = this.settingsRevision;
     const videos = prepared?.() ?? await this.sources.videos(episodeId);
     if (owner && key && !videos.apkLease && videos.length > 1 && revision === this.settingsRevision &&
-        key === this.candidateKey(profile, episodeId, owner) && Buffer.byteLength(JSON.stringify(videos)) <= 4 * 1024 * 1024) {
+        key === this.candidateKey(profile, this.sources.remoteEpisode(episodeId), owner) && Buffer.byteLength(JSON.stringify(videos)) <= 4 * 1024 * 1024) {
       try {
         const until = Math.min(this.clock() + 5 * 60_000, candidateUrlDeadline(videos));
         if (this.clock() < until) candidates = { videos, key, until };
       } catch { /* Malformed optional candidates must not prevent opening the selected stream. */ }
+    }
+    // Indices belong to one extraction. A refreshed list can reorder or withdraw the selected server.
+    if (selectedLabel !== undefined && videos[Number(requestedStream)]?.quality !== selectedLabel) {
+      const matches = videos.flatMap((video, i) => video.quality === selectedLabel ? [i] : []);
+      requestedStream = matches.length === 1 ? String(matches[0]) : undefined;
     }
     return this.open(profile, episodeId, mapping, videos, startOverride, requestedStream, owner, candidates, replacing);
   }
@@ -191,7 +201,7 @@ export class RemotePlayback {
     else throw new ApiFailure(429, 'too-many-playback-sessions');
   }
 
-  private open(profile: string, episodeId: string, mapping: NonNullable<ReturnType<Sources['remoteEpisode']>>,
+  private open(profile: string, episodeId: string, mapping: RemoteEpisode,
     videos: ExtractedVideos, startOverride?: number, requestedStream?: string, owner?: SwitchContext,
     candidates?: CandidateList, replacing?: string): PlaybackSession {
     try {
@@ -257,9 +267,17 @@ export class RemotePlayback {
     reply.raw.once('close',close);
     let upstream: Awaited<ReturnType<typeof publicStream>>;
     try { upstream = new URL(asset.url).origin === APK_RELAY ? await this.sources.apk.stream(asset.url,s.apkLease,req.headers.range,signal) : await this.transport(asset.url, { ...asset.headers, ...(req.headers.range ? { Range: req.headers.range } : {}) },signal,s.proxy,s.pool ??= new StreamPool()); }
-    catch { if (!signal.aborted) s.candidates = undefined; reply.raw.off('close',close); throw new ApiFailure(502,'stream-unavailable'); }
+    catch {
+      if (!signal.aborted) s.candidates = undefined;
+      reply.raw.off('close',close);
+      throw new ApiFailure(502,'stream-unavailable');
+    }
     const { response, url } = upstream, status = response.statusCode || 502;
-    if (![200,206].includes(status)) { if (status !== 416) s.candidates = undefined; response.destroy(); reply.raw.off('close',close); return reply.code(status === 416 ? 416 : 502).send({ error: 'stream-unavailable' }); }
+    if (![200,206].includes(status)) {
+      if (status !== 416) s.candidates = undefined;
+      response.destroy(); reply.raw.off('close',close);
+      return reply.code(status === 416 ? 416 : 502).send({ error: 'stream-unavailable' });
+    }
     const type = String(response.headers['content-type'] || '');
     const playlist = asset.role === 'image-list' || asset.role === 'iframe-list' || /mpegurl/i.test(type) || /\.m3u8(?:\?|$)/i.test(url);
     reply.header('Cache-Control','private, no-store').header('X-Content-Type-Options','nosniff');
