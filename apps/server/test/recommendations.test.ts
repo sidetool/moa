@@ -301,3 +301,65 @@ test('a stalled title stops polling and a failed title observes the retry interv
   assert.equal(attempts, 2);
   reject(new Error('outage'));
 });
+
+test('four later votes totaling 1.894 outrank the first 108 distinct neighbors', async t => {
+  const { service, title, detail } = await fixture(t);
+  for (let index = 0; index < 10; index++) {
+    const id = index + 1;
+    title(`seed-${id}`, id, 'viewer', 400, new Date(clock - (index + 1) * 60_000).toISOString());
+    detail(id, index < 6
+      ? Array.from({length:18}, (_, rank) => candidate(100 + index * 18 + rank))
+      : [candidate(999)]);
+  }
+  const items = service.get('viewer').items;
+  assert.equal(items.length, 40);
+  assert.equal(items[0].id, 999);
+  assert.match(items[0].reason, /seed-7.*추가 근거 3편/);
+  assert.equal(items[1].id, 100);
+});
+
+test('the recommendation reason follows the largest individual vote', async t => {
+  const { service, title, detail } = await fixture(t);
+  title('first', 1);
+  title('strongest', 2, 'viewer', 400, '2026-10-09');
+  detail(1, [candidate(10),candidate(11),candidate(12),candidate(20)]);
+  detail(2, [candidate(20),candidate(20)]);
+  const [top] = service.get('viewer').items;
+  assert.equal(top.id, 20);
+  assert.match(top.reason, /strongest.*추가 근거 1편/);
+});
+
+test('genre diversity uses neighbor IDs without a card and falls back to legacy cards', async t => {
+  const { db, service, title, detail } = await fixture(t);
+  title('seed', 1);
+  const items = Array.from({length:6}, (_, index) => ({...candidate(10+index), genreIds:[index === 5 ? 35 : 18]}));
+  const order = () => service.get('viewer').items.map(item => item.id);
+  detail(1, items);
+  assert.deepEqual(order(), [10,11,12,13,15,14]);
+  for (const item of items) {
+    detail(item.id);
+    db.run('UPDATE tmdb_titles SET card=? WHERE tmdb_id=?', JSON.stringify({genreIds:[35]}), item.id);
+  }
+  assert.deepEqual(order(), [10,11,12,13,15,14], 'candidate IDs take precedence over a disagreeing card');
+  detail(1, items.map(item => candidate(item.id)));
+  for (const item of items)
+    db.run('UPDATE tmdb_titles SET card=? WHERE tmdb_id=?', JSON.stringify({genres:[item.id === 15 ? 'Comedy' : 'Drama']}), item.id);
+  assert.deepEqual(order(), [10,11,12,13,15,14]);
+});
+
+test('excluded and kids-blocked candidates do not consume top-100 places', async t => {
+  const { service, title, detail } = await fixture(t);
+  for (let index = 0; index < 10; index++) {
+    const id = index + 1;
+    title(`seed-${id}`, id, 'kids', 400, new Date(clock - (index + 1) * 60_000).toISOString());
+    const items = Array.from({length:18}, (_, rank) => candidate(100 + index * 18 + rank));
+    detail(id, items);
+    for (const item of items) {
+      if (item.id < 160) service.dismiss('kids', `movie:${item.id}`);
+      detail(item.id, [], item.id < 220 ? '19' : 'ALL');
+    }
+  }
+  const items = service.get('kids').items;
+  assert.equal(items.length, 40);
+  assert.ok(items.every(item => item.id >= 220));
+});

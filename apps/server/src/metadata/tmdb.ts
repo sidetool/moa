@@ -33,6 +33,15 @@ interface CardInfo {
   adult?: boolean; genreIds?: number[]; rating?: number; certification?: string; overview?: string; animation: boolean; originCountries?: string[]; runtime?: number;
   seasons?: Record<string, { poster?: string; year?: number; episodes?: number }>;
 }
+export function cachedTitleCards(db: Store, items: { kind: string; id: number }[]) {
+  const cards = new Map<string, CardInfo>();
+  if (!items.length) return cards;
+  const rows = db.all(`SELECT kind,tmdb_id,card FROM tmdb_titles WHERE (kind,tmdb_id) IN
+    (SELECT json_extract(value,'$[0]'),json_extract(value,'$[1]') FROM json_each(?))`,
+    JSON.stringify(items.map(item => [item.kind, item.id])));
+  for (const row of rows) cards.set(`${row.kind}:${row.tmdb_id}`, JSON.parse(row.card));
+  return cards;
+}
 interface DetailInfo { tagline?: string; people: Person[]; trailer?: string; trailers?: string[]; trailerCheckedAt?: number; similar: MetadataCandidate[] }
 interface EpisodeInfo { number: number; name?: string; overview?: string; still?: string; airDate?: string; runtime?: number }
 interface Target { text: string; season?: number }
