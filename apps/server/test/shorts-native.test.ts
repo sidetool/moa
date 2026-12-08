@@ -443,3 +443,28 @@ test('skip the fallback video only for definite shared failures',async t=>{
     assert.deepEqual(calls,shared?['first']:['first','second']);
   }
 });
+
+test('warm and relay use the same original audio hints on a freshly fetched master', async t => {
+  const master = 'https://example.googlevideo.com/root.m3u8';
+  const media = (name:string, def:string) => `#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",NAME="${name}",DEFAULT=${def},URI="${name}.m3u8"`;
+  const doc = ['#EXTM3U',media('first','YES'),media('second','NO'),
+    '#EXT-X-STREAM-INF:RESOLUTION=640x360,CODECS="avc1.42,mp4a.40.2",AUDIO="a"','video.m3u8'].join('\n');
+  const raw = data([{...format,protocol:'m3u8_native',acodec:'none',manifest_url:master},
+    {vcodec:'none',protocol:'m3u8_native',language_preference:10,manifest_url:master,url:new URL('second.m3u8',master).href}]);
+  const calls:string[] = [];
+  const native = new NativeShorts(async()=>selectNativeTrailer(raw,id),async url=>{
+    const path=new URL(url).pathname;
+    calls.push(path);
+    const bytes=path==='/root.m3u8' ? doc : path.endsWith('.m3u8') ? '#EXTM3U\n#EXTINF:6,\npart.ts\n' : 'fragment';
+    return {url,response:Object.assign(Readable.from([Buffer.from(bytes)]),{statusCode:200,
+      headers:{'content-type':path.endsWith('.m3u8')?'application/vnd.apple.mpegurl':'video/mp2t'}})} as any;
+  });
+  t.after(()=>native.close());
+  const signal=new AbortController().signal;
+  const lease=await native.prepare('p',[id],signal);
+  assert.deepEqual(await native.warm(lease.sessionId,'p',signal),{ready:true});
+  assert.ok(calls.includes('/second.m3u8'));assert.ok(!calls.includes('/first.m3u8'));
+  const out=reply();
+  await native.stream({headers:{}} as any,out.reply,lease.sessionId,lease.url.split('/').at(-1)!);
+  assert.match(out.sent(),/NAME="second"/);assert.doesNotMatch(out.sent(),/NAME="first"|googlevideo/);
+});
