@@ -81,7 +81,8 @@ export async function trailerListing(binary: string, title: string, proxy: strin
 export async function trailerDetails(binary: string, id: string, proxy: string, signal: AbortSignal): Promise<unknown> {
   if (!/^[A-Za-z0-9_-]{11}$/.test(id)) throw new ApiFailure(400, 'invalid-trailer');
   const fields = listingFields + ',description,upload_date,release_year,live_status,age_limit,availability,has_drm,_has_drm,vcodec';
-  return JSON.parse(await cliOutput(binary, [...argumentsFor(proxy, fields), '--', `https://www.youtube.com/watch?v=${id}`], signal));
+  // Inspect one real video format regardless of whether ffmpeg is installed.
+  return JSON.parse(await cliOutput(binary, [...argumentsFor(proxy, fields), '--format', 'best/bestvideo', '--', `https://www.youtube.com/watch?v=${id}`], signal));
 }
 
 // Transport/startup failures may use the CLI. A normal upstream rejection must not repeat extraction.

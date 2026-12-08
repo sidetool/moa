@@ -1,9 +1,10 @@
 import type { TrailerSearchTitle } from '../metadata/tmdb-trailers.js';
+import { ApiFailure } from '../util.js';
 import { trailerDetails, trailerListing } from './extractor.js';
 
 const compact = (s: string) => s.normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
-const commentary = /리뷰|해석|결말|리액션|요약|총정리|분석|몰아보기|패러디|팬메이드|팬더빙|팬무비|가상예고|컨셉|콘셉트|비공식|review|reaction|explained|ending|recap|summary|parody|fanmade|concept|unofficial/i;
-const marker = /^(?:(?:공식|메인|파이널|첫번째|첫|최종|[1-9]차|한국어|한글|더빙|자막|스페셜|티저))*(?:예고편|트레일러|티저)/;
+const commentary = /리뷰|해석|결말|리액션|요약|총정리|분석|몰아보기|패러디|팬메이드|팬더빙|팬무비|가상예고|컨셉|콘셉트|비공식|review|reaction|explained|ending|recap|summary|parody|fanmade|fantrailer|fanedit|analysis|breakdown|spoiler|concept|unofficial/i;
+const marker = /^(?:공식|메인|파이널|첫번째|첫|최종|[1-9]차|한국어|한글|더빙|자막|스페셜|티저)*(?:예고편|트레일러|티저)/;
 
 function issuerKey(s: string) {
   return compact(s.replace(/\s+(?:pictures|studios?|productions?|entertainment|films?)$/iu, ''));
@@ -62,7 +63,11 @@ export function verifiedTrailer(target: TrailerSearchTitle, id: string, raw: unk
 export async function searchKoreanTrailer(binary: string, target: TrailerSearchTitle, proxy: string, signal: AbortSignal) {
   const rows = await trailerListing(binary, target.title, proxy, signal);
   for (const id of shortlist(target, rows)) {
-    const details = await trailerDetails(binary, id, proxy, signal);
-    if (verifiedTrailer(target, id, details)) return id;
+    try {
+      const details = await trailerDetails(binary, id, proxy, signal);
+      if (verifiedTrailer(target, id, details)) return id;
+    } catch (error) {
+      if (!(error instanceof ApiFailure && error.statusCode === 422)) throw error;
+    }
   }
 }
