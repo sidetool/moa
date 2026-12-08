@@ -43,6 +43,7 @@ import { registerSettingsRoutes } from './profiles/settings.js';
 import { NativeShorts, ytDlpExtractor } from './shorts/native.js';
 import { registerShortsRoutes } from './shorts/routes.js';
 import { Shorts } from './shorts/service.js';
+import { searchKoreanTrailer } from './shorts/korean-trailer.js';
 import { registerSourceRoutes } from './sources/routes.js';
 import { Sources } from './sources/service.js';
 import { SubtitleLibrary } from './subtitles/library.js';
@@ -169,7 +170,9 @@ export async function buildApp(overrides: Partial<Config> = {}, logger = true, s
   });
   const watchlistRefresh = registerProfileRoutes(app, { db, cfg, pins, online, translations, remotePlayback, playback, recommendations, catalog, groups, sources });
   const discovery = new PluginDiscovery(db, tmdb);
-  const shorts = new Shorts(db, tmdb, recommendations, youtube);
+  const binary = cfg.shortsExtractor;
+  const shorts = new Shorts(db, tmdb, recommendations, youtube, Date.now, binary
+    ? (target, signal) => searchKoreanTrailer(binary, target, sources.proxy() ?? '', signal) : undefined);
   registerShortsRoutes(app, { db, shorts, nativeShorts, sources, pins, translations });
   registerWebsitePlugins(app, db, discovery,
     new PluginPeople(db, tmdb, Date.now, { catalog, groups }),
