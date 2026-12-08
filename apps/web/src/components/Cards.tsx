@@ -66,10 +66,14 @@ function ResumeArtwork({ path, profile, card, anchor, eager }: { path: string; p
         setImage(objectUrl);
       } catch { if (!controller.signal.aborted) setImage(null); }
     };
-    // Scene reads need the profile header. Match native image laziness on clipped cards in long rows.
-    const observer = typeof IntersectionObserver === "function" && anchor.current ? new IntersectionObserver(entries => {
+    // Scene reads need the profile header, so they cannot use native image laziness. A row clips its
+    // off-screen cards, so observe against the row track and start about two cards ahead of a swipe.
+    const node = anchor.current;
+    const track = node?.closest<HTMLElement>(".row-track");
+    const ahead = node ? Math.round(node.offsetWidth * 2) : 0;
+    const observer = typeof IntersectionObserver === "function" && node ? new IntersectionObserver(entries => {
       if (entries.some(entry => entry.isIntersecting)) { observer?.disconnect(); void load(); }
-    }) : undefined;
+    }, track ? { root: track, rootMargin: `0px ${ahead}px` } : undefined) : undefined;
     if (observer && anchor.current) observer.observe(anchor.current);
     else void load();
     return () => {
