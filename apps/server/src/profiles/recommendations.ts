@@ -1,4 +1,4 @@
-import type { MetadataCandidate, RecommendationItem, RecommendationsResponse } from '@moa/shared';
+import type { MetadataCandidate, MetadataKind, RecommendationItem, RecommendationsResponse } from '@moa/shared';
 import type { Catalog } from '../catalog/service.js';
 import { Store } from '../db.js';
 import { KidsPolicy } from './kids.js';
@@ -6,20 +6,22 @@ import { ApiFailure } from '../util.js';
 import { WatchlistReader } from './watchlist.js';
 import { HistoryReader } from './history.js';
 import { AniListRecommendations } from './anilist-recommendations.js';
-import type { Tmdb } from '../metadata/tmdb.js';
+import { titleFreshMs, type Tmdb } from '../metadata/tmdb.js';
 
+const REFRESH_WAIT_MS = 30_000;
+const REFRESH_RETRY_MS = 3600_000;
 const keyOf = (kind: string, id: number) => `${kind}:${id}`;
 const valid = (item: MetadataCandidate) => item && ['tv', 'movie'].includes(item.kind) && Number.isSafeInteger(item.id) && item.id > 0 && typeof item.title === 'string' && item.title.trim().length > 0;
 export class Recommendations {
-  private warming = new Set<string>();
+  private warming = new Map<string, number>();
   private attempted = new Map<string, number>();
   private kids: KidsPolicy;
   private history: HistoryReader;
   private watchlist: WatchlistReader;
-  private anime?:Pick<AniListRecommendations,'lookup'|'busy'|'close'>;
+  private anime?:Pick<AniListRecommendations,'lookup'|'refreshing'|'close'>;
   close(){this.anime?.close();}
   private db: Store;
-  constructor(private catalog: Catalog, private tmdb: Pick<Tmdb, 'enabled' | 'ensureDetail'> & Partial<Pick<Tmdb,'search'>>, private clock = Date.now, anime?:Pick<AniListRecommendations,'lookup'|'busy'|'close'>) {
+  constructor(private catalog: Catalog, private tmdb: Pick<Tmdb, 'enabled' | 'warmRecommendationTitle'> & Partial<Pick<Tmdb,'search'>>, private clock = Date.now, anime?:Pick<AniListRecommendations,'lookup'|'refreshing'|'close'>) {
     const db = this.db = catalog.db;
     this.anime=anime??(tmdb.search?new AniListRecommendations(q=>tmdb.search!(q)):undefined);
     this.kids = new KidsPolicy(db); this.history=new HistoryReader(db); this.watchlist=new WatchlistReader(db);
@@ -44,7 +46,7 @@ export class Recommendations {
     };
     const history = unique(this.history.recent(profile,new Date(this.clock()-90*86400_000).toISOString()));
     const saved = unique(this.watchlist.recent(profile));
-    const evidence = new Map<string, { id: string; title: string; kind: string; tmdb_id: number; weight: number; reason: string }>();
+    const evidence = new Map<string, { id: string; title: string; kind: MetadataKind; tmdb_id: number; weight: number; reason: string }>();
     for(const [index,row] of history.entries()) {
       evidence.set(keyOf(row.kind,row.tmdb_id), {id:row.id,title:row.title,kind:row.kind,tmdb_id:row.tmdb_id, weight:(row.completed?1.25:1)/(1+index*0.15), reason:`${row.title} 시청 기록을 바탕으로 추천`});
     }
@@ -59,6 +61,8 @@ export class Recommendations {
     if (!selected.length) return { items: [], status: 'insufficient-history' };
     // A small background warmup never blocks the Home response. No independent recommendation cache:
     // changes to history, watchlist, links, dismissals and kids policy apply on the next request.
+    const now = this.clock(), freshSince = now - titleFreshMs(this.db);
+    let refreshing = false;
     for (const s of selected) {
       const cached = this.db.get('SELECT card,fetched_at FROM tmdb_titles WHERE kind=? AND tmdb_id=?',s.kind,s.tmdb_id);
       const title = cached && JSON.parse(cached.card).title;
@@ -66,11 +70,25 @@ export class Recommendations {
         s.reason = s.reason.replace(s.title, () => title);
         s.title = title;
       }
-      if (cached && cached.fetched_at > this.clock()-7*86400_000) continue;
-      if (this.warming.size >= 2 || this.warming.has(s.id) || (this.attempted.get(s.id) ?? 0) > this.clock()-3600_000) continue;
-      this.attempted.set(s.id,this.clock()); this.warming.add(s.id);
-      if (this.attempted.size>1000) this.attempted.delete(this.attempted.keys().next().value!);
-      void this.tmdb.ensureDetail(s.id,6000).catch(()=>{}).finally(()=>this.warming.delete(s.id));
+      if (cached && cached.fetched_at > freshSince) continue;
+      const key = keyOf(s.kind, s.tmdb_id);
+      const deadline = this.warming.get(key);
+      if (deadline !== undefined) {
+        refreshing ||= now < deadline;
+        continue;
+      }
+      if ((this.attempted.get(key) ?? -Infinity) + REFRESH_RETRY_MS > now) continue;
+      if (this.warming.size >= 2) {
+        // This seed can take the next free slot on a subsequent poll.
+        refreshing ||= [...this.warming.values()].some(until => now < until);
+        continue;
+      }
+      this.attempted.delete(key);
+      this.attempted.set(key, now);
+      if (this.attempted.size > 1000) this.attempted.delete(this.attempted.keys().next().value!);
+      this.warming.set(key, now + REFRESH_WAIT_MS);
+      refreshing = true;
+      void this.tmdb.warmRecommendationTitle(s.kind, s.tmdb_id).catch(() => {}).finally(() => this.warming.delete(key));
     }
     const excluded = new Set(this.db.all(`SELECT DISTINCT l.kind,l.tmdb_id FROM progress p JOIN episodes e ON e.id=p.episode_id JOIN tmdb_links l ON l.media_id=e.media_id AND l.status IN ('auto','manual') WHERE p.profile_id=? AND (p.position>0 OR p.completed=1)`, profile).map(r=>keyOf(r.kind,r.tmdb_id)));
     for(const r of this.db.all(`SELECT l.kind,l.tmdb_id FROM watchlist w JOIN tmdb_links l ON l.media_id=w.media_id AND l.status IN ('auto','manual') WHERE w.profile_id=?`,profile)) excluded.add(keyOf(r.kind,r.tmdb_id));
@@ -117,7 +135,10 @@ export class Recommendations {
         const link=this.db.get('SELECT season FROM tmdb_links WHERE media_id=?',seed.id);
         if(!card?.genreIds?.includes(16)||!Number.isSafeInteger(card.year)||!card.originalTitle||link?.season>1)continue;
         if(++seeds>3)break;
-        for(const item of this.anime.lookup({kind:seed.kind as 'movie'|'tv',id:seed.tmdb_id,title:card.title,originalTitle:card.originalTitle,year:card.year})){
+        const animeSeed = {kind:seed.kind,id:seed.tmdb_id,title:card.title,originalTitle:card.originalTitle,year:card.year};
+        const neighbors = this.anime.lookup(animeSeed);
+        refreshing ||= this.anime.refreshing(animeSeed);
+        for(const item of neighbors){
           const key=keyOf(item.kind,item.id);if(!valid(item)||present.has(key))continue;
           present.add(key);chosen.push([key,{item,score:0,reason:`${seed.title} 기반 애니 추천 · AniList`}]);
           if(++added>=12-animationCount||chosen.length>=40)break;
@@ -130,6 +151,6 @@ export class Recommendations {
       const id = editions.get(key);
       return {...r.item,key,reason:r.reason,href:id?`/title/${encodeURIComponent(id)}`:`/search?q=${encodeURIComponent(r.item.title)}`};
     });
-    return {items,status:'ready',...(this.warming.size||this.anime?.busy?{refreshAfterMs:3000}:{})};
+    return {items,status:'ready',...(refreshing?{refreshAfterMs:3000}:{})};
   }
 }

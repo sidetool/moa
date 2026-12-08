@@ -1,3 +1,4 @@
+import { Tmdb } from '../src/metadata/tmdb.js';
 import { Shorts } from '../src/shorts/service.js';
 import { Catalog } from '../src/catalog/service.js';
 import test, { type TestContext } from 'node:test';
@@ -18,7 +19,7 @@ async function fixture(t: TestContext) {
   t.after(async () => { db.close(); await rm(dir, { recursive: true, force: true }); });
   for (const id of ['viewer', 'other', 'kids']) db.run('INSERT INTO profiles(id,name,color,kids,created_at) VALUES(?,?,?,?,?)', id, id, '#fff', Number(id === 'kids'), '2026');
   const catalog = new Catalog(db);
-  const tmdb = { enabled: true, ensureDetail: async (_id: string) => {} };
+  const tmdb = { enabled: true, warmRecommendationTitle: async (_kind: string, _id: number) => {} };
   const service = new Recommendations(catalog, tmdb, () => clock);
   const detail = (id: number, similar: unknown[] = [], certification = 'ALL') => db.run('INSERT OR REPLACE INTO tmdb_titles VALUES(?,?,?,?,?)', 'movie', id, JSON.stringify({ certification }), JSON.stringify({ similar }), clock);
   const title = (id: string, externalId: number, profile = 'viewer', position = 400, updated = '2026-10-10T00:00:00.000Z') => {
@@ -70,7 +71,7 @@ test('recommendation reasons and candidates reuse Korean TMDB titles without cha
     db.run('UPDATE tmdb_titles SET card=? WHERE tmdb_id=?', JSON.stringify({ title }), id);
   db.run('INSERT INTO watchlist VALUES(?,?,?)', 'viewer', 'English saved title', '2026-10-10');
   const progress = db.all('SELECT * FROM progress'), media = db.all('SELECT * FROM media');
-  let calls = 0; tmdb.ensureDetail = async () => { calls++; };
+  let calls = 0; tmdb.warmRecommendationTitle = async () => { calls++; };
   const items = service.get('viewer').items;
   assert.equal(items[0].title, '한국어 추천 작품');
   assert.equal(items[0].href, `/search?q=${encodeURIComponent('한국어 추천 작품')}`);
@@ -89,7 +90,7 @@ test('existing metadata warmup supplies Korean titles when a watched work has no
   const { db, service, tmdb, title, detail } = await fixture(t);
   title('Uncached original', 1);
   let calls = 0;
-  tmdb.ensureDetail = async () => {
+  tmdb.warmRecommendationTitle = async () => {
     calls++;
     await new Promise<void>(resolve => setImmediate(resolve));
     detail(1, [candidate(10, '한국어 추천')]);
@@ -118,7 +119,7 @@ test('disabled/unconfigured states and background TMDB failures do not block cac
   db.run('DELETE FROM settings'); tmdb.enabled = false;
   assert.equal(service.get('viewer').status, 'unconfigured'); tmdb.enabled = true;
   db.run('UPDATE tmdb_titles SET fetched_at=0');
-  let calls = 0; tmdb.ensureDetail = async () => { calls++; throw Error('synthetic outage'); };
+  let calls = 0; tmdb.warmRecommendationTitle = async () => { calls++; throw Error('synthetic outage'); };
   assert.deepEqual(keys(service), ['movie:10']); assert.equal(calls, 1);
   await new Promise<void>(resolve => setImmediate(resolve));
   assert.deepEqual(keys(service), ['movie:10']); assert.equal(calls, 1, 'failed warmup is bounded');
@@ -175,20 +176,20 @@ test('recommendations return up to forty distinct items without increasing the s
 
 test('uncached lower-ranked seeds are warmed without bypassing the two-request concurrency bound',async t=>{
   const {service,tmdb,title,detail}=await fixture(t);
-  const calls:string[]=[];const releases:Array<()=>void>=[];
+  const calls:number[]=[];const releases:Array<()=>void>=[];
   for(let s=1;s<=8;s++){title(`seed-${s}`,s,'viewer',400,`2026-10-${String(11-s).padStart(2,'0')}T00:00:00.000Z`);if(s<=5)detail(s,[]);}
-  tmdb.ensureDetail=async id=>{calls.push(id);await new Promise<void>(resolve=>releases.push(resolve));};
-  service.get('viewer');assert.deepEqual(calls,['seed-6','seed-7']);
+  tmdb.warmRecommendationTitle=async (_kind,id)=>{calls.push(id);await new Promise<void>(resolve=>releases.push(resolve));};
+  service.get('viewer');assert.deepEqual(calls,[6,7]);
   service.get('viewer');assert.equal(calls.length,2);
   releases.splice(0).forEach(resolve=>resolve());await new Promise<void>(resolve=>setImmediate(resolve));
-  service.get('viewer');assert.deepEqual(calls,['seed-6','seed-7','seed-8']);
+  service.get('viewer');assert.deepEqual(calls,[6,7,8]);
   releases.splice(0).forEach(resolve=>resolve());await new Promise<void>(resolve=>setImmediate(resolve));
 });
 
 test('AniList is opt-in supplementation, preserves TMDB order/IDs and obeys per-profile exclusions',async t=>{
   const {catalog,db,tmdb,title,detail}=await fixture(t);title('seed',1);detail(1,[candidate(10)]);
   db.run('UPDATE tmdb_titles SET card=? WHERE tmdb_id=1',JSON.stringify({genreIds:[16],title:'한국어 애니 제목',originalTitle:'Synthetic Anime',year:2024,certification:'ALL'}));
-  let calls=0;const supplemental={busy:false,close(){},lookup(){calls++;return [candidate(10),{...candidate(20),genreIds:[16]},candidate(30)];}};
+  let calls=0;const supplemental={refreshing:()=>false,close(){},lookup(){calls++;return [candidate(10),{...candidate(20),genreIds:[16]},candidate(30)];}};
   const service=new Recommendations(catalog,tmdb,()=>clock,supplemental);
   assert.deepEqual(keys(service),['movie:10']);assert.equal(calls,0);
   db.run('INSERT INTO settings VALUES(?,?)','viewer',JSON.stringify({anilistRecommendationsEnabled:true}));
@@ -205,7 +206,7 @@ test('AniList is opt-in supplementation, preserves TMDB order/IDs and obeys per-
 test('AniList is not consulted for season-specific and unidentified evidence',async t=>{
   const {catalog,db,tmdb,title,detail}=await fixture(t);title('seed',1);detail(1,[candidate(10)]);
   db.run('INSERT INTO settings VALUES(?,?)','viewer',JSON.stringify({anilistRecommendationsEnabled:true}));
-  let calls=0;const service=new Recommendations(catalog,tmdb,()=>clock,{busy:false,close(){},lookup(){calls++;return[];}});
+  let calls=0;const service=new Recommendations(catalog,tmdb,()=>clock,{refreshing:()=>false,close(){},lookup(){calls++;return[];}});
   service.get('viewer');assert.equal(calls,0);
   db.run('UPDATE tmdb_titles SET card=? WHERE tmdb_id=1',JSON.stringify({genreIds:[16],title:'Localized',originalTitle:'Synthetic Anime',year:2024}));
   db.run("UPDATE tmdb_links SET season=2 WHERE media_id='seed'");service.get('viewer');assert.equal(calls,0);
@@ -243,4 +244,60 @@ test('home and shorts choose a detail-visible edition with available episodes be
   catalog.removingSources = new Set(['a']);
   assert.throws(() => catalog.assertDetailAvailable('edition-0'), {statusCode:409});
   assert.deepEqual(await targets(), ['/search?q=Candidate%2010','/search?q=Candidate%2010']);
+});
+
+for (const stale of [false,true]) test(`recommendation polls through the title cache write (${stale ? 'expired' : 'missing'})`, async t => {
+  t.mock.timers.enable({apis:['Date'], now:clock});
+  const { catalog, db, title, detail } = await fixture(t);
+  title('seed', 1);
+  title('independent', 2, 'other');
+  detail(2);
+  if (stale) {
+    detail(1, [candidate(9)]);
+    db.run('UPDATE tmdb_titles SET fetched_at=? WHERE tmdb_id=1', clock - 86400_000);
+  }
+  db.run("INSERT INTO admin_settings VALUES('catalogRefreshMinutes','1')");
+  let release!: (response: Response) => void;
+  const paths: string[] = [];
+  const tmdb = new Tmdb(db, () => {}, {token:'fixture', fetch:async url => {
+    paths.push(new URL(String(url)).pathname);
+    return new Promise<Response>(resolve => { release = resolve; });
+  }});
+  t.after(() => tmdb.close());
+  const service = new Recommendations(catalog, tmdb);
+  const first = service.get('viewer');
+  assert.equal(first.refreshAfterMs, 3000);
+  assert.deepEqual(first.items.map(item => item.id), stale ? [9] : []);
+  t.mock.timers.tick(3000);
+  assert.equal(service.get('viewer').refreshAfterMs, 3000);
+  assert.equal(service.get('other').refreshAfterMs, undefined);
+  assert.deepEqual(paths, ['/3/movie/1']);
+  release(Response.json({title:'Fresh title', recommendations:{results:[{id:10,title:'Fresh neighbor',poster_path:'/poster'}]}}));
+  await new Promise<void>(resolve => setImmediate(resolve));
+  const fresh = service.get('viewer');
+  assert.deepEqual(fresh.items.map(item => item.id), [10]);
+  assert.equal(fresh.refreshAfterMs, undefined);
+  assert.deepEqual(paths, ['/3/movie/1']);
+});
+
+test('a stalled title stops polling and a failed title observes the retry interval', async t => {
+  const { catalog, tmdb, title } = await fixture(t);
+  title('seed', 1);
+  let now = clock, attempts = 0, reject!: (error: Error) => void;
+  tmdb.warmRecommendationTitle = async () => {
+    attempts++;
+    await new Promise<void>((_, fail) => { reject = fail; });
+  };
+  const service = new Recommendations(catalog, tmdb, () => now);
+  assert.equal(service.get('viewer').refreshAfterMs, 3000);
+  now += 30_000;
+  assert.equal(service.get('viewer').refreshAfterMs, undefined);
+  reject(new Error('outage'));
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.equal(service.get('viewer').refreshAfterMs, undefined);
+  assert.equal(attempts, 1);
+  now = clock + 3600_000;
+  assert.equal(service.get('viewer').refreshAfterMs, 3000);
+  assert.equal(attempts, 2);
+  reject(new Error('outage'));
 });

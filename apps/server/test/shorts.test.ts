@@ -16,7 +16,7 @@ async function fixture(t:TestContext){
   let now=Date.parse('2026-10-11T12:00:00Z'),calls=0;
   for(const id of ['viewer','other','kid'])db.run('INSERT INTO profiles(id,name,color,kids,created_at) VALUES(?,?,?,?,?)',id,id,'blue',Number(id==='kid'),'2026');
   const catalog = new Catalog(db);
-  new Recommendations(catalog,{enabled:true,ensureDetail:async()=>{}}); // Owns feedback schema.
+  new Recommendations(catalog,{enabled:true,warmRecommendationTitle:async()=>{}}); // Owns feedback schema.
   const configure=(profile:string,value:Record<string,unknown>)=>db.run('INSERT OR REPLACE INTO settings VALUES(?,?)',profile,JSON.stringify(value));
   const tmdb={shortPopular:async(category:'movie'|'series'|'anime')=>Array.from({length:20},(_,n)=>({key:`movie:${n+1}`,kind:'movie' as const,tmdbId:n+1,title:`Title ${n+1}`,category,href:'/search',reason:'popular' as const})),enabled:true,configurationRevision:0,shortTrailers:async()=>{calls++;return {adult:false,trailers:['AAAAAAAAAAA']};}};
   const recommendations={get:()=>({status:'ready' as const,items:[1,2,3].map(id=>({genreIds:[18],id,kind:'movie' as const,key:`movie:${id}`,title:`Title ${id}`,reason:'personal',href:'/ignored'}))})};

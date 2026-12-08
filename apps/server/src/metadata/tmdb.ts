@@ -15,6 +15,7 @@ const API = 'https://api.themoviedb.org/3';
 const IMG = 'https://image.tmdb.org/t/p/';
 const DAY = 86_400_000;
 const TITLE_TTL = 7 * DAY, MISS_TTL = 3 * DAY;
+export const titleFreshMs = (db: Store) => catalogFreshMs(db, TITLE_TTL);
 const ACCEPT = 80;
 export const MATCH_VERSION = 2;
 
@@ -366,7 +367,7 @@ export class Tmdb {
     const retry = row && (row.status === 'none' || row.status === 'auto' && row.score < 100) && foreignSource(this.db, id).foreign && (this.db.get('SELECT version FROM tmdb_match_versions WHERE media_id=?', id)?.version || 0) < MATCH_VERSION;
     if (!force && !retry && row?.status === 'none' && row.checked_at > Date.now() - Math.min(MISS_TTL,catalogFreshMs(this.db,MISS_TTL))) return Promise.resolve();
     if (!retry && accepted && row.fetched_at != null) {
-      if (row.fetched_at <= Date.now()-catalogFreshMs(this.db,TITLE_TTL)) void this.title(row.kind,row.tmdb_id).catch(() => {});
+      if (row.fetched_at <= Date.now()-titleFreshMs(this.db)) void this.title(row.kind,row.tmdb_id).catch(() => {});
       return Promise.resolve();
     }
     const context = {...this.currentWork()};
@@ -452,6 +453,11 @@ export class Tmdb {
     })().finally(() => { if (this.trailerRequests.get(key) === work) this.trailerRequests.delete(key); });
     this.trailerRequests.set(key,work); return work;
   }
+  /** Recommendation seeds already have accepted external IDs. Join only the title write. */
+  async warmRecommendationTitle(kind: MetadataKind, id: number) {
+    if (!this.enabled || (this.retryAfter.get(`title:${kind}:${id}`) ?? 0) > Date.now()) return;
+    await this.context.run({priority:'background', revision:this.configurationRevision}, () => this.title(kind, id, true));
+  }
   private title(kind: MetadataKind, tmdbId: number, force = false): Promise<CardInfo | null> {
     const key = `title:${kind}:${tmdbId}`, revision = this.currentWork().revision;
     const cached = this.db.get('SELECT card,fetched_at FROM tmdb_titles WHERE kind=? AND tmdb_id=?',kind,tmdbId);
@@ -472,7 +478,7 @@ export class Tmdb {
       this.titleRequests.set(key,{work,context}); return work;
     };
     if(cached && !force) {
-      if(cached.fetched_at <= Date.now()-catalogFreshMs(this.db,TITLE_TTL) && (this.retryAfter.get(key)||0)<=Date.now()) void refresh(true).catch(()=>{});
+      if(cached.fetched_at <= Date.now()-titleFreshMs(this.db) && (this.retryAfter.get(key)||0)<=Date.now()) void refresh(true).catch(()=>{});
       return Promise.resolve(JSON.parse(cached.card));
     }
     return refresh(false);
@@ -535,7 +541,7 @@ export class Tmdb {
   private season(tvId: number, number: number, force = false): Promise<void> {
     const key = `${tvId}:${number}`, retryKey = 'season:'+key;
     const cached = this.db.get('SELECT fetched_at,payload FROM tmdb_seasons WHERE tmdb_id=? AND season=?',tvId,number);
-    const freshMs = cached?.payload === '[]' ? Math.min(60_000,catalogFreshMs(this.db,TITLE_TTL)) : catalogFreshMs(this.db,TITLE_TTL);
+    const freshMs = cached?.payload === '[]' ? Math.min(60_000,titleFreshMs(this.db)) : titleFreshMs(this.db);
     if (!force && ((this.retryAfter.get(retryKey) ?? 0) > Date.now() || cached && Date.now()-cached.fetched_at < freshMs)) return Promise.resolve();
     let running = this.seasonRequests.get(key);
     if (running) {
