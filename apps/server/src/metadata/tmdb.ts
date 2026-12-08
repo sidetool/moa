@@ -462,6 +462,9 @@ export class Tmdb {
     })().finally(() => { if (this.trailerRequests.get(key) === work) this.trailerRequests.delete(key); });
     this.trailerRequests.set(key,work); return work;
   }
+  titleRefreshing(kind: MetadataKind, id: number) {
+    return this.titleRequests.has(`title:${kind}:${id}`);
+  }
   /** Recommendation seeds already have accepted external IDs. Join only the title write. */
   async warmRecommendationTitle(kind: MetadataKind, id: number) {
     if (!this.enabled || (this.retryAfter.get(`title:${kind}:${id}`) ?? 0) > Date.now()) return;

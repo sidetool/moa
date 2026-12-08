@@ -19,7 +19,7 @@ async function fixture(t: TestContext) {
   t.after(async () => { db.close(); await rm(dir, { recursive: true, force: true }); });
   for (const id of ['viewer', 'other', 'kids']) db.run('INSERT INTO profiles(id,name,color,kids,created_at) VALUES(?,?,?,?,?)', id, id, '#fff', Number(id === 'kids'), '2026');
   const catalog = new Catalog(db);
-  const tmdb = { enabled: true, warmRecommendationTitle: async (_kind: string, _id: number) => {} };
+  const tmdb = { enabled: true, titleRefreshing: () => false, warmRecommendationTitle: async (_kind: string, _id: number) => {} };
   const service = new Recommendations(catalog, tmdb, () => clock);
   const detail = (id: number, similar: unknown[] = [], certification = 'ALL') => db.run('INSERT OR REPLACE INTO tmdb_titles VALUES(?,?,?,?,?)', 'movie', id, JSON.stringify({ certification }), JSON.stringify({ similar }), clock);
   const title = (id: string, externalId: number, profile = 'viewer', position = 400, updated = '2026-10-10T00:00:00.000Z') => {
@@ -362,4 +362,32 @@ test('excluded and kids-blocked candidates do not consume top-100 places', async
   const items = service.get('kids').items;
   assert.equal(items.length, 40);
   assert.ok(items.every(item => item.id >= 220));
+});
+
+test('a detail retry fills the shared recommendation title without waiting for its season', async t => {
+  const { catalog, db, title } = await fixture(t);
+  title('seed', 1);
+  db.run("UPDATE tmdb_links SET kind='tv' WHERE media_id='seed'");
+  let calls = 0, finishTitle!: (r: Response) => void, finishSeason!: (r: Response) => void;
+  const tmdb = new Tmdb(db, () => {}, {token:'fixture', fetch:async url => {
+    if (String(url).includes('/season/')) return new Promise<Response>(resolve => { finishSeason = resolve; });
+    if (++calls === 1) return new Response(null, {status:503});
+    return new Promise<Response>(resolve => { finishTitle = resolve; });
+  }});
+  t.after(() => tmdb.close());
+  const service = new Recommendations(catalog, tmdb, () => clock);
+  assert.equal(service.get('viewer').refreshAfterMs, 3000);
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.equal(service.get('viewer').refreshAfterMs, undefined);
+
+  const detailWork = tmdb.refreshDetail('seed');
+  assert.equal(service.get('viewer').refreshAfterMs, 3000);
+  assert.equal(calls, 2);
+  finishTitle(Response.json({name:'Fresh seed', recommendations:{results:[{id:10,name:'Neighbor',poster_path:'/poster'}]}}));
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.ok(tmdb.detailRefreshing('seed'));
+  assert.deepEqual(keys(service), ['tv:10']);
+  assert.equal(service.get('viewer').refreshAfterMs, undefined);
+  finishSeason(Response.json({episodes:[]}));
+  await detailWork;
 });

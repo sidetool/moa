@@ -20,7 +20,7 @@ export class Recommendations {
   private anime?:Pick<AniListRecommendations,'lookup'|'refreshing'|'close'>;
   close(){this.anime?.close();}
   private db: Store;
-  constructor(private catalog: Catalog, private tmdb: Pick<Tmdb, 'enabled' | 'warmRecommendationTitle'> & Partial<Pick<Tmdb,'search'>>, private clock = Date.now, anime?:Pick<AniListRecommendations,'lookup'|'refreshing'|'close'>) {
+  constructor(private catalog: Catalog, private tmdb: Pick<Tmdb, 'enabled' | 'titleRefreshing' | 'warmRecommendationTitle'> & Partial<Pick<Tmdb,'search'>>, private clock = Date.now, anime?:Pick<AniListRecommendations,'lookup'|'refreshing'|'close'>) {
     const db = this.db = catalog.db;
     this.anime=anime??(tmdb.search?new AniListRecommendations(q=>tmdb.search!(q)):undefined);
     this.history=new HistoryReader(db); this.watchlist=new WatchlistReader(db);
@@ -78,6 +78,11 @@ export class Recommendations {
       const deadline = this.warming.get(key);
       if (deadline !== undefined) {
         refreshing ||= now < deadline;
+        continue;
+      }
+      // A detail request may already be filling this title during our retry interval.
+      if (this.tmdb.titleRefreshing(s.kind, s.tmdb_id)) {
+        refreshing = true;
         continue;
       }
       if ((this.attempted.get(key) ?? -Infinity) + REFRESH_RETRY_MS > now) continue;
