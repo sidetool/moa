@@ -2,21 +2,11 @@ import { MAX_RESUME_SCENE_LENGTH, PROFILE_HEADER, type Profile, type ProgressUpd
 import { transformPluginCatalog } from '../features/plugins/plugin-hooks';
 import { clearResumeScenes } from '../player/playback/resume-scene';
 import { deviceId } from './device-id';
+import { currentProfileId, setCurrentProfileId } from "./current-profile";
 
 export const hasLoginGate = document.querySelector('meta[name="moa-auth"]')?.getAttribute("content") === "enabled";
 
-const PROFILE_KEY = "moa.profile";
-
-export function currentProfileId(): string | null {
-  try { return localStorage.getItem(PROFILE_KEY); } catch { return null; }
-}
-
-export function setCurrentProfileId(id: string | null) {
-  try {
-    if (id) localStorage.setItem(PROFILE_KEY, id);
-    else localStorage.removeItem(PROFILE_KEY);
-  } catch { /* private mode */ }
-}
+export { currentProfileId, setCurrentProfileId };
 
 export class ApiError extends Error {
   constructor(public status: number, public code: string, message?: string) {

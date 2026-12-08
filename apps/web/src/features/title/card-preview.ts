@@ -1,11 +1,39 @@
 import type { MediaCard, MediaDetail } from "@moa/shared";
+import { currentProfileId } from "../../lib/current-profile";
 
-/** History state a card link carries to the detail page; season switches add their own fields. */
-export interface TitleLinkState { card?: MediaCard; episodes?: boolean; season?: number }
+/** History state a card link carries to the detail page; season switches add their own fields.
+ *  The card itself never enters history: `cardRef` points into this tab's memory, owned by one profile. */
+export interface TitleLinkState { cardRef?: string; episodes?: boolean; season?: number }
+
+// Links build their state while rendering, so one card object keeps one reference across renders.
+const LIMIT = 1000;
+const cards = new Map<string, { profile: string; card: MediaCard }>();
+const refs = new WeakMap<MediaCard, { profile: string; ref: string }>();
+let counter = 0;
 
 /** What a card already knows, handed to the title it opens. Only the representative's own fields are
  *  passed on; an opened group member gets the artwork and words, never another title's episodes. */
-export const cardState = (card: MediaCard): TitleLinkState => ({ card });
+export function cardState(card: MediaCard): TitleLinkState {
+  const profile = currentProfileId();
+  if (!profile) return {};
+  const known = refs.get(card);
+  if (known?.profile === profile && cards.has(known.ref)) return { cardRef: known.ref };
+  const cardRef = `${Date.now().toString(36)}-${(++counter).toString(36)}`;
+  refs.set(card, { profile, ref: cardRef });
+  cards.set(cardRef, { profile, card });
+  while (cards.size > LIMIT) cards.delete(cards.keys().next().value!);
+  return { cardRef };
+}
+
+/** The card a history entry refers to, only for the profile that opened it. Going back after a profile
+ *  switch, a sign-out or a reload finds nothing and the page waits for its own read. */
+export function linkedCard(state: unknown): MediaCard | undefined {
+  const ref = (state as TitleLinkState | null)?.cardRef;
+  const entry = ref ? cards.get(ref) : undefined;
+  if (!entry) return undefined;
+  if (entry.profile !== currentProfileId()) { cards.clear(); return undefined; }
+  return entry.card;
+}
 
 /** The card's preview episodes, when they include the play target and (with `id`) belong to that title.
  *  The preview follows the edition the card opens, which may be a group member rather than `card.id`. */

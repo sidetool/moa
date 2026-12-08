@@ -18,7 +18,7 @@ import { MetadataCredit, PeopleRow, SimilarRow } from "../features/title/TitleEx
 import { TrailerDialog } from "../features/title/TrailerDialog";
 import { trailerKeys } from "../lib/youtube";
 import { Button, ButtonLink, EmptyState, ProgressBar, Skeleton, Spinner } from "../components/ui";
-import { cardEpisodes, previewDetail, type TitleLinkState } from "../features/title/card-preview";
+import { cardEpisodes, linkedCard, previewDetail, type TitleLinkState } from "../features/title/card-preview";
 import { ApiError, currentProfileId } from "../lib/api";
 import { foreignCode, foreignLang, langLabel, seasonInfo, type SeasonInfo } from "../features/catalog/card-meta";
 import { useFranchise, type FranchiseSeason } from "../features/catalog/franchise";
@@ -252,7 +252,7 @@ export function TitlePage() {
   const savedEdition = new URLSearchParams(location.search).get("savedEdition");
   // The card that opened this page draws it until the full read arrives; its words, art and the few
   // episodes it carried are shown, and everything that needs the whole title waits.
-  const linkCard = (location.state as TitleLinkState | null)?.card;
+  const linkCard = linkedCard(location.state);
   const preview = media.data ? undefined : previewDetail(linkCard, id);
   const savedGroup = useGroupWatchlist(id, savedEdition);
   const confirmed = savedGroup.data?.grouped ? savedGroup.data.inWatchlist : Boolean(media.data?.inWatchlist);
@@ -388,7 +388,7 @@ export function PlayRedirect() {
   const navigate = useNavigate();
   // A card that already knows its play target goes straight to the player; the detail read is only
   // needed when it doesn't.
-  const known = cardEpisodes((useLocation().state as TitleLinkState | null)?.card)?.playTarget;
+  const known = cardEpisodes(linkedCard(useLocation().state))?.playTarget;
   const media = useMedia(known ? "" : id);
   useEffect(() => {
     if (known) navigate(watchPath(known.episodeId), { replace: true });
