@@ -108,6 +108,6 @@ export function installDetailIntent(client: QueryClient, router: ReturnType<type
   window.addEventListener('pagehide', cancel, options);
   window.addEventListener('offline', cancel, options);
   window.addEventListener('storage', e => { if (e.key === 'moa.profile' || !e.key) cancel(); }, options);
-  connection?.addEventListener('change', cancel, options);
+  connection?.addEventListener?.('change', cancel, options);
   return () => { listeners.abort(); unsubscribe(); reset(); releaseDetail(true); };
 }

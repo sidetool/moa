@@ -42,7 +42,7 @@ export const useMedia = (id: string) => {
   const profile = currentProfileId();
   const query = useQuery({ ...catalogReadOptions, retry: false, queryKey: mediaKey(id, profile),
     queryFn: ({ signal }) => readMedia(id, profile, signal), enabled: !!id,
-    refetchOnMount: q => detailMountPolicy(id, profile, q.state.data, q.state.isInvalidated) });
+    refetchOnMount: q => detailMountPolicy(id, profile, q.state.data) });
   const denied = query.error instanceof ApiError && ([401,403,404].includes(query.error.status) || query.error.code === 'source-removing');
   return denied ? { ...query, data: undefined } : query;
 };

@@ -1,4 +1,4 @@
-import type { Query, QueryClient } from '@tanstack/react-query';
+import { QueryObserver, type Query, type QueryClient } from '@tanstack/react-query';
 import type { MediaDetail } from '@moa/shared';
 import { api, currentProfileId } from '../lib/api';
 
@@ -7,13 +7,19 @@ export const mediaKey = (id: string, profile = currentProfileId()) => ['media', 
 export async function readMedia(id: string, profile: string | null, signal: AbortSignal, intent = false) {
   if (currentProfileId() !== profile) throw new DOMException('Profile changed', 'AbortError');
   const result = await api<MediaDetail>('/media/' + encodeURIComponent(id), { signal, profileId: profile ?? undefined, detailIntent: intent });
-  signal.throwIfAborted();
+  if (signal.aborted) throw new DOMException('Detail read aborted', 'AbortError');
   if (currentProfileId() !== profile) throw new DOMException('Profile changed', 'AbortError');
   return result;
 }
 
 interface Ticket {
-  client: QueryClient; query?: Query; id: string; profile: string; claimed: boolean; result?: MediaDetail; readyAt?: number;
+  client: QueryClient;
+  query?: Query;
+  id: string;
+  profile: string;
+  claimed: boolean;
+  unsubscribe?: () => void;
+  result?: MediaDetail;
 }
 let ticket: Ticket | undefined;
 let starts: number[] = [];
@@ -32,34 +38,46 @@ export function prepareDetail(client: QueryClient, id: string, profile: string) 
   void client.prefetchQuery({ queryKey, retry: false, networkMode: 'always', queryFn: async ({ signal }) => {
     try {
       held.result = await readMedia(id, profile, signal, true);
-      held.readyAt = Date.now();
       return held.result;
     } catch (error) {
       // A real navigation may already be observing the spare-lane request when admission fails.
-      if (signal.aborted || ticket !== held || (!held.claimed && !client.getQueryCache().find({ queryKey, exact: true })?.getObserversCount())) throw error;
+      const selected = (ticket === held && held.claimed) || held.query?.getObserversCount();
+      if (signal.aborted || !selected) throw error;
       return readMedia(id, profile, signal);
     }
-  } });
+  } }).finally(() => endHandoff(held));
   held.query = client.getQueryCache().find({ queryKey, exact: true });
+}
+
+function endHandoff(held: Ticket) {
+  held.unsubscribe?.();
+  held.unsubscribe = undefined;
 }
 
 export function claimDetail(id: string) {
   if (ticket?.id !== id || ticket.profile !== currentProfileId()) return false;
+  if (!ticket.claimed && ticket.query?.state.fetchStatus === 'fetching') {
+    // Keep the flight observed as route observers mount or briefly unsubscribe
+    // (e.g. StrictMode). Release on settlement or on navigation away.
+    const observer = new QueryObserver(ticket.client, { queryKey: mediaKey(id, ticket.profile), enabled: false });
+    ticket.unsubscribe = observer.subscribe(() => {});
+  }
   ticket.claimed = true;
   return true;
 }
 
-// useMedia normally revalidates on every mount. Only a newly selected, just-completed
-// speculative read can satisfy that mount without another GET.
-export function detailMountPolicy(id: string, profile: string | null, data: unknown, invalidated: boolean) {
-  return ticket?.claimed && ticket.id === id && ticket.profile === profile && !invalidated &&
-    ticket.result === data && ticket.readyAt !== undefined && Date.now() - ticket.readyAt < 5000 ? false : 'always';
+// A selected result follows the query's normal stale time and invalidation rules.
+// Other mounts keep useMedia's unconditional revalidation.
+export function detailMountPolicy(id: string, profile: string | null, data: unknown) {
+  return ticket?.claimed && ticket.id === id && ticket.profile === profile &&
+    ticket.result !== undefined && ticket.result === data ? true : 'always';
 }
 
 export function releaseDetail(leaveRoute = false) {
   const held = ticket;
   if (!held || (held.claimed && !leaveRoute)) return;
   ticket = undefined;
+  endHandoff(held);
   if (held.claimed) return; // The detail observer owns the query after navigation.
   const queryKey = mediaKey(held.id, held.profile);
   const query = held.client.getQueryCache().find({ queryKey, exact: true });
