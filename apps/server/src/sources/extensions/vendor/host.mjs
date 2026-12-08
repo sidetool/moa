@@ -33,14 +33,26 @@ export function runBackgroundExtensionTask(task) {
   return laneContext.run('background', task);
 }
 
+export function outsideExtensionTask(callback) {
+  return laneContext.exit(callback);
+}
+
 // Borrow one ordinary slot. The second ordinary slot and the interactive slot
 // stay available, even until an abandoned helper has actually closed.
-export function tryBackgroundExtension(task) {
+export function tryBackgroundExtension(task, schedule) {
   if (interactiveAdmission.active) return;
   const release = admission.reserveIdle();
   if (!release) return;
   try {
-    return Promise.resolve(laneContext.run('reserved', task)).finally(release);
+    return Promise.resolve(schedule(async () => {
+      const reservation = { open: true, helper: undefined };
+      try { return await laneContext.run(reservation, task); }
+      finally {
+        reservation.open = false;
+        // A caller can abandon its invocation before the helper closes.
+        await reservation.helper?.catch(() => {});
+      }
+    })).finally(release);
   } catch (error) {
     release();
     throw error;
@@ -54,9 +66,13 @@ export async function runExtension(input) {
   try {
     jsonText(input.input ?? null, invocationJsonLimit(input.profile));
     const context = laneContext.getStore();
-    if (context === 'reserved') return await executeExtension(input);
+    if (context?.open && !context.helper) {
+      context.helper = laneContext.exit(() => executeExtension(input));
+      try { return await context.helper; }
+      finally { context.helper = undefined; }
+    }
     const lane = context !== 'background' && input.profile === 'mangayomi-v1' && ['detail', 'chapters', 'videos'].includes(input.input?.action) ? interactiveAdmission : admission;
-    return await lane.run(() => executeExtension(input), input.signal);
+    return await laneContext.exit(() => lane.run(() => executeExtension(input), input.signal));
   } catch (error) {
     if (error instanceof ExtensionRuntimeError) throw error;
     throw new ExtensionRuntimeError(

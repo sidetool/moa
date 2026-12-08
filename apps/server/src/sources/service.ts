@@ -166,7 +166,7 @@ export class Sources {
 
   private tryBackground<T>(id: string, task: () => Promise<T>) {
     if (this.removing.has(id) || !this.queues.idle(id) || !this.supportsBackground(id)) return;
-    return tryBackgroundExtension(() => this.queues.run(id, 'background', task));
+    return tryBackgroundExtension(task, reserved => this.queues.run(id, 'background', reserved));
   }
 
   async serial<T>(id: string, task: () => Promise<T>, lane: SourceLane | 'spare' = 'exclusive'): Promise<T> {

@@ -1,4 +1,7 @@
 import test from 'node:test';
+import { channel } from 'node:diagnostics_channel';
+import type { ChildProcess } from 'node:child_process';
+import { runExtension } from '../src/sources/extensions/index.js';
 import assert from 'node:assert/strict';
 import {mkdtemp,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
@@ -141,4 +144,53 @@ test('source preloading rejects unsupported modes and limits concurrent sources'
   blocked=true;sources.preload('s');sources.preload('second');assert.throws(()=>sources.preload('third'),/source-preload-busy/);
   sources.cancelPreload('s');sources.cancelPreload('second');release();
  }finally{release();await sources.close();db.close();await rm(root,{recursive:true,force:true});}
+});
+
+test('reserved, ordinary and exclusive jobs share the process limit across source queues', async () => {
+  const {root, db, catalog} = await fixture();
+  const sources = new Sources(db, catalog);
+  seed(db);
+  for (const id of ['list','player','next']) {
+    db.run('INSERT INTO source_entries(id,repository,entry,installed_entry,code,enabled) SELECT ?,repository,entry,installed_entry,code,enabled FROM source_entries WHERE id=?', id, 's');
+  }
+  // Count helper lifetimes through close, including the interval before their first RPC.
+  let active = 0, peak = 0;
+  const children = channel('child_process');
+  const spawned = (event: unknown) => {
+    const {process: child} = event as {process: ChildProcess};
+    peak = Math.max(peak, ++active);
+    child.once('close', () => { active--; });
+  };
+  children.subscribe(spawned);
+  const releaseReserved = Promise.withResolvers<void>(), releaseOthers = Promise.withResolvers<void>();
+  const jobs: Promise<unknown>[] = [];
+  const start = (id: string, lane: 'spare'|'interactive'|'background'|'exclusive', action: string) => {
+    const entered = Promise.withResolvers<void>();
+    const work = sources.serial(id, () => runExtension({
+      source: "globalThis.moaExtension = (_method, _input, host) => host.request('hold', null)",
+      profile: 'mangayomi-v1', input: {action}, method: 'invoke', timeoutMs: 10_000,
+      broker: {hold: async () => { entered.resolve(); await (lane === 'spare' ? releaseReserved : releaseOthers).promise; return true; }},
+    }), lane);
+    jobs.push(work);
+    return Promise.race([entered.promise, work.then(() => { throw Error('helper finished before entering broker'); })]);
+  };
+  try {
+    await start('s', 'spare', 'detail');
+    await start('list', 'background', 'list');
+    await start('player', 'interactive', 'videos');
+    assert.equal(active, 3);
+    const next = start('next', 'background', 'list');
+    const exclusive = start('s', 'exclusive', 'filters');
+    releaseReserved.resolve();
+    await next;
+    assert.equal(peak, 3, 'the exclusive job waits for one of the two ordinary slots');
+    releaseOthers.resolve();
+    await exclusive;
+    await Promise.all(jobs);
+    assert.equal(peak, 3);
+    assert.equal(active, 0);
+  } finally {
+    releaseReserved.resolve(); releaseOthers.resolve(); await Promise.allSettled(jobs);
+    children.unsubscribe(spawned); await sources.close(); db.close(); await rm(root, {recursive: true});
+  }
 });
