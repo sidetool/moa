@@ -90,6 +90,34 @@ test('trailers coalesce and cache; changing metadata config or disabling invalid
   const pending=f.shorts.trailers('viewer','movie:2');f.configure('viewer',{shortsEnabled:false});release({adult:false,trailers:['AAAAAAAAAAA']});
   await assert.rejects(pending,{error:'shorts-disabled'});
 });
+test('consecutive shorts requests see the upgraded trailers as soon as the legacy row is rewritten', async t => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'moa-shorts-refresh-'));
+  const response = Promise.withResolvers<Response>();
+  const old = 'O'.repeat(11), korean = 'K'.repeat(11);
+  let calls = 0;
+  const { app, db } = await buildApp({dataDir: dir, mediaRoot: dir, webDir: dir}, false, {
+    tmdb: {token: 'fixture', fetch: async () => { calls++; return response.promise; }}, youtube: {},
+  });
+  t.after(async () => { await app.close(); await rm(dir, {recursive: true}); });
+  const viewer = (await app.inject({method:'POST', url:'/api/profiles', payload:{name:'Viewer'}})).json().id;
+  db.run('INSERT OR REPLACE INTO settings VALUES(?,?)', viewer, JSON.stringify({shortsEnabled:true}));
+  db.run("INSERT INTO tmdb_titles VALUES('movie',10,?,?,?)", JSON.stringify({title:'Example',adult:false}), JSON.stringify({trailers:[old]}), Date.now());
+  const trailers = async () => {
+    const result = await app.inject({url:'/api/shorts/movie:10/trailers', headers:{'x-moa-profile':viewer}});
+    assert.equal(result.statusCode, 200, result.body);
+    return result.json().trailers;
+  };
+  assert.deepEqual(await trailers(), [old]);
+  response.resolve(Response.json({title:'Example', adult:false, videos:{results:[
+    {key:korean, site:'YouTube', type:'Trailer', official:true, iso_639_1:'ko'},
+  ]}}));
+  await new Promise<void>(resolve => setImmediate(resolve));
+  const row = db.get("SELECT detail FROM tmdb_titles WHERE kind='movie' AND tmdb_id=10")!;
+  assert.deepEqual(JSON.parse(row.detail).trailers, [korean]);
+  assert.deepEqual(await trailers(), [korean]);
+  assert.equal(calls, 1);
+});
+
 test('routes require profile ownership and settings validate new controls',async t=>{
   const dir=await mkdtemp(path.join(tmpdir(),'moa-shorts-routes-'));
   const {app,db}=await buildApp({dataDir:dir,mediaRoot:dir,webDir:path.join(dir,'web'),requireAccount:true},false,{tmdb:{},youtube:{}});

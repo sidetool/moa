@@ -268,15 +268,19 @@ export class Tmdb {
   }
 
   /** Explicit trailer discovery: fixed TMDB identity, no extension extraction or automatic title linking. */
-  async shortTrailers(kind: MetadataKind, id: number, priority: TmdbPriority = 'foreground'): Promise<{trailers:string[]; adult:boolean; search?:TrailerSearchTitle; englishFallback?:string}> {
+  async shortTrailers(kind: MetadataKind, id: number, priority: TmdbPriority = 'foreground'): Promise<{trailers:string[]; adult:boolean; search?:TrailerSearchTitle; englishFallback?:string; stale?:boolean}> {
     if (!this.enabled) throw new ApiFailure(503,'metadata-unconfigured');
     if (!['tv','movie'].includes(kind) || !Number.isSafeInteger(id) || id <= 0) throw new ApiFailure(400,'invalid-metadata-identity');
     const cached=this.db.get('SELECT card,detail,fetched_at FROM tmdb_titles WHERE kind=? AND tmdb_id=?',kind,id);
     if(cached){
       const detail: DetailInfo = JSON.parse(cached.detail), card: CardInfo = JSON.parse(cached.card);
       // Upgrade old trailer lists on access using the same background deduplication and backoff as stale titles.
-      void this.title(kind,id,false,detail.trailerSearch === undefined).catch(()=>{});
-      if(Array.isArray(detail.trailers))return {trailers:detail.trailers,adult:card.adult!==false,search:detail.trailerSearch ?? undefined,englishFallback:detail.englishFallback};
+      const stale = detail.trailerSearch === undefined || cached.fetched_at <= Date.now() - titleFreshMs(this.db);
+      if (stale) void this.title(kind,id,false,true).catch(()=>{});
+      if (Array.isArray(detail.trailers)) return {
+        trailers: detail.trailers, adult: card.adult !== false, search: detail.trailerSearch ?? undefined,
+        englishFallback: detail.englishFallback, stale: stale || this.titleRefreshing(kind, id),
+      };
     }
     const data=await this.context.run({priority, revision:this.configurationRevision}, () =>
       this.get(`/${kind}/${id}`,{language:'ko-KR',append_to_response:'videos',include_video_language:'ko,en,ja,null'}));
@@ -473,7 +477,7 @@ export class Tmdb {
     if (!this.enabled || (this.retryAfter.get(`title:${kind}:${id}`) ?? 0) > Date.now()) return;
     await this.context.run({priority:'background', revision:this.configurationRevision}, () => this.title(kind, id, true));
   }
-  private title(kind: MetadataKind, tmdbId: number, force = false, upgradeTrailers = false): Promise<CardInfo | null> {
+  private title(kind: MetadataKind, tmdbId: number, force = false, refreshCached = false): Promise<CardInfo | null> {
     const key = `title:${kind}:${tmdbId}`, revision = this.currentWork().revision;
     const cached = this.db.get('SELECT card,fetched_at FROM tmdb_titles WHERE kind=? AND tmdb_id=?',kind,tmdbId);
     const refresh = (background: boolean) => {
@@ -493,7 +497,7 @@ export class Tmdb {
       this.titleRequests.set(key,{work,context}); return work;
     };
     if(cached && !force) {
-      if((upgradeTrailers || cached.fetched_at <= Date.now()-titleFreshMs(this.db)) && (this.retryAfter.get(key)||0)<=Date.now()) void refresh(true).catch(()=>{});
+      if((refreshCached || cached.fetched_at <= Date.now()-titleFreshMs(this.db)) && (this.retryAfter.get(key)||0)<=Date.now()) void refresh(true).catch(()=>{});
       return Promise.resolve(JSON.parse(cached.card));
     }
     return refresh(false);
