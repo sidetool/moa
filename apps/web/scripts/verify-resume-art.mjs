@@ -509,7 +509,7 @@ try {
     await authTab.locator('#password').fill(password);
     await authTab.getByRole('button', { name: '로그인', exact: true }).click();
     await authTab.waitForURL(base + '/');
-    await authTab.locator('.landscape-card img').waitFor();
+    await authTab.locator('.landscape-card img').first().waitFor();
   };
   await authTab.goto(base + '/__moa/login');
   assert.ok(await scenes(), 'visiting the form alone preserves scenes');
