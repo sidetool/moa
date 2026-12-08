@@ -1,7 +1,7 @@
 import { catalogFreshMs } from '../system/catalog-refresh.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { TmdbScheduler, type TmdbWork, type TmdbPriority } from './tmdb-scheduler.js';
-import { trailerCandidates } from './tmdb-trailers.js';
+import { tmdbTrailers, trailerSearchTitle, type TrailerSearchTitle } from './tmdb-trailers.js';
 import { koreanReviewText, reviewText } from './review-text.js';
 import { tmdbPeople, tmdbPersonWorks } from './tmdb-people.js';
 import { parseSeasonInfo } from '../catalog/season-info.js';
@@ -32,7 +32,7 @@ interface CardInfo {
   adult?: boolean; genreIds?: number[]; rating?: number; certification?: string; overview?: string; animation: boolean; originCountries?: string[]; runtime?: number;
   seasons?: Record<string, { poster?: string; year?: number; episodes?: number }>;
 }
-interface DetailInfo { tagline?: string; people: Person[]; trailer?: string; trailers?: string[]; trailerCheckedAt?: number; similar: MetadataCandidate[] }
+interface DetailInfo { tagline?: string; people: Person[]; trailer?: string; trailers?: string[]; trailerCheckedAt?: number; trailerSearch?: TrailerSearchTitle; similar: MetadataCandidate[] }
 interface EpisodeInfo { number: number; name?: string; overview?: string; still?: string; airDate?: string; runtime?: number }
 interface Target { text: string; season?: number }
 
@@ -258,17 +258,18 @@ export class Tmdb {
   }
 
   /** Explicit trailer discovery: fixed TMDB identity, no extension extraction or automatic title linking. */
-  async shortTrailers(kind: MetadataKind, id: number): Promise<{trailers:string[]; adult:boolean}> {
+  async shortTrailers(kind: MetadataKind, id: number): Promise<{trailers:string[]; adult:boolean; search?:TrailerSearchTitle}> {
     if (!this.enabled) throw new ApiFailure(503,'metadata-unconfigured');
     if (!['tv','movie'].includes(kind) || !Number.isSafeInteger(id) || id <= 0) throw new ApiFailure(400,'invalid-metadata-identity');
     const cached=this.db.get('SELECT card,detail,fetched_at FROM tmdb_titles WHERE kind=? AND tmdb_id=?',kind,id);
     if(cached){
       void this.title(kind,id).catch(()=>{});
       const detail=JSON.parse(cached.detail),card=JSON.parse(cached.card);
-      if(Array.isArray(detail.trailers))return {trailers:detail.trailers,adult:card.adult!==false};
+      if(Array.isArray(detail.trailers))return {trailers:detail.trailers,adult:card.adult!==false,search:detail.trailerSearch};
     }
     const data=await this.get(`/${kind}/${id}`,{language:'ko-KR',append_to_response:'videos',include_video_language:'ko,en,ja,null'});
-    return {trailers:trailerCandidates(data?.videos?.results),adult:data?.adult!==false};
+    const { trailers, hasKorean } = tmdbTrailers(data?.videos?.results);
+    return { trailers, adult: data?.adult !== false, search: hasKorean ? undefined : trailerSearchTitle(data) };
   }
 
   async upcoming(kind:'movie'|'tv',id:number):Promise<Array<Omit<import('@moa/shared').WatchlistNewsEvent,'mediaId'|'title'>>>{
@@ -447,8 +448,8 @@ export class Tmdb {
       if (!current) return;
       const fresh: DetailInfo = JSON.parse(current.detail);
       if (Array.isArray(fresh.trailers)) return; // a concurrent title refresh already supplied newer metadata
-      const trailers = trailerCandidates(data.results);
-      this.db.run('UPDATE tmdb_titles SET detail=? WHERE kind=? AND tmdb_id=?',JSON.stringify({...fresh,trailer:trailers[0],trailers}),kind,id);
+      const { trailers, hasKorean } = tmdbTrailers(data.results);
+      this.db.run('UPDATE tmdb_titles SET detail=? WHERE kind=? AND tmdb_id=?',JSON.stringify({...fresh,trailer:trailers[0],trailers,trailerSearch:hasKorean ? undefined : fresh.trailerSearch}),kind,id);
     })().finally(() => { if (this.trailerRequests.get(key) === work) this.trailerRequests.delete(key); });
     this.trailerRequests.set(key,work); return work;
   }
@@ -523,9 +524,9 @@ export class Tmdb {
       runtime: d.runtime || undefined, ...(kind === 'tv' ? { seasons } : {}),
     };
     const cast: any[] = (kind === 'tv' ? d.aggregate_credits?.cast : d.credits?.cast) || [];
-    const trailers = trailerCandidates(d.videos?.results);
+    const { trailers, hasKorean } = tmdbTrailers(d.videos?.results);
     const detail: DetailInfo = {
-      tagline: d.tagline || undefined, trailer: trailers[0], trailers,
+      tagline: d.tagline || undefined, trailer: trailers[0], trailers, trailerSearch: hasKorean ? undefined : trailerSearchTitle(d),
       people: cast.slice(0, 16).map(p => ({ ...(Number.isSafeInteger(p.id) && p.id > 0 ? {identity:{provider:this.providerId,id:String(p.id)}} : {}), name: p.name, role: (p.roles?.[0]?.character || p.character || '').replace(/\s*\((?:voice|목소리)\)\s*$/i, '') || undefined, photo: img('w185', p.profile_path) })),
       similar: (d.recommendations?.results || []).filter((r: any) => r.poster_path).slice(0, 18).map((r: any) => candidate(r, kind)),
     };

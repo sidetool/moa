@@ -56,3 +56,12 @@ test('normal metadata refresh stores multiple candidates while preserving first-
     assert.equal(f.detail().trailer,'A'.repeat(11));assert.deepEqual(f.detail().trailers,['A'.repeat(11),'B'.repeat(11)]);
   }finally{await f.close();}
 });
+
+test('recognizes explicitly labelled official Korean trailers filed among supplemental videos', () => {
+  const clip = (id: string, name: string, fields = {}) => video(id.repeat(11), {
+    type: 'Clip', iso_639_1: 'ko', name, ...fields,
+  });
+  assert.deepEqual(trailerCandidates([clip('A', '공식 티저 예고편', {type:'Featurette'}), clip('B', '메인 예고편'),
+    clip('C', '메인 예고편 제작기'), clip('D', '인터뷰'), clip('E', '예고편', { official:false }),
+    clip('F', '예고편', { iso_639_1:'en' }), video('G'.repeat(11))]), ['A','B','G'].map(id => id.repeat(11)));
+});
