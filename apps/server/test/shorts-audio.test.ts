@@ -76,4 +76,7 @@ test('an original on an Opus-only variant cannot outrank playable MP4 or AAC var
     assert.equal(pick([mp4Choice,split,track],{[split.manifest_url]:master}).url,mp4Choice.url);
   }
   assert.throws(()=>pick([split,track],{[split.manifest_url]:rejected}),{statusCode:422});
+  const pending = pick([mp4Choice,split,track]);
+  assert.equal(pending.url,split.manifest_url);
+  assert.equal(pending.mp4Fallback?.url,mp4Choice.url);
 });

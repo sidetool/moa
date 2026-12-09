@@ -468,3 +468,53 @@ test('warm and relay use the same original audio hints on a freshly fetched mast
   await native.stream({headers:{}} as any,out.reply,lease.sessionId,lease.url.split('/').at(-1)!);
   assert.match(out.sent(),/NAME="second"/);assert.doesNotMatch(out.sent(),/NAME="first"|googlevideo/);
 });
+
+test('late master validation serves the same video as MP4 or original-audio HLS',async t=>{
+  const master='https://example.googlevideo.com/master.m3u8';
+  const mp4={...format,http_headers:{'User-Agent':'mp4'}};
+  const raw=data([mp4,{...format,protocol:'m3u8_native',acodec:'none',manifest_url:master,http_headers:{'User-Agent':'master'}},
+    {protocol:'m3u8_native',manifest_url:master,url:new URL('ja.m3u8',master).href,vcodec:'none',language_preference:10}]);
+  for(const [scenario,audioCodec,track,useHls] of [
+    ['original on unsupported audio','opus','ja',false],
+    ['original hint outside the playable group','mp4a.40.2','other',false],
+    ['original on compatible audio','mp4a.40.2','ja',true],
+  ] as const)await t.test(scenario,async t=>{
+    const doc=['#EXTM3U',
+      '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio",NAME="English - dubbed-auto",URI="en.m3u8"',
+      `#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio",NAME="Alternate",URI="${track}.m3u8"`,
+      `#EXT-X-STREAM-INF:RESOLUTION=640x360,CODECS="avc1.42,${audioCodec}",AUDIO="audio"`,'video.m3u8',''].join('\n');
+    const requests:string[]=[],extractions:string[]=[];
+    const native=new NativeShorts(async candidate=>{
+      extractions.push(candidate);
+      return selectNativeTrailer(raw,candidate);
+    },async (url,headers,_signal,proxy)=>{
+      assert.equal(proxy,'http://proxy.invalid');
+      requests.push(url);
+      const isMaster=url===master;
+      assert.equal(headers['User-Agent'],isMaster?'master':'mp4');
+      const body=isMaster?doc:'mp4 bytes';
+      return {url,response:Object.assign(Readable.from([Buffer.from(body)]),{statusCode:200,
+        headers:{'content-type':isMaster?'application/vnd.apple.mpegurl':'video/mp4'}})} as any;
+    });
+    t.after(()=>native.close());
+    const prepare=()=>native.prepare('p',[id,'BBBBBBBBBBB'],new AbortController().signal,'http://proxy.invalid',true);
+    for(let i=0;i<2;i++){
+      const lease=await prepare();
+      const out=reply();
+      await native.stream({headers:{}} as any,out.reply,lease.sessionId,lease.url.split('/').at(-1)!);
+      assert.equal(lease.mime,useHls?'application/vnd.apple.mpegurl':'video/mp4');
+      assert.equal(out.headers['content-type'],lease.mime);
+      if(useHls){
+        assert.match(out.sent(),/NAME="Alternate"/);
+        assert.doesNotMatch(out.sent(),/dubbed-auto|googlevideo/);
+      }else{
+        const chunks:Buffer[]=[];
+        for await(const chunk of out.sent())chunks.push(chunk);
+        assert.equal(Buffer.concat(chunks).toString(),'mp4 bytes');
+      }
+      native.release(lease.sessionId);
+    }
+    assert.deepEqual(extractions,[id]);
+    assert.deepEqual(requests,useHls?[master]:[master,mp4.url,mp4.url]);
+  });
+});

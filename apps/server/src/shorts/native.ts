@@ -10,7 +10,8 @@ import { subtitleDocument } from '../translation/subtitle.js';
 import { rewritePlaylist } from '../playback/remote.js';
 
 type Caption={url:string;lang:string;label:string;auto:boolean};
-export type NativeTrailer = { videoId?:string; title?:string; subtitles?:Caption[]; url:string; mime:'video/mp4'|'application/vnd.apple.mpegurl'; headers:Record<string,string>; master?:boolean; audioHints?:AudioHints; snapshot?:CachedAsset };
+type Mp4Fallback = {url:string; headers:Record<string,string>; priority:number};
+export type NativeTrailer = { videoId?:string; title?:string; subtitles?:Caption[]; url:string; mime:'video/mp4'|'application/vnd.apple.mpegurl'; headers:Record<string,string>; master?:boolean; audioHints?:AudioHints; snapshot?:CachedAsset; mp4Fallback?:Mp4Fallback };
 export type TrailerExtractor = (id:string,signal:AbortSignal,proxy?:string)=>Promise<NativeTrailer>;
 const fail = (status=502,code='shorts-native-unavailable')=>new ApiFailure(status,code);
 const token=()=>randomBytes(24).toString('base64url');
@@ -48,6 +49,12 @@ function captions(value:any):Caption[]{
     }
   }
   return found.sort((a,b)=>Number(b.lang.startsWith('ko'))-Number(a.lang.startsWith('ko'))||Number(a.auto)-Number(b.auto)).slice(0,24);
+}
+function mediaHeaders(value:any,format:any) {
+  const headers:Record<string,string>={};
+  for(const [key,v] of Object.entries({...value.http_headers,...format.http_headers}))
+    if(/^(user-agent|referer|origin|accept-language)$/i.test(key)&&typeof v==='string'&&v.length<=2048&&!/[\r\n]/.test(v))headers[key]=v;
+  return headers;
 }
 export function selectNativeTrailer(value:any,id:string):NativeTrailer {
   if(!value||value.id!==id||value.is_live||value.has_drm||!Number.isFinite(value.duration)||value.duration<=0||value.duration>600)throw fail(422,'shorts-native-unsupported');
@@ -90,12 +97,12 @@ export function selectNativeTrailer(value:any,id:string):NativeTrailer {
     || (a.master ? 0 : b.format.height-a.format.height));
   const best = choices[0];
   if (best) {
-    const headers:Record<string,string>={};
-    for(const [key,v] of Object.entries({...value.http_headers,...best.format.http_headers}))
-      if(/^(user-agent|referer|origin|accept-language)$/i.test(key)&&typeof v==='string'&&v.length<=2048&&!/[\r\n]/.test(v))headers[key]=v;
+    const mp4 = best.master && choices.find(choice=>choice.format.protocol==='https');
+    const headers = mediaHeaders(value,best.format);
     return {videoId:id,title:typeof value.title==='string'?value.title.slice(0,300):'Trailer',subtitles:captions(value),
       url:best.url,headers,mime:best.format.protocol==='https'?'video/mp4':'application/vnd.apple.mpegurl',
-      ...(best.master ? {master:true, audioHints:best.hints, snapshot:best.snapshot} : {})};
+      ...(best.master ? {master:true, audioHints:best.hints, snapshot:best.snapshot} : {}),
+      ...(mp4 ? {mp4Fallback:{url:mp4.url, headers:mediaHeaders(value,mp4.format), priority:mp4.priority}} : {})};
   }
   throw fail(422,'shorts-native-unsupported');
 }
@@ -180,6 +187,10 @@ function masterSnapshot(url:string,raw:unknown,hints?:AudioHints) {
   return {priority,asset:{body,type:'application/vnd.apple.mpegurl',url,start:0,total:body.length,until}};
 }
 
+function useMp4(selected:NativeTrailer,mp4:Mp4Fallback):NativeTrailer {
+  return {videoId:selected.videoId,title:selected.title,subtitles:selected.subtitles,url:mp4.url,headers:mp4.headers,mime:'video/mp4'};
+}
+
 type Quality='auto'|'360p'|'480p'|'720p';
 type CachedAsset={body:Buffer;type:string;url:string;start:number;total:number;until?:number};
 type Asset={url:string;headers:Record<string,string>;playlist:boolean;master?:boolean;audioHints?:AudioHints;cached?:CachedAsset;loading?:Promise<void>};
@@ -197,7 +208,12 @@ export class NativeShorts {
   private warming=0;
   private captionLoads=0;
   constructor(private extractor:(TrailerExtractor & {close?:()=>void})|undefined,private transport=publicStream,private now=Date.now){
-    this.sweep=setInterval(()=>{for(const [id,s] of this.sessions)if(s.expires<=this.now())this.release(id);},30_000);this.sweep.unref();
+    this.sweep=setInterval(()=>{
+      const now=this.now();
+      for(const [id,s] of this.sessions)if(s.expires<=now)this.release(id);
+      for(const [key,entry] of this.resolved)if(entry.expires<=now)this.resolved.delete(key);
+    },30_000);
+    this.sweep.unref();
   }
   get available(){return Boolean(this.extractor)&&!this.closed;}
   get busy(){return this.pending.size>0||[...this.sessions.values()].some(s=>s.expires>this.now());}
@@ -210,13 +226,38 @@ export class NativeShorts {
     if(s.assets.size>=1024)throw fail();
     const key=token();s.assets.set(key,asset);return `/api/playback/${id}/shorts/${key}`;
   }
+  // Decide the root MIME before issuing a lease. The two routes can require different headers.
+  private async confirmMaster(selected:NativeTrailer,signal:AbortSignal,proxy?:string) {
+    const mp4=selected.mp4Fallback;
+    if(!mp4 || selected.snapshot)return selected;
+    const check=AbortSignal.any([signal,AbortSignal.timeout(3_000)]);
+    try {
+      const {url,response}=await this.transport(trailerMediaUrl(selected.url),selected.headers,check,proxy);
+      try {
+        if(response.statusCode!==200)throw fail();
+        const base=trailerMediaUrl(url),chunks:Buffer[]=[];
+        let bytes=0;
+        for await(const chunk of response){
+          bytes+=chunk.length;
+          if(bytes>PLAYLIST_LIMIT)throw fail();
+          chunks.push(Buffer.from(chunk));
+        }
+        check.throwIfAborted();
+        const {priority,asset}=masterSnapshot(base,Buffer.concat(chunks).toString('utf8'),selected.audioHints);
+        if(priority>mp4.priority)return {...selected,snapshot:asset};
+      } finally { response.destroy(); }
+    } catch { signal.throwIfAborted(); }
+    return useMp4(selected,mp4);
+  }
   private async extract(key:string,ids:string[],signal:AbortSignal,proxy?:string){
     let lastError:ApiFailure|undefined;
     for(const candidate of ids.slice(0,2)){
       signal.throwIfAborted();
       let selected:NativeTrailer;
-      try{selected=await this.extractor!(candidate,signal,proxy);}
-      catch(error){
+      try{
+        selected=await this.extractor!(candidate,signal,proxy);
+        selected=await this.confirmMaster(selected,signal,proxy);
+      }catch(error){
         signal.throwIfAborted();
         if(error instanceof ApiFailure){
           if(error instanceof SharedExtractorFailure||error.statusCode===503)throw error;
@@ -225,11 +266,13 @@ export class NativeShorts {
         continue;
       }
       signal.throwIfAborted();
-      const expires=Math.min(this.now()+120_000,signedReuseUntil(selected.url));
-      if(expires>this.now()){
+      const {snapshot,...metadata}=selected;
+      // A cached HLS decision with an MP4 alternative must retain its checked master.
+      const retained=selected.mp4Fallback ? snapshot : undefined;
+      const expires=Math.min(this.now()+120_000,signedReuseUntil(selected.url),retained?.until??Infinity);
+      if(expires>this.now() && (!retained || this.cacheFits(0,retained))){
         if(this.resolved.size>=64)this.resolved.delete(this.resolved.keys().next().value!);
-        const {snapshot,...metadata}=selected;
-        this.resolved.set(key,{value:metadata,expires});
+        this.resolved.set(key,{value:retained ? selected : metadata,expires});
       }
       return selected;
     }
@@ -281,7 +324,7 @@ export class NativeShorts {
   }
   async prepare(profile:string,ids:string[],signal:AbortSignal,proxy?:string,spare=false,quality:Quality='auto'){
     const cacheKey=createHash('sha256').update(JSON.stringify([profile,proxy||'',ids.slice(0,2)])).digest('hex');
-    const selected=await this.reference(cacheKey,ids,signal,proxy,spare);
+    let selected=await this.reference(cacheKey,ids,signal,proxy,spare);
     signal.throwIfAborted();if(!this.available)throw fail(503,'shorts-native-unconfigured');
     for(const [id,s] of this.sessions)if(s.expires<=this.now())this.release(id);
     const own=[...this.sessions].filter(([,s])=>s.profile===profile);
@@ -296,7 +339,8 @@ export class NativeShorts {
     }
     const id=token(),s:Session={spare,profile,expires:this.now()+TTL,proxy,abort:new AbortController(),assets:new Map(),bytes:0,active:0,cacheKey,title:selected.title||'Trailer',videoId:selected.videoId||ids[0],captions:new Map(),cleanups:new Map()};
     const {snapshot}=selected;
-    const cached=snapshot&&(snapshot.until??Infinity)>this.now()&&this.cacheFits(snapshot.body.length)?snapshot:undefined;
+    const cached=snapshot&&(snapshot.until??Infinity)>this.now()&&this.cacheFits(0,snapshot)?snapshot:undefined;
+    if(!cached && selected.mp4Fallback)selected=useMp4(selected,selected.mp4Fallback);
     const url=this.asset(id,s,{url:selected.url,headers:selected.headers,master:selected.master,audioHints:selected.audioHints,playlist:selected.mime!=='video/mp4',cached});
     this.sessions.set(id,s);
     // Speculative leases keep their existing explicit warm policy.
@@ -371,9 +415,15 @@ export class NativeShorts {
     signal.throwIfAborted();this.current(id,profile);
     return {content:caption.content!,format:'vtt',sourceLabel:caption.label,sourceLanguage:caption.lang,title:s.title,videoId:s.videoId};
   }
-  private cacheFits(bytes:number){
-    const used=[...this.sessions.values()].reduce((n,row)=>n+[...row.assets.values()].reduce((m,a)=>m+(a.cached?.body.length||0),0),0);
-    return used+bytes<=32*1024*1024;
+  private cacheFits(bytes:number,snapshot?:CachedAsset){
+    // Joined leases and the extraction cache can share a single master buffer.
+    const held=new Set<CachedAsset>();
+    if(snapshot)held.add(snapshot);
+    for(const {value} of this.resolved.values())if(value.snapshot)held.add(value.snapshot);
+    for(const session of this.sessions.values())
+      for(const asset of session.assets.values())if(asset.cached)held.add(asset.cached);
+    for(const asset of held)bytes+=asset.body.length;
+    return bytes<=32*1024*1024;
   }
   private expireSnapshot(asset:Asset){
     if(asset.cached?.until!==undefined&&asset.cached.until<=this.now())asset.cached=undefined;
