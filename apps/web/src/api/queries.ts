@@ -28,10 +28,10 @@ export const useMe = () => useQuery({ queryKey: keys.me, queryFn: () => api<Acco
 
 export const useProfiles = () => useQuery({ queryKey: keys.profiles, queryFn: () => api<Profile[]>("/profiles") });
 
-export const useHome = (type?: MediaType, providers?: string[], personalScope: "tab" | "all" = "tab") => {
+export const useHome = (type?: MediaType, providers?: string[], personalScope: "tab" | "all" = "tab", enabled = true) => {
   const titleGrouping = useTitleGrouping();
   const profile = currentProfileId();
-  return useQuery({ ...catalogReadOptions, queryKey: [...keys.home(type), profile, providers, personalScope, titleGrouping],
+  return useQuery({ ...catalogReadOptions, enabled, queryKey: [...keys.home(type), profile, providers, personalScope, titleGrouping],
     refetchOnWindowFocus: 'always', queryFn: ({ signal }) => {
       if (currentProfileId() !== profile) throw new DOMException('Profile changed', 'AbortError');
       return api<HomeResponse>(`/home?${new URLSearchParams({ continueScope: personalScope, watchlistScope: personalScope, titleGrouping: String(titleGrouping), ...(type ? { type } : {}), ...(providers ? { providers: providers.join(",") } : {}) })}`, { signal });
