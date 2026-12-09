@@ -1,4 +1,4 @@
-import { MAX_RESUME_SCENE_LENGTH, PROFILE_HEADER, type Profile, type ProgressUpdate } from "@moa/shared";
+import { MAX_RESUME_SCENE_LENGTH, PROFILE_HEADER, type PlaybackSession, type Profile, type ProgressUpdate } from "@moa/shared";
 import { transformPluginCatalog } from '../features/plugins/plugin-hooks';
 import { clearResumeScenes } from '../player/playback/resume-scene';
 import { deviceId } from './device-id';
@@ -23,46 +23,35 @@ export const authApi = <T>(path: string, init: ApiInit = {}) => request<T>(`/__m
 // Browsers cap in-flight keepalive bodies at 64 KiB in total; progress keeps a little room for small
 // requests (settings, shorts). A second exit save already in flight drops its still instead.
 const KEEPALIVE_PROGRESS_BYTES = 60 * 1024;
-/** Exit saves encode their still to this data URL length so it fits the keepalive budget. */
-export const KEEPALIVE_SCENE_LENGTH = 56 * 1024;
+const SMALL_SCENE_LENGTH = 56 * 1024;
+const smallSceneSessions = new WeakSet<PlaybackSession>();
 let pendingProgressBytes = 0;
-const pendingSaves = new Map<string, { retry?: Promise<unknown> }>();
-export async function postProgress(update: ProgressUpdate, keepalive: boolean) {
-  const profile = currentProfileId();
-  const key = JSON.stringify([profile, update.episodeId]);
-  const save = { retry: pendingSaves.get(key)?.retry };
-  pendingSaves.set(key, save);
-  const current = () => pendingSaves.get(key) === save && profile === currentProfileId();
-  const body = { ...update };
+
+export function progressSceneLimit(session: PlaybackSession, keepalive: boolean) {
+  return keepalive || smallSceneSessions.has(session) ? SMALL_SCENE_LENGTH : MAX_RESUME_SCENE_LENGTH;
+}
+
+export async function postProgress(session: PlaybackSession, update: Pick<ProgressUpdate, 'position' | 'duration' | 'scene'>, keepalive: boolean) {
+  const { episodeId, watchRevision, continueVisibility } = session;
+  const body = { ...update, episodeId, watchRevision, continueVisibility };
   let bytes = 0;
-  if (keepalive) {
+  if (keepalive || smallSceneSessions.has(session)) {
     bytes = new Blob([JSON.stringify(body)]).size;
-    if (body.scene && pendingProgressBytes + bytes > KEEPALIVE_PROGRESS_BYTES) {
+    if (body.scene && bytes + (keepalive ? pendingProgressBytes : 0) > KEEPALIVE_PROGRESS_BYTES) {
       delete body.scene;
       bytes = new Blob([JSON.stringify(body)]).size;
     }
-    pendingProgressBytes += bytes;
   }
-  const send = () => api('/progress', { method: 'POST', body, keepalive, profileId: profile ?? undefined });
+  if (keepalive) pendingProgressBytes += bytes;
   try {
-    // If a smaller retry already left the browser, let it finish before sending newer progress.
-    if (save.retry) {
-      await save.retry.catch(() => {});
-      if (!current()) return;
-      save.retry = undefined;
-    }
-    try {
-      await send();
-    } catch (error) {
-      if (!(error instanceof ApiError) || error.status !== 413 || !body.scene) throw error;
-      if (!current()) return;
-      delete body.scene;
-      save.retry = send();
-      await save.retry;
-    }
+    // Register keepalive with fetch during pagehide itself, while the document is still alive.
+    await api('/progress', { method: 'POST', body, keepalive });
+  } catch (error) {
+    // Retrying this position can race a newer save (including a backwards seek).
+    if (error instanceof ApiError && error.status === 413) smallSceneSessions.add(session);
+    throw error;
   } finally {
-    pendingProgressBytes -= bytes;
-    if (pendingSaves.get(key) === save) pendingSaves.delete(key);
+    if (keepalive) pendingProgressBytes -= bytes;
   }
 }
 

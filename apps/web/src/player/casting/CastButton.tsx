@@ -62,7 +62,7 @@ export function CastButton(props: Props) {
       setRemote({ name: sdk.context.getCurrentSession()?.getCastDevice().friendlyName || 'Chromecast', time: player.currentTime, duration: player.duration, paused: player.isPaused, volume: player.volumeLevel });
       if (viewingProfile === currentProfileId() && !session.live && player.duration > 0 && Math.abs(player.currentTime - progressAt.current) >= 10) {
         progressAt.current = player.currentTime;
-        void postProgress({ episodeId: session.episodeId, watchRevision: session.watchRevision, continueVisibility: session.continueVisibility, position: player.currentTime, duration: player.duration }, false).catch(() => {});
+        void postProgress(session, { position: player.currentTime, duration: player.duration }, false).catch(() => {});
       }
     };
     sdk.controller.addEventListener(sdk.event, update);

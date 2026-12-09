@@ -9,7 +9,7 @@ import type { PlaybackSession } from '@moa/shared';
 import type { SourceBrowser } from '../src/sources/browser.js';
 import { buildApp } from '../src/app.js';
 
-async function fixture(t: TestContext) {
+async function fixture(t: TestContext, format = 'mp4') {
   const dir = await mkdtemp(join(tmpdir(), 'moa-candidates-'));
   const { app, db, downloads, remotePlayback, sources } = await buildApp({ dataDir: dir, mediaRoot: dir, webDir: dir }, false);
   t.after(async () => { await app.close(); await rm(dir, { recursive: true }); });
@@ -28,12 +28,12 @@ async function fixture(t: TestContext) {
   t.mock.method(sources as unknown as { runtime: () => unknown }, 'runtime', async () => {
     const extraction = ++state.calls;
     return { changes: {}, result: state.qualities.map((quality,i) => ({
-      quality, url: `${state.invalidAlternate && i === 1 ? 'http' : 'https'}://fixture.invalid/${extraction}/${i}.mp4`, headers: { Referer: 'https://fixture.invalid/' },
+      quality, url: `${state.invalidAlternate && i === 1 ? 'http' : 'https'}://fixture.invalid/${extraction}/${i}.${format}`, headers: { Referer: 'https://fixture.invalid/' },
       subtitles: [{ label: 'Subtitle '+i, file: 'https://fixture.invalid/track.vtt'+state.subtitleQuery }]
     })) };
   });
   t.mock.method(remotePlayback as unknown as { transport: () => unknown }, 'transport', async () => ({
-    response: Object.assign(Readable.from([]), { statusCode: state.status, headers: {} }), url: 'https://fixture.invalid/video.mp4'
+    response: Object.assign(Readable.from([Buffer.from('media')]), { statusCode: state.status, headers: {} }), url: 'https://fixture.invalid/video.mp4'
   }));
   const play = async (patch: Record<string,unknown> = {}, identity: Record<string,string> = headers) => {
     const response = await app.inject({ method: 'POST', url: '/api/playback', headers: identity,
@@ -221,4 +221,58 @@ test('refresh preserves the selected index for candidates with generated server 
   const fresh = await play({ previousSessionId: reused.sessionId, streamId: selected, refreshRejectedCandidate: true });
   assert.equal(fresh.streamId, selected);
   assert.equal(state.calls, 2);
+});
+
+test('a reused HLS selection can recover once until its first main media segment succeeds', async t => {
+  const { app, remotePlayback, play, release, state, headers } = await fixture(t, 'm3u8');
+  const master = '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=640000\nvariant';
+  const variant = '#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI="key"\n#EXT-X-MAP:URI="init"\n#EXTINF:2,\nsegment\n#EXT-X-ENDLIST';
+  let denied = '', status = 403;
+  t.mock.method(remotePlayback as unknown as { transport: () => unknown }, 'transport', async (url: string) => {
+    const name = new URL(url).pathname.split('/').pop()!;
+    const body = name.endsWith('.m3u8') ? master : name === 'variant' ? variant : 'bytes';
+    return { url, response: Object.assign(Readable.from([Buffer.from(body)]), {
+      statusCode: name === denied ? status : 200, headers: { 'content-type': 'application/octet-stream' }
+    }) };
+  });
+  const get = (url: string) => app.inject({ url, headers });
+  const childUrl = (list: string) => list.split('\n').find(line => line.startsWith('/api/'))!;
+  for (const failure of ['variant', 'segment', 'after-start']) {
+    for (const denial of [403, 410]) {
+      denied = ''; status = denial;
+      const first = await play(), calls = state.calls;
+      const reused = await play({ previousSessionId: first.sessionId, streamId: '1' });
+      await release(first);
+      assert.equal(reused.reusedCandidate, true);
+      const variantUrl = childUrl((await get(reused.url)).body);
+      let target = variantUrl;
+      if (failure !== 'variant') {
+        const media = await get(variantUrl);
+        assert.equal(media.statusCode, 200);
+        for (const [, url] of media.body.matchAll(/URI="([^"]+)"/g)) assert.equal((await get(url)).body, 'bytes');
+        target = childUrl(media.body);
+        if (failure === 'after-start') assert.equal((await get(target)).body, 'bytes');
+      }
+      denied = failure === 'variant' ? 'variant' : 'segment';
+      assert.equal((await get(target)).statusCode, 502);
+      // A master reload while the player reports the fatal error cannot consume or rearm recovery.
+      assert.equal((await get(reused.url)).statusCode, 200);
+      const refresh = () => app.inject({ method: 'POST', url: '/api/playback', headers, payload: {
+        episodeId: 'ep-a', capabilities: { h264: true, hevc: false, av1: false }, previousSessionId: reused.sessionId,
+        streamId: reused.streamId, startPosition: 27, refreshRejectedCandidate: true
+      } });
+      if (failure !== 'after-start') {
+        const opened = await refresh();
+        assert.equal(opened.statusCode, 200, opened.body);
+        const fresh = opened.json<PlaybackSession>();
+        assert.equal(fresh.reusedCandidate, undefined);
+        assert.equal(fresh.streamId, reused.streamId);
+        assert.equal(fresh.startPosition, 27);
+        await release(fresh);
+      }
+      assert.equal((await refresh()).statusCode, 409);
+      assert.equal(state.calls, calls + Number(failure !== 'after-start'));
+      await release(reused);
+    }
+  }
 });
