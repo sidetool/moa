@@ -25,6 +25,7 @@
 }
 .section-chips { display: none; }
 .rows { position: relative; z-index: 1; margin-top: clamp(-90px, -8vh, -40px); padding-bottom: 24px; }
+.row-sentinel { height: 1px; margin-bottom: -1px; }
 .rows-no-hero { margin-top: 0; padding-top: calc(var(--nav-h) + var(--safe-top) + 12px); }
 
 /* ---------- Title ---------- */

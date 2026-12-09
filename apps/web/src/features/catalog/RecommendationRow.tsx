@@ -1,5 +1,5 @@
 import { EyeOff, Undo2 } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import type { RecommendationItem } from "@moa/shared";
 import { useSettings } from "../../api/queries";
@@ -12,19 +12,22 @@ import { cx } from "../../lib/format";
 type Hidden = "pending" | "hidden" | "failed";
 
 /** Home row of picks from this profile's history and watchlist. Hidden entirely unless the server has real picks. */
-export function RecommendationRow() {
+export function RecommendationRow({ ready = true }: { ready?: boolean }) {
   const profileId = currentProfileId();
-  return profileId ? <ProfileRecommendations key={profileId} profileId={profileId} /> : null;
+  return profileId ? <ProfileRecommendations key={profileId} profileId={profileId} ready={ready} /> : null;
 }
 
-function ProfileRecommendations({ profileId }: { profileId: string }) {
+function ProfileRecommendations({ profileId, ready }: { profileId: string; ready: boolean }) {
   const settings = useSettings().data;
   const enabled = Boolean(settings) && settings?.recommendationsEnabled !== false;
-  const recommendations = useRecommendations(profileId, enabled);
+  // The first screen goes first: picks load once the row is within a couple of screens of the viewport.
+  // Rows above must be in place first, or the row would look closer than it ends up.
+  const near = useNearViewport(ready);
+  const recommendations = useRecommendations(profileId, enabled && near.value);
   // Dismissed cards stay in place as an undo tile until the next refresh drops them.
   const [hidden, setHidden] = useState<Record<string, Hidden>>({});
   const items = recommendations.data?.status === "ready" ? recommendations.data.items : [];
-  if (!enabled || !items.length) return null;
+  if (!enabled || !items.length) return near.value ? null : <div ref={near.ref} className="row-sentinel" aria-hidden="true" />;
 
   const dismiss = (key: string) => {
     setHidden(old => ({ ...old, [key]: "pending" }));
@@ -43,6 +46,21 @@ function ProfileRecommendations({ profileId }: { profileId: string }) {
         : <RecommendationCard key={item.key} item={item} onDismiss={() => dismiss(item.key)} />)}
     </RowShell>
   );
+}
+
+function useNearViewport(ready: boolean) {
+  const ref = useRef<HTMLDivElement>(null);
+  const [value, setValue] = useState(typeof IntersectionObserver !== "function");
+  useEffect(() => {
+    const node = ref.current;
+    if (value || !ready || !node) return;
+    const observer = new IntersectionObserver(entries => {
+      if (entries.some(entry => entry.isIntersecting)) { observer.disconnect(); setValue(true); }
+    }, { rootMargin: `${Math.round(window.innerHeight * 2)}px 0px` });
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [value, ready]);
+  return { ref, value };
 }
 
 function RecommendationCard({ item, onDismiss }: { item: RecommendationItem; onDismiss: () => void }) {
