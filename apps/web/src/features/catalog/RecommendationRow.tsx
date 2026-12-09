@@ -27,7 +27,10 @@ function ProfileRecommendations({ profileId, ready }: { profileId: string; ready
   // Dismissed cards stay in place as an undo tile until the next refresh drops them.
   const [hidden, setHidden] = useState<Record<string, Hidden>>({});
   const items = recommendations.data?.status === "ready" ? recommendations.data.items : [];
-  if (!enabled || !items.length) return near.value ? null : <div ref={near.ref} className="row-sentinel" aria-hidden="true" />;
+  // The marker stays until the row is near, also when cached picks are already drawn, so a return to
+  // Home still asks for fresh picks.
+  const sentinel = near.value ? null : <div ref={near.ref} className="row-sentinel" aria-hidden="true" />;
+  if (!enabled || !items.length) return sentinel;
 
   const dismiss = (key: string) => {
     setHidden(old => ({ ...old, [key]: "pending" }));
@@ -39,13 +42,14 @@ function ProfileRecommendations({ profileId, ready }: { profileId: string; ready
     if (previous === "hidden") undoDismissRecommendation(profileId, key).catch(() => setHidden(old => ({ ...old, [key]: "hidden" })));
   };
 
-  return (
+  return (<>
+    {sentinel}
     <RowShell id="recommendations" title="취향 기반 추천" layout="poster" className="row-recommend" count={items.length}>
       {items.map(item => hidden[item.key]
         ? <HiddenCard key={item.key} item={item} state={hidden[item.key]} onUndo={() => undo(item.key)} onRetry={() => dismiss(item.key)} />
         : <RecommendationCard key={item.key} item={item} onDismiss={() => dismiss(item.key)} />)}
     </RowShell>
-  );
+  </>);
 }
 
 function useNearViewport(ready: boolean) {

@@ -7,8 +7,10 @@ Object.assign(globalThis, { localStorage: {
   getItem: (key: string) => store.get(key) ?? null,
   setItem: (key: string, value: string) => { store.set(key, value); },
   removeItem: (key: string) => { store.delete(key); },
-} });
-const { cardState, linkedCard } = await import('../src/features/title/card-preview.js');
+}, window: new EventTarget() });
+const { cardState, linkedCard, clearLinkedCards } = await import('../src/features/title/card-preview.js');
+const { setCurrentProfileId } = await import('../src/lib/current-profile.js');
+const storageEvent = (key: string | null) => Object.assign(new Event('storage'), { key });
 
 const card = (id: string) => ({ id, title: `Title ${id}`, kind: 'series' } as unknown as MediaCard);
 
@@ -34,4 +36,24 @@ test('no profile or an unknown reference gives no card', () => {
   assert.equal(linkedCard({ cardRef: 'missing' }), undefined);
   assert.equal(linkedCard(null), undefined);
   assert.equal(linkedCard({ card: card('c') }), undefined, 'old history entries with a full card are ignored');
+});
+
+test('another tab switching the profile stops cards drawn here from being handed on', () => {
+  setCurrentProfileId('adult');
+  const drawn = card('d');
+  const before = cardState(drawn);
+  store.set('moa.profile', 'kid');
+  (globalThis as unknown as { window: EventTarget }).window.dispatchEvent(storageEvent('moa.profile'));
+  assert.equal(linkedCard(before), undefined);
+  assert.deepEqual(cardState(drawn), {}, 'a stale banner clicked after the switch gets no reference');
+  setCurrentProfileId('kid');
+  const fresh = card('e');
+  assert.equal(linkedCard(cardState(fresh)), fresh, 'picking a profile in this tab hands cards on again');
+});
+
+test('a profile edit drops held cards', () => {
+  setCurrentProfileId('adult');
+  const state = cardState(card('f'));
+  clearLinkedCards();
+  assert.equal(linkedCard(state), undefined);
 });

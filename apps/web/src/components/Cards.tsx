@@ -5,7 +5,7 @@ import { Link, useNavigate } from "react-router-dom";
 import type { MediaCard } from "@moa/shared";
 import { Artwork } from "./Artwork";
 import { currentProfileId } from "../lib/api";
-import { cachedResumeScene, loadResumeScene } from "../lib/resume-scene-cache";
+import { StaleResumeScene, cachedResumeScene, loadResumeScene } from "../lib/resume-scene-cache";
 import { sceneSessionState, subscribeResumeScenes } from "../player/playback/resume-scene";
 import { ProgressBar, Skeleton } from "./ui";
 import { TYPE_LABEL, cx } from "../lib/format";
@@ -60,8 +60,13 @@ function ResumeArtwork({ sceneKey, path, profile, card, anchor, eager }: { scene
   const [image, setImage] = useState<string | null | undefined>(ready);
   useEffect(() => {
     if (ready) return;
-    let alive = true;
-    const load = () => loadResumeScene(sceneKey, path, profile).then(url => { if (alive) setImage(url); }, () => { if (alive) setImage(null); });
+    let alive = true, retried = false;
+    // A card still on screen reads its own scene again once when an unrelated change dropped the read.
+    const load = (): Promise<void> => loadResumeScene(sceneKey, path, profile).then(url => { if (alive) setImage(url); }, error => {
+      if (!alive) return;
+      if (error instanceof StaleResumeScene && !retried && currentProfileId() === profile && sceneSessionState() === "current") { retried = true; return load(); }
+      setImage(null);
+    });
     // Scene reads need the profile header, so they cannot use native image laziness. A row clips its
     // off-screen cards, so observe against the row track and start about two cards ahead of a swipe.
     const node = anchor.current;
