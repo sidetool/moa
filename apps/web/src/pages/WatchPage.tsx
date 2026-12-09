@@ -46,7 +46,7 @@ import { trackName } from "../player/subtitles/track-name";
 import { Stepper } from "../player/Stepper";
 import { Artwork } from "../components/Artwork";
 import { Button, ConfirmDialog, ProgressBar, Spinner } from "../components/ui";
-import { api, ApiError, currentProfileId, KEEPALIVE_SCENE_LENGTH, postProgress } from "../lib/api";
+import { api, ApiError, currentProfileId, progressSceneLimit, postProgress } from "../lib/api";
 
 const KIDS_RESTRICTED = "어린이 프로필에서는 볼 수 없는 작품이에요";
 import { clock, cx, episodeTitle } from "../lib/format";
@@ -425,9 +425,9 @@ function WatchPlayer({ nextPreparation, episodeId, speed, onSpeed, fullscreenHos
     const source = sampler.current;
     const scene = source && source.sessionId === session.sessionId && source.owner === owner && viewingProfile && v && scenesEnabled
       && sceneSession === 'current' && !castProgress.current && position < duration * .9 && duration - position >= 120
-      ? source.frames.sceneFor(position, keepalive ? KEEPALIVE_SCENE_LENGTH : undefined) : undefined;
+      ? source.frames.sceneFor(position, progressSceneLimit(session, keepalive)) : undefined;
     const notifyHome = keepalive || v?.paused;
-    void postProgress({ episodeId: session.episodeId, watchRevision: session.watchRevision, continueVisibility: session.continueVisibility, position, duration, scene }, keepalive).then(() => {
+    void postProgress(session, { position, duration, scene }, keepalive).then(() => {
       if (notifyHome && viewingProfile && viewingProfile === currentProfileId() && sceneSessionState() === 'current') notifyContinueChanges(viewingProfile, 'progress');
       // Periodic saves mark caches stale; final saves also refresh screens already mounted after exit.
       void client.invalidateQueries({ queryKey: ["home"], refetchType: keepalive ? "active" : "none" });

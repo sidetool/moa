@@ -5,9 +5,10 @@ globalThis.document = { cookie: '', querySelector: () => null };
 globalThis.window = new EventTarget();
 const storage = new Map();
 globalThis.localStorage = { getItem: k => storage.get(k) ?? null, setItem: (k, v) => storage.set(k, v) };
-const { postProgress, setCurrentProfileId } = await import('../src/lib/api.ts');
-const scene = { data: 'preview' };
-const update = { episodeId: 'episode', position: 25, duration: 90, watchRevision: 'rev',
+const { postProgress, progressSceneLimit, setCurrentProfileId } = await import('../src/lib/api.ts');
+const scene = { second: 25, image: 'a'.repeat(90 * 1024) };
+const update = { position: 25, duration: 90 };
+const viewing = { episodeId: 'episode', watchRevision: 'rev',
   continueVisibility: { token: 'hidden', startPosition: 0, watchRevision: 'rev' } };
 const tooLarge = () => new Response('', { status: 413 });
 const ok = () => new Response(null, { status: 204 });
@@ -21,50 +22,48 @@ function fixture(t, respond) {
   return calls;
 }
 
-test('413 retries once with the original viewing and profile, dropping only the scene', async t => {
+test('413 reduces only this session’s future scene budget without resending rejected progress', async t => {
+  const session = { ...viewing };
   const calls = fixture(t, n => n === 1 ? tooLarge() : ok());
-  await postProgress({ ...update, scene }, true);
-  assert.deepEqual(calls.map(c => c.body), [{ ...update, scene }, update]);
-  assert.deepEqual(calls.map(c => c.headers.get('x-moa-profile')), ['viewer', 'viewer']);
-  assert.ok(calls.every(c => c.keepalive));
+  const limit = progressSceneLimit(session, false);
+  await assert.rejects(postProgress(session, { ...update, scene }, false), { status: 413 });
+  assert.ok(progressSceneLimit(session, false) < limit);
+  assert.equal(progressSceneLimit(session, false), progressSceneLimit(session, true));
+  assert.equal(progressSceneLimit({ ...session }, false), limit);
+  // Even an oversized cached still cannot take the next position over the legacy body limit.
+  await postProgress(session, { ...update, position: 35, scene }, false);
+  await postProgress(session, { ...update, position: 45, scene: { second: 45, image: 'jpeg' } }, true);
+  assert.deepEqual(calls.map(c => c.body.position), [25, 35, 45]);
+  assert.equal(calls[1].body.scene, undefined);
+  assert.equal(calls[2].body.scene.second, 45);
+  assert.ok(calls.every(c => c.headers.get('x-moa-profile') === 'viewer' && c.body.watchRevision === 'rev'));
 });
 
-test('a delayed 413 after newer progress, including a backward seek, cannot issue a stale retry', async t => {
+test('exit immediately sends a newer backward seek even while the previous response is pending', async t => {
+  const session = { ...viewing };
   const pending = Promise.withResolvers();
   const calls = fixture(t, n => n === 1 ? pending.promise : ok());
-  const first = postProgress({ ...update, scene }, false);
-  await postProgress({ ...update, position: 3 }, true);
-  pending.resolve(tooLarge()); await first;
-  assert.deepEqual(calls.map(c => c.body.position), [25, 3]);
+  const first = postProgress(session, { ...update, scene }, false);
+  await postProgress(session, { ...update, position: 3 }, true);
+  pending.resolve(tooLarge());
+  await assert.rejects(first, { status: 413 });
+  assert.deepEqual(calls.map(c => [c.body.position, c.keepalive]), [[25, false], [3, true]]);
 });
 
-test('later saves wait for an already sent retry and only the newest waiting position is sent', async t => {
-  const pending = Promise.withResolvers(), started = Promise.withResolvers();
-  const calls = fixture(t, n => {
-    if (n === 1) return tooLarge();
-    if (n === 2) { started.resolve(); return pending.promise; }
-    return ok();
-  });
-  const first = postProgress({ ...update, scene }, false);
-  await started.promise;
-  const next = postProgress({ ...update, position: 40 }, false);
-  const last = postProgress({ ...update, position: 5 }, true);
-  assert.equal(calls.length, 2);
-  pending.resolve(ok()); await Promise.all([first, next, last]);
-  assert.deepEqual(calls.map(c => c.body.position), [25, 25, 5]);
+test('an in-flight keepalive reserves room for the next exit position', async t => {
+  const session = { ...viewing }, pending = Promise.withResolvers();
+  const calls = fixture(t, n => n === 1 ? pending.promise : ok());
+  const small = { second: 25, image: 'a'.repeat(54 * 1024) };
+  const first = postProgress(session, { ...update, scene: small }, true);
+  await postProgress(session, { ...update, position: 30, scene: small }, true);
+  assert.ok(calls[0].body.scene);
+  assert.equal(calls[1].body.scene, undefined);
+  pending.resolve(ok()); await first;
 });
 
-test('switching profiles suppresses the pending scene retry', async t => {
-  const pending = Promise.withResolvers();
-  const calls = fixture(t, () => pending.promise);
-  const first = postProgress({ ...update, scene }, false);
-  setCurrentProfileId('other');
-  pending.resolve(tooLarge()); await first;
-  assert.equal(calls.length, 1);
-});
-
-test('a second 413 propagates without another retry', async t => {
-  const calls = fixture(t, tooLarge);
-  await assert.rejects(postProgress({ ...update, scene }, false), { status: 413 });
-  assert.equal(calls.length, 2);
+test('a 413 on a position-only save also caps future scenes for the same playback', async t => {
+  const session = { ...viewing };
+  fixture(t, tooLarge);
+  await assert.rejects(postProgress(session, update, true), { status: 413 });
+  assert.equal(progressSceneLimit(session, false), progressSceneLimit(session, true));
 });
