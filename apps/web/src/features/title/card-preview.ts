@@ -1,5 +1,5 @@
 import type { MediaCard, MediaDetail } from "@moa/shared";
-import { currentProfileId } from "../../lib/current-profile";
+import { PROFILE_CHANGED, PROFILE_KEY, currentProfileId } from "../../lib/current-profile";
 
 /** History state a card link carries to the detail page; season switches add their own fields.
  *  The card itself never enters history: `cardRef` points into this tab's memory, owned by one profile. */
@@ -10,12 +10,25 @@ const LIMIT = 1000;
 const cards = new Map<string, { profile: string; card: MediaCard }>();
 const refs = new WeakMap<MediaCard, { profile: string; ref: string }>();
 let counter = 0;
+// Once another tab switches the profile, cards already drawn here may belong to the previous one,
+// and the profile id alone cannot tell. Stop handing cards on until this tab picks a profile itself.
+let foreign = false;
+
+/** Drops every held card, e.g. after a profile's kids setting or lock changed. */
+export function clearLinkedCards() { cards.clear(); }
+
+if (typeof window !== "undefined") {
+  window.addEventListener(PROFILE_CHANGED, () => { cards.clear(); foreign = false; });
+  window.addEventListener("storage", event => {
+    if (event.key === PROFILE_KEY || event.key === null) { cards.clear(); foreign = true; }
+  });
+}
 
 /** What a card already knows, handed to the title it opens. Only the representative's own fields are
  *  passed on; an opened group member gets the artwork and words, never another title's episodes. */
 export function cardState(card: MediaCard): TitleLinkState {
   const profile = currentProfileId();
-  if (!profile) return {};
+  if (!profile || foreign) return {};
   const known = refs.get(card);
   if (known?.profile === profile && cards.has(known.ref)) return { cardRef: known.ref };
   const cardRef = `${Date.now().toString(36)}-${(++counter).toString(36)}`;
@@ -30,7 +43,7 @@ export function cardState(card: MediaCard): TitleLinkState {
 export function linkedCard(state: unknown): MediaCard | undefined {
   const ref = (state as TitleLinkState | null)?.cardRef;
   const entry = ref ? cards.get(ref) : undefined;
-  if (!entry) return undefined;
+  if (!entry || foreign) return undefined;
   if (entry.profile !== currentProfileId()) { cards.clear(); return undefined; }
   return entry.card;
 }

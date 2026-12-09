@@ -13,6 +13,7 @@ import { isPhotoAvatar, profilePhotoUrl } from "../lib/profile-photo";
 import { isRemoteMode } from "../lib/remote";
 import { PhotoCropper } from "../features/profiles/PhotoCropper";
 import { cx } from "../lib/format";
+import { clearLinkedCards } from "../features/title/card-preview";
 
 const MAX_PROFILES = 5;
 /** Avatar value while a cropped picture waits for the profile to be saved. */
@@ -179,7 +180,8 @@ export function ProfilesPage() {
   const finishEditing = async () => {
     if (busy) return;
     setBusy(true); setError("");
-    try { await api("/profiles/lock", { method: "POST" }); await refresh(); setEditing(null); }
+    // An edit may have changed kids rules or locks; previews opened before it must not come back.
+    try { await api("/profiles/lock", { method: "POST" }); clearLinkedCards(); await refresh(); setEditing(null); }
     catch { setError("프로필을 잠그지 못했어요. 다시 시도해 주세요."); }
     finally { setBusy(false); }
   };
