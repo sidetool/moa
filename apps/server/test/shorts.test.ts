@@ -1,3 +1,4 @@
+import { Catalog } from '../src/catalog/service.js';
 import test, {type TestContext} from 'node:test';
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
@@ -10,16 +11,17 @@ import {Recommendations} from '../src/profiles/recommendations.js';
 import {Tmdb} from '../src/metadata/tmdb.js';
 import {buildApp} from '../src/app.js';
 const DAY=86400_000;
-async function fixture(t:TestContext){
+async function fixture(t:TestContext, search?:ConstructorParameters<typeof Shorts>[5]){
   const dir=await mkdtemp(path.join(tmpdir(),'moa-shorts-')),db=new Store(dir,new DatabaseSync(':memory:'));
   let now=Date.parse('2026-10-11T12:00:00Z'),calls=0;
   for(const id of ['viewer','other','kid'])db.run('INSERT INTO profiles(id,name,color,kids,created_at) VALUES(?,?,?,?,?)',id,id,'blue',Number(id==='kid'),'2026');
-  new Recommendations(db,{enabled:true,ensureDetail:async()=>{}}); // Owns feedback schema.
+  const catalog = new Catalog(db);
+  new Recommendations(catalog,{enabled:true,titleRefreshing:()=>false,warmRecommendationTitle:async()=>{}}); // Owns feedback schema.
   const configure=(profile:string,value:Record<string,unknown>)=>db.run('INSERT OR REPLACE INTO settings VALUES(?,?)',profile,JSON.stringify(value));
   const tmdb={shortPopular:async(category:'movie'|'series'|'anime')=>Array.from({length:20},(_,n)=>({key:`movie:${n+1}`,kind:'movie' as const,tmdbId:n+1,title:`Title ${n+1}`,category,href:'/search',reason:'popular' as const})),enabled:true,configurationRevision:0,shortTrailers:async()=>{calls++;return {adult:false,trailers:['AAAAAAAAAAA']};}};
   const recommendations={get:()=>({status:'ready' as const,items:[1,2,3].map(id=>({genreIds:[18],id,kind:'movie' as const,key:`movie:${id}`,title:`Title ${id}`,reason:'personal',href:'/ignored'}))})};
   const youtube={check:async(trailers:unknown[])=>({trailers:trailers as string[],checked:false})};
-  const shorts=new Shorts(db,tmdb,recommendations,youtube,()=>now);
+  const shorts=new Shorts(catalog,tmdb,recommendations,youtube,()=>now,search);
   t.after(async()=>{shorts.close();db.close();await rm(dir,{recursive:true,force:true});});
   return {db,tmdb,recommendations,shorts,configure,calls:()=>calls,advance:(days:number)=>{now+=days*DAY;}};
 }
@@ -88,6 +90,34 @@ test('trailers coalesce and cache; changing metadata config or disabling invalid
   const pending=f.shorts.trailers('viewer','movie:2');f.configure('viewer',{shortsEnabled:false});release({adult:false,trailers:['AAAAAAAAAAA']});
   await assert.rejects(pending,{error:'shorts-disabled'});
 });
+test('consecutive shorts requests see the upgraded trailers as soon as the legacy row is rewritten', async t => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'moa-shorts-refresh-'));
+  const response = Promise.withResolvers<Response>();
+  const old = 'O'.repeat(11), korean = 'K'.repeat(11);
+  let calls = 0;
+  const { app, db } = await buildApp({dataDir: dir, mediaRoot: dir, webDir: dir}, false, {
+    tmdb: {token: 'fixture', fetch: async () => { calls++; return response.promise; }}, youtube: {},
+  });
+  t.after(async () => { await app.close(); await rm(dir, {recursive: true}); });
+  const viewer = (await app.inject({method:'POST', url:'/api/profiles', payload:{name:'Viewer'}})).json().id;
+  db.run('INSERT OR REPLACE INTO settings VALUES(?,?)', viewer, JSON.stringify({shortsEnabled:true}));
+  db.run("INSERT INTO tmdb_titles VALUES('movie',10,?,?,?)", JSON.stringify({title:'Example',adult:false}), JSON.stringify({trailers:[old]}), Date.now());
+  const trailers = async () => {
+    const result = await app.inject({url:'/api/shorts/movie:10/trailers', headers:{'x-moa-profile':viewer}});
+    assert.equal(result.statusCode, 200, result.body);
+    return result.json().trailers;
+  };
+  assert.deepEqual(await trailers(), [old]);
+  response.resolve(Response.json({title:'Example', adult:false, videos:{results:[
+    {key:korean, site:'YouTube', type:'Trailer', official:true, iso_639_1:'ko'},
+  ]}}));
+  await new Promise<void>(resolve => setImmediate(resolve));
+  const row = db.get("SELECT detail FROM tmdb_titles WHERE kind='movie' AND tmdb_id=10")!;
+  assert.deepEqual(JSON.parse(row.detail).trailers, [korean]);
+  assert.deepEqual(await trailers(), [korean]);
+  assert.equal(calls, 1);
+});
+
 test('routes require profile ownership and settings validate new controls',async t=>{
   const dir=await mkdtemp(path.join(tmpdir(),'moa-shorts-routes-'));
   const {app,db}=await buildApp({dataDir:dir,mediaRoot:dir,webDir:path.join(dir,'web'),requireAccount:true},false,{tmdb:{},youtube:{}});
@@ -163,4 +193,55 @@ test('transient failures expire in an hour; unavailable works have a minimum day
   assert.equal((await f.shorts.feed('other')).items.length,2);
   assert.throws(()=>f.shorts.failed('kid','movie:1','temporary'),{error:'shorts-restricted'});
   assert.throws(()=>f.shorts.failed('viewer','invalid','temporary'),{error:'invalid-shorts-failure'});
+});
+
+const tick = () => new Promise<void>(resolve => setImmediate(resolve));
+const searchTitle = {title:'별의 노래',year:2024,publishers:['Example Studios']};
+test('localized discovery never holds cold playback, shares one search and keeps the English fallback', async t => {
+  const gate = Promise.withResolvers<string>();
+  let calls = 0;
+  const f = await fixture(t, async target => { calls++; assert.deepEqual(target,{...searchTitle,kind:'movie'}); return gate.promise; });
+  f.tmdb.shortTrailers = async () => ({adult:false, search:searchTitle, englishFallback:'EEEEEEEEEEE', trailers:['AAAAAAAAAAA','EEEEEEEEEEE']});
+  for(const p of ['viewer','other','kid']) f.configure(p,{shortsEnabled:true});
+  const get = (key='movie:1', profile='viewer') => f.shorts.trailers(profile,key).then(v=>v.trailers);
+  const base = ['AAAAAAAAAAA','EEEEEEEEEEE'];
+  assert.deepEqual(await get(),base);
+  await tick();
+  assert.equal(calls,1);
+  f.advance(1/24);
+  assert.deepEqual(await get('movie:2'),base);
+  await tick();
+  assert.equal(calls,1);
+  gate.resolve('KKKKKKKKKKK');
+  await tick();
+  assert.deepEqual(await get('movie:1','other'),['KKKKKKKKKKK','EEEEEEEEEEE','AAAAAAAAAAA']);
+  await assert.rejects(get('movie:1','kid'),{error:'shorts-restricted'});
+  f.tmdb.shortTrailers = async () => ({adult:true,search:searchTitle,trailers:base});
+  assert.deepEqual(await get('movie:3'),[]);
+  await tick();
+  assert.equal(calls,1);
+});
+
+test('background discovery backs off after failures, caches misses and respects profile changes before dispatch',async t=>{
+  let calls=0;
+  const f=await fixture(t,async()=>{if(++calls===1)throw new Error('upstream unavailable'); return undefined;});
+  f.tmdb.shortTrailers=async()=>({adult:false, search:searchTitle, trailers:['AAAAAAAAAAA']});
+  f.configure('viewer',{shortsEnabled:true});
+  const get=(n:number)=>f.shorts.trailers('viewer','movie:'+n);
+  await get(1);await tick();
+  f.advance(1/1440);await get(2);await tick();assert.equal(calls,1);
+  f.advance(5/1440);await get(2);await tick();assert.equal(calls,2);
+  f.advance(1/24);await get(2);await tick();assert.equal(calls,2);
+  await get(3);f.configure('viewer',{shortsEnabled:false});await tick();assert.equal(calls,2);
+  f.advance(1);f.configure('viewer',{shortsEnabled:true});await get(2);await tick();assert.equal(calls,3);
+});
+
+test('feed discovers one upcoming eligible title without waiting for search',async t=>{
+  let calls=0;
+  const f=await fixture(t,async()=>{calls++;return 'KKKKKKKKKKK';});
+  f.tmdb.shortTrailers=async()=>({adult:false,search:searchTitle,trailers:['AAAAAAAAAAA']});
+  f.configure('viewer',{shortsEnabled:true,shortsMode:'personal'});
+  const feed=await f.shorts.feed('viewer');assert.equal(calls,0);
+  await tick();await tick();assert.equal(calls,1);
+  assert.deepEqual((await f.shorts.trailers('viewer',feed.items[2].key)).trailers,['KKKKKKKKKKK','AAAAAAAAAAA']);
 });

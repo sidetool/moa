@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type RefObject } from 'react';
 import { Airplay, Cast, Pause, Play, RotateCcw, RotateCw, X } from 'lucide-react';
 import type { PlaybackSession, SubtitleTrack } from '@moa/shared';
 import { Button } from '../../components/ui';
-import { api, currentProfileId } from '../../lib/api';
+import { api, currentProfileId, postProgress } from '../../lib/api';
 import { clock } from '../../lib/format';
 import { readTrack } from '../translation/subtitle-translation';
 import { loadCast, loadCastMedia, type CastMedia, type CastSdk } from './cast';
@@ -62,7 +62,7 @@ export function CastButton(props: Props) {
       setRemote({ name: sdk.context.getCurrentSession()?.getCastDevice().friendlyName || 'Chromecast', time: player.currentTime, duration: player.duration, paused: player.isPaused, volume: player.volumeLevel });
       if (viewingProfile === currentProfileId() && !session.live && player.duration > 0 && Math.abs(player.currentTime - progressAt.current) >= 10) {
         progressAt.current = player.currentTime;
-        void api('/progress', { method: 'POST', body: { episodeId: session.episodeId, watchRevision: session.watchRevision, continueVisibility: session.continueVisibility, position: player.currentTime, duration: player.duration } }).catch(() => {});
+        void postProgress(session, { position: player.currentTime, duration: player.duration }, false).catch(() => {});
       }
     };
     sdk.controller.addEventListener(sdk.event, update);

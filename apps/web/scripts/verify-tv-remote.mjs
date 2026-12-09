@@ -113,10 +113,22 @@ try {
     const start=await p.locator('video').evaluate(v=>v.currentTime);
     await p.keyboard.press('ArrowRight');assert.equal(await p.evaluate(()=>document.activeElement.getAttribute('aria-label')),'10초 앞으로');
     await p.keyboard.press('Enter');assert.ok(await p.locator('video').evaluate(v=>v.currentTime)>=start+9);
-    await p.locator('.seek').focus();await p.keyboard.press('ArrowRight');
-    // Remote seeks preview on the bar and land once the presses stop.
-    assert.ok(await p.locator('video').evaluate(v=>v.currentTime)<start+19,'Seek waits for the presses to stop');
-    await p.waitForFunction(s=>document.querySelector('video').currentTime>=s+19,start);
+    await p.locator('.seek').focus();
+    await p.keyboard.down('ArrowRight');
+    assert.ok(await p.locator('video').evaluate(v=>v.currentTime)<start+19,'Held seek is previewed');
+    await p.keyboard.up('ArrowRight');
+    assert.ok(await p.locator('video').evaluate(v=>v.currentTime)>=start+19,'Release commits before the next input');
+    const heldStart=await p.locator('video').evaluate(v=>v.currentTime);
+    await p.keyboard.down('ArrowRight');
+    await p.waitForTimeout(160);
+    await p.keyboard.down('ArrowRight');
+    assert.equal(await p.locator('video').evaluate(v=>v.currentTime),heldStart);
+    await p.keyboard.up('ArrowRight');
+    assert.ok(await p.locator('video').evaluate(v=>v.currentTime)>=heldStart+19);
+    const fallbackStart=await p.locator('video').evaluate(v=>v.currentTime);
+    await p.keyboard.down('ArrowRight');
+    await p.waitForFunction(s=>document.querySelector('video').currentTime>=s+9,fallbackStart);
+    await p.keyboard.up('ArrowRight');
     await p.keyboard.press('Escape');await p.waitForFunction(()=>document.querySelector('.player.is-idle'));
     const idleStart=await p.locator('video').evaluate(v=>v.currentTime);
     await p.keyboard.press('ArrowRight');await p.waitForFunction(()=>document.activeElement?.classList.contains('seek'));

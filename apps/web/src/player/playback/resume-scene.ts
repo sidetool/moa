@@ -1,8 +1,10 @@
-import { MAX_RESUME_SCENE_LENGTH, type ResumeSceneUpload, type Settings } from '@moa/shared';
+import { MAX_RESUME_SCENE_LENGTH, RESUME_SCENE_HEIGHT, RESUME_SCENE_WIDTH, type ResumeSceneUpload, type Settings } from '@moa/shared';
 
 const PREFIX = 'moa.resumeScene:';
 const LOGOUT = 'moa.resumeSceneLogout';
 const CHANGE = 'moa:resume-scene-changed';
+/** Same-tab scene changes: a forgotten history entry, a purge or a sign-out. */
+export const RESUME_SCENES_CHANGED = CHANGE;
 
 function purgeScenes(generation: string) {
   try {
@@ -51,8 +53,12 @@ function localFrame(video: HTMLVideoElement) {
     && !(video as HTMLVideoElement & { webkitCurrentPlaybackTargetIsWireless?: boolean }).webkitCurrentPlaybackTargetIsWireless;
 }
 
-function drawStill(video: HTMLVideoElement, canvas: HTMLCanvasElement) {
-  const scale = Math.min(320 / video.videoWidth, 180 / video.videoHeight, 1);
+// Seek previews stay small; resume stills fill a Continue Watching card.
+const PREVIEW = { width: 320, height: 180 };
+const RESUME = { width: RESUME_SCENE_WIDTH, height: RESUME_SCENE_HEIGHT };
+
+export function drawStill(video: HTMLVideoElement, canvas: HTMLCanvasElement, box = PREVIEW) {
+  const scale = Math.min(box.width / video.videoWidth, box.height / video.videoHeight, 1);
   const width = Math.max(1, Math.round(video.videoWidth * scale)), height = Math.max(1, Math.round(video.videoHeight * scale));
   if (canvas.width !== width) canvas.width = width;
   if (canvas.height !== height) canvas.height = height;
@@ -61,10 +67,28 @@ function drawStill(video: HTMLVideoElement, canvas: HTMLCanvasElement) {
   context.drawImage(video, 0, 0, width, height);
   return true;
 }
-function encodeStill(canvas: HTMLCanvasElement) {
-  for (const quality of [0.65, 0.4]) {
+function encodeStill(canvas: HTMLCanvasElement, maxLength = MAX_RESUME_SCENE_LENGTH, qualities = [0.65, 0.4]) {
+  for (const quality of qualities) {
     const image = canvas.toDataURL('image/jpeg', quality);
-    if (image.startsWith('data:image/jpeg;base64,') && image.length <= MAX_RESUME_SCENE_LENGTH) return image;
+    if (image.startsWith('data:image/jpeg;base64,') && image.length <= maxLength) return image;
+  }
+}
+
+/** The sharpest still within `maxLength`: lower quality first, then smaller sizes for tight (exit)
+ *  budgets. Detailed or grainy frames often need the second step on exit; 3/4 size still beats 1/2. */
+function encodeResumeStill(canvas: HTMLCanvasElement, maxLength: number) {
+  const image = encodeStill(canvas, maxLength, [0.75, 0.6, 0.45, 0.35]);
+  if (image) return image;
+  for (const [scale, qualities] of [[0.75, [0.6, 0.45, 0.35]], [0.5, [0.65, 0.4]]] as const) {
+    const smaller = document.createElement('canvas');
+    smaller.width = Math.max(1, Math.round(canvas.width * scale));
+    smaller.height = Math.max(1, Math.round(canvas.height * scale));
+    const context = smaller.getContext('2d');
+    if (!context) return;
+    context.imageSmoothingQuality = 'high';
+    context.drawImage(canvas, 0, 0, smaller.width, smaller.height);
+    const fitted = encodeStill(smaller, maxLength, [...qualities]);
+    if (fitted) return fitted;
   }
 }
 
@@ -79,7 +103,7 @@ export function captureVideoStill(video: HTMLVideoElement, position: number): Vi
 
 /** Retain the displayed frame covering the integer Home will actually seek to. Only encode on a save. */
 export function sampleResumeSeconds(video: HTMLVideoElement) {
-  const slots = Array.from({ length: 2 }, () => ({ canvas: document.createElement('canvas'), second: -1, image: '' }));
+  const slots = Array.from({ length: 2 }, () => ({ canvas: document.createElement('canvas'), second: -1, image: '', budget: 0 }));
   let pending: { second: number; frame: number; dropped: number | undefined } | undefined;
   let lastTime: number | undefined;
   let callback: number | undefined;
@@ -92,7 +116,7 @@ export function sampleResumeSeconds(video: HTMLVideoElement) {
     slot.second = -1;
     slot.image = '';
     try {
-      if (!drawStill(video, slot.canvas)) return false;
+      if (!drawStill(video, slot.canvas, RESUME)) return false;
       if (confirmed) slot.second = second;
       return true;
     } catch { blocked = true; return false; }
@@ -128,15 +152,19 @@ export function sampleResumeSeconds(video: HTMLVideoElement) {
   video.addEventListener('seeked', atSeek);
   if (typeof video.requestVideoFrameCallback === 'function') callback = video.requestVideoFrameCallback(onFrame);
   return {
-    sceneFor(position: number): ResumeSceneUpload | undefined {
+    /** `maxLength` bounds the data URL, e.g. to fit a keepalive request on exit. */
+    sceneFor(position: number, maxLength = MAX_RESUME_SCENE_LENGTH): ResumeSceneUpload | undefined {
       if (!localFrame(video) || blocked) return;
       const second = Math.floor(position), slot = slots[second % 2];
       if (second === position && video.currentTime === position) draw(second, true);
       if (slot.second !== second) return;
       try {
-        const image = slot.image || encodeStill(slot.canvas);
+        // An encoding chosen under an equal or larger budget is already the sharpest one that fits.
+        const reusable = slot.image && slot.image.length <= maxLength && slot.budget >= maxLength;
+        const image = reusable ? slot.image : encodeResumeStill(slot.canvas, maxLength);
         if (image) {
           slot.image = image;
+          slot.budget = maxLength;
           return { second, image };
         }
       } catch { blocked = true; } // A protected/tainted surface cannot be read back.

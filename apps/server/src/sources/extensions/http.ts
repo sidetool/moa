@@ -259,6 +259,7 @@ async function compatibilityRequest(
         statusCode: response.statusCode ?? 0,
         headers: response.headers,
         url: url.href,
+        ...(n > 0 && { redirected: true }),
         contentType: type,
       };
     } finally {

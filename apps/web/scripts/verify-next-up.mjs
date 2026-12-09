@@ -14,6 +14,9 @@ const browser = await chromium.launch({ executablePath: process.env.MOA_BROWSER_
 const ending = { source: 'aniskip', creditsStart: 1320, creditsEnd: 1440 };
 try {
   for (const scenario of [
+    { name: 'preparation is consumed once by automatic next', at: 1351, lead: 90, auto: true, preparation: 'ready' },
+    { name: 'preparation can decline without delaying the next POST', at: 1351, lead: 90, auto: true, preparation: 'declined' },
+    { name: 'preparation released when viewer rewinds before the acknowledgement', at: 1346, lead: 90, preparation: 'rewind' },
     { name: 'unmarked anime does not skip at 22 minutes', at: 1321 },
     { name: 'intro-only markers do not authorize early transition', at: 1321, markers: { source: 'aniskip', introStart: 0, introEnd: 90 } },
     { name: 'unmarked history resume stays on its episode', resume: 1351 },
@@ -57,7 +60,12 @@ try {
   ].filter(scenario => !process.env.MOA_NEXT_SCENARIO || scenario.name.includes(process.env.MOA_NEXT_SCENARIO))) {
     const context = await browser.newContext({ viewport: { width: scenario.width ?? 390, height: 844 }, hasTouch: !scenario.width });
     await context.addInitScript(remote => { localStorage.setItem('moa.profile', 'test'); localStorage.setItem('moa.remoteMode', remote ? 'on' : 'off'); }, scenario.cancel?.startsWith('remote') || scenario.remote === true);
-    const sessions = [], errors = [];
+    const sessions = [], errors = [], prepared = [], retired = [];
+    let acknowledge, signalPrepare, signalRetire, signalNext;
+    const acknowledged = new Promise(resolve => { acknowledge = resolve; });
+    const prepareRequest = new Promise(resolve => { signalPrepare = resolve; });
+    const retiredRequest = new Promise(resolve => { signalRetire = resolve; });
+    const nextRequest = new Promise(resolve => { signalNext = resolve; });
     let releaseMarkers;
     const pendingMarkers = new Promise(resolve => { releaseMarkers = resolve; });
     await context.route('**/*', async route => {
@@ -70,8 +78,16 @@ try {
       }
       if (!url.pathname.startsWith('/api/')) return route.continue();
       const json = value => route.fulfill({ json: value });
+      if (url.pathname === '/api/playback/prepare') {
+        prepared.push(request.postDataJSON().episodeId); signalPrepare();
+        if (scenario.preparation === 'rewind') await acknowledged;
+        return json(scenario.preparation === 'declined' ? { prepareId: null } : { prepareId: 'ticket', expiresAt: Date.now() + 15_000 });
+      }
+      if (url.pathname === '/api/playback/prepare/ticket' && request.method() === 'DELETE') {
+        retired.push('ticket'); signalRetire(); return route.fulfill({ status: 204 });
+      }
       if (url.pathname === '/api/playback' && request.method() === 'POST') {
-        const body = request.postDataJSON(); sessions.push(body.episodeId);
+        const body = request.postDataJSON(); sessions.push(body.episodeId); if (body.episodeId === 'ep2') signalNext(body);
         const nextEpisode = body.episodeId === 'ep' ? 'ep2' : scenario.resetTimer && body.episodeId === 'ep2' ? 'ep3' : null;
         return json({ sessionId: `session-${sessions.length}`, episodeId: body.episodeId, episodeLabel: body.episodeId, mediaId: 'm', mediaTitle: 'Next-up fixture', mediaType: 'anime', mode: 'direct', mime: 'video/mp4', url: '/fixture/video.mp4', duration: 1440, startPosition: body.startPosition ?? (body.episodeId === 'ep' ? scenario.resume ?? 0 : 0), resumeFromHistory: Boolean(scenario.resume), subtitles: [], audioTracks: [], next: nextEpisode ? { episodeId: nextEpisode, label: nextEpisode, title: '다음 회차' } : null, markers: scenario.markers });
       }
@@ -88,7 +104,7 @@ try {
     page.setDefaultTimeout(12000);
     page.on('pageerror', error => errors.push(String(error)));
     try {
-      await page.goto(`${base}/watch/ep${scenario.resume ? '' : '?t=0'}`);
+      await page.goto(`${base}/watch/ep${scenario.resume ? '' : '?t=0'}`, { timeout: 90000 });
       await page.waitForFunction(() => { const video = document.querySelector('.player-video'); return video?.readyState >= 2 && !video.paused; });
       if (scenario.cancel === 'volumeEscape') {
         for (let move = 0; move < 25 && !(await page.locator('.volume input:focus').count()); move++) await page.keyboard.press('Tab');
@@ -104,7 +120,15 @@ try {
         assert.equal(await page.locator('.volume input:focus').count(), 1, 'real remote navigation must reach volume before the card appears');
       }
       if (scenario.at) await page.locator('.player-video').evaluate((video, at) => { video.currentTime = at; }, scenario.at);
-      if (scenario.auto) {
+      if (scenario.preparation === 'rewind') {
+        await Promise.race([prepareRequest, page.waitForTimeout(3000).then(() => { throw Error('missing prepare'); })]);
+        await page.locator('.player-video').evaluate(v => { v.currentTime = 10; });
+        await page.waitForFunction(() => document.querySelector('video')?.currentTime < 12 && !document.querySelector('video')?.seeking);
+        acknowledge();
+        await Promise.race([retiredRequest, page.waitForTimeout(3000).then(() => { throw Error('missing retirement'); })]);
+        assert.deepEqual(retired, ['ticket']);
+        assert.deepEqual(sessions, ['ep']);
+      } else if (scenario.auto) {
         if (!scenario.pending) {
           await page.locator('.next-countdown').waitFor();
           if (!scenario.crossesEnd) await page.locator('.next-card').getByRole('button', { name: scenario.markers?.creditsStart !== undefined ? '엔딩 보기' : '계속 보기', exact: true }).waitFor();
@@ -261,6 +285,14 @@ try {
           assert.deepEqual(sessions, ['ep']);
         } else await page.waitForURL('**/watch/ep2');
       }
+      if (scenario.preparation) {
+        assert.deepEqual(prepared, ['ep2']);
+        if (scenario.auto) {
+          const body = await Promise.race([nextRequest, page.waitForTimeout(3000).then(() => { throw Error('missing next POST'); })]);
+          assert.equal(body.prepareId, scenario.preparation === 'ready' ? 'ticket' : undefined);
+          assert.deepEqual(retired, []);
+        }
+      }
       assert.deepEqual(errors, []);
       console.log(`PASS: ${scenario.name}`);
     } catch (error) {
@@ -269,6 +301,6 @@ try {
         return { title: document.querySelector('.player-title')?.textContent, time: video?.currentTime, paused: video?.paused, ended: video?.ended, card: document.querySelector('.next-card')?.textContent, focus: document.activeElement?.className };
       }).catch(() => null) });
       throw error;
-    } finally { releaseMarkers(); await context.close(); }
+    } finally { acknowledge(); releaseMarkers(); await context.close(); }
   }
 } finally { await browser.close(); await web.close(); }

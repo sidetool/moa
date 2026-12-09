@@ -15,7 +15,7 @@ import { runCommand } from './skip-markers/process.js';
 import { SubtitleCache } from '../subtitles/service.js';
 import { vodInitialization } from './hls.js';
 import type { OnlineSubtitles } from '../subtitles/online.js';
-import type { Enrichment } from './enrichment.js';
+import type { Enrichment, MarkerFile } from './enrichment.js';
 
 export function playbackMode(file: string, probe: Probe, caps: ClientCapabilities, audio?: StreamInfo): PlaybackSession['mode'] {
   const video = videoStream(probe);
@@ -38,6 +38,7 @@ interface Run {
   peakSpeed: number;
 }
 export interface Session {
+  markerFile?: MarkerFile;
   response: PlaybackSession; root: string; profile: string; file: string; probe: Probe; audio?: StreamInfo; caps: ClientCapabilities;
   touched: number; dir: string; timeline: number[]; hardware: boolean; run?: Run; generation: number;
   segments: Map<number, string>; lock: Promise<void>; deleted: boolean; cursor: number;
@@ -100,7 +101,8 @@ export class Playback {
     const episodes = this.catalog.episodes(episode.media_id, profile);
     const next = episode.type === 'movie' ? undefined : episodes.find(e => episodeOrder(e, { season: episode.season, number: episode.number, id: episodeId }) > 0);
     const audioTracks: AudioTrack[] = audioStreams.map(a => ({ id: String(a.index), label: a.tags?.title || `${a.tags?.language || '오디오'} · ${a.codec_name} ${a.channels || 0}ch`, lang: a.tags?.language, default: a.index === audio?.index }));
-    const markers = await this.enrichment?.markers(episodeId);
+    const markerFile = !saved && episode.type !== 'movie' ? { path: record.path, size: record.size, mtime: record.mtime } : undefined;
+    const markers = markerFile && this.enrichment?.initialMarkers(episodeId, markerFile);
     const response: PlaybackSession = { supportsResumeScenes: true, ...(saved ? {saved:true} : {}), sessionId, episodeId, mediaId: episode.media_id, mediaTitle: this.db.displayTitle(episode.media_id, episode.media_title, episode.season), mediaType: playbackMediaType(this.db, episode.media_id, episode.type),
       ...(episode.type !== 'movie' ? { episodeTitle: episode.title, episodeLabel: `S${episode.season}:E${episode.number}` } : {}),
       previewSheet: { ...PREVIEW_SHEET, url: `${base}/preview-sheet` },
@@ -116,7 +118,7 @@ export class Playback {
     const dir = path.join(this.config.dataDir, 'sessions', sessionId); await mkdir(dir, { recursive: true });
     const afterPosition = timeline.findIndex(t => t > position);
     const cursor = afterPosition < 0 ? timeline.length - 1 : Math.max(0, afterPosition - 1);
-    this.sessions.set(sessionId, { response, root, profile, file, probe, audio, caps, touched: Date.now(), dir, timeline, hardware: this.db.settings(profile).hardwareTranscoding, generation: 0, segments: new Map(), lock: Promise.resolve(), deleted: false, cursor, maxAheadSeconds: 0, subtitleSources, fontSources });
+    this.sessions.set(sessionId, { response, markerFile, root, profile, file, probe, audio, caps, touched: Date.now(), dir, timeline, hardware: this.db.settings(profile).hardwareTranscoding, generation: 0, segments: new Map(), lock: Promise.resolve(), deleted: false, cursor, maxAheadSeconds: 0, subtitleSources, fontSources });
     return response;
   }
   private async keyframes(file: string, probe: Probe, record: Record<string, any>): Promise<number[]> {

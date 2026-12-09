@@ -1,22 +1,12 @@
-import { MAX_RESUME_SCENE_LENGTH, PROFILE_HEADER, type ProgressUpdate } from "@moa/shared";
+import { MAX_RESUME_SCENE_LENGTH, PROFILE_HEADER, type PlaybackSession, type Profile, type ProgressUpdate } from "@moa/shared";
 import { transformPluginCatalog } from '../features/plugins/plugin-hooks';
 import { clearResumeScenes } from '../player/playback/resume-scene';
 import { deviceId } from './device-id';
+import { PROFILE_CHANGED, currentProfileId, setCurrentProfileId } from "./current-profile";
 
 export const hasLoginGate = document.querySelector('meta[name="moa-auth"]')?.getAttribute("content") === "enabled";
 
-const PROFILE_KEY = "moa.profile";
-
-export function currentProfileId(): string | null {
-  try { return localStorage.getItem(PROFILE_KEY); } catch { return null; }
-}
-
-export function setCurrentProfileId(id: string | null) {
-  try {
-    if (id) localStorage.setItem(PROFILE_KEY, id);
-    else localStorage.removeItem(PROFILE_KEY);
-  } catch { /* private mode */ }
-}
+export { PROFILE_CHANGED, currentProfileId, setCurrentProfileId };
 
 export class ApiError extends Error {
   constructor(public status: number, public code: string, message?: string) {
@@ -26,25 +16,43 @@ export class ApiError extends Error {
 
 type Json = Record<string, unknown> | unknown[];
 
-type ApiInit = { method?: string; body?: Json; signal?: AbortSignal; keepalive?: boolean; profileId?: string };
+type ApiInit = { method?: string; body?: Json; signal?: AbortSignal; keepalive?: boolean; profileId?: string; detailIntent?: boolean };
 export const api = <T>(path: string, init: ApiInit = {}) => request<T>(`/api${path}`, init, false);
 export const authApi = <T>(path: string, init: ApiInit = {}) => request<T>(`/__moa/api${path}`, init, true);
 
-// Keep progress small enough to survive pagehide even when another player's exit request is in flight.
+// Browsers cap in-flight keepalive bodies at 64 KiB in total; progress keeps a little room for small
+// requests (settings, shorts). A second exit save already in flight drops its still instead.
+const KEEPALIVE_PROGRESS_BYTES = 60 * 1024;
+const SMALL_SCENE_LENGTH = 56 * 1024;
+const smallSceneSessions = new WeakSet<PlaybackSession>();
 let pendingProgressBytes = 0;
-export async function postProgress(update: ProgressUpdate, keepalive: boolean) {
-  const body = { ...update };
+
+export function progressSceneLimit(session: PlaybackSession, keepalive: boolean) {
+  return keepalive || smallSceneSessions.has(session) ? SMALL_SCENE_LENGTH : MAX_RESUME_SCENE_LENGTH;
+}
+
+export async function postProgress(session: PlaybackSession, update: Pick<ProgressUpdate, 'position' | 'duration' | 'scene'>, keepalive: boolean) {
+  const { episodeId, watchRevision, continueVisibility } = session;
+  const body = { ...update, episodeId, watchRevision, continueVisibility };
   let bytes = 0;
-  if (keepalive) {
+  if (keepalive || smallSceneSessions.has(session)) {
     bytes = new Blob([JSON.stringify(body)]).size;
-    if (body.scene && pendingProgressBytes + bytes > 48 * 1024) {
+    if (body.scene && bytes + (keepalive ? pendingProgressBytes : 0) > KEEPALIVE_PROGRESS_BYTES) {
       delete body.scene;
       bytes = new Blob([JSON.stringify(body)]).size;
     }
-    pendingProgressBytes += bytes;
   }
-  try { await api('/progress', { method: 'POST', body, keepalive }); }
-  finally { pendingProgressBytes -= bytes; }
+  if (keepalive) pendingProgressBytes += bytes;
+  try {
+    // Register keepalive with fetch during pagehide itself, while the document is still alive.
+    await api('/progress', { method: 'POST', body, keepalive });
+  } catch (error) {
+    // Retrying this position can race a newer save (including a backwards seek).
+    if (error instanceof ApiError && error.status === 413) smallSceneSessions.add(session);
+    throw error;
+  } finally {
+    if (keepalive) pendingProgressBytes -= bytes;
+  }
 }
 
 export async function fetchResumeScene(path: string, profile: string, signal: AbortSignal) {
@@ -79,6 +87,7 @@ async function request<T>(path: string, init: ApiInit, auth: boolean): Promise<T
   const headers: Record<string, string> = { Accept: "application/json", 'X-Moa-Device': deviceId() };
   const profile = init.profileId ?? currentProfileId();
   if (profile && !auth) headers[PROFILE_HEADER] = profile;
+  if (init.detailIntent) headers['X-Moa-Detail-Intent'] = '1';
   const mutation = !['GET', 'HEAD'].includes(init.method ?? 'GET');
   if (auth) headers['X-Moa-Request'] = '1';
   const body = init.body ?? (auth && mutation ? {} : undefined);
@@ -92,9 +101,20 @@ async function request<T>(path: string, init: ApiInit, auth: boolean): Promise<T
     credentials: "same-origin"
   });
   if (response.status === 204) return undefined as T;
+  if (!response.ok && init.detailIntent) throw new ApiError(response.status, 'detail-intent-unavailable');
   if (!response.ok) await handleError(response, profile);
   const data = await response.json().catch(() => ({}));
   return (!auth && currentProfileId() === profile ? await transformPluginCatalog(path, data, profile) : data) as T;
+}
+
+/** Replace a profile's picture with an already cropped image. The response is the updated profile. */
+export async function uploadProfilePhoto(id: string, image: Blob): Promise<Profile> {
+  const profile = currentProfileId();
+  const headers: Record<string, string> = { Accept: "application/json", "Content-Type": image.type || "image/jpeg", 'X-Moa-Device': deviceId() };
+  if (profile) headers[PROFILE_HEADER] = profile;
+  const response = await fetch(`/api/profiles/${encodeURIComponent(id)}/photo`, { method: "PUT", headers, body: image, credentials: "same-origin" });
+  if (!response.ok) await handleError(response, profile);
+  return response.json() as Promise<Profile>;
 }
 
 async function handleError(response: Response, profile: string | null): Promise<never> {

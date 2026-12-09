@@ -90,6 +90,8 @@ export interface MediaCard {
   provider: ProviderRef;
   /** Number of episodes for series/anime. */
   episodeCount?: number;
+  /** Stored episodes near the play target for the linked detail edition. */
+  episodePreview?: { season: number; episodes: Episode[]; playTarget: MediaDetail["playTarget"] };
   /** Available episodes after the latest watched episode, never premiere schedules. */
   unseenEpisodeCount?: number;
   /** Last observed source episode-list change, independent of metadata refresh. */
@@ -221,11 +223,14 @@ export interface SearchGroup { provider: ProviderRef; items: (MediaCard & { genr
 // POST   /api/progress                 ProgressUpdate -> EpisodeProgress
 //   Marks completed when position >= 90% of duration or < 120s remain.
 
-export const MAX_RESUME_SCENE_LENGTH = 32 * 1024;
+/** Resume stills fill a phone-width Continue Watching card without visible upscaling blocks. */
+export const RESUME_SCENE_WIDTH = 640;
+export const RESUME_SCENE_HEIGHT = 360;
+export const MAX_RESUME_SCENE_LENGTH = 128 * 1024;
 export interface ResumeSceneUpload {
   /** Integer media time of the captured frame. Must equal floor(position). */
   second: number;
-  /** JPEG data URL, up to MAX_RESUME_SCENE_LENGTH characters and 320×180 pixels. */
+  /** JPEG data URL, up to MAX_RESUME_SCENE_LENGTH characters and RESUME_SCENE_WIDTH×RESUME_SCENE_HEIGHT pixels. */
   image: string;
 }
 export type WatchStatusUpdate =
@@ -387,6 +392,8 @@ export interface PlaybackSession {
   previewSheet?: { url: string; interval: number; columns: number; rows: number; width: number; height: number };
   /** APK process must stay alive; client sends heartbeats while paused and can recreate an expired session once. */
   runtimeDependent?: boolean;
+  /** The first upstream media request may need a fresh extraction for this selection. */
+  reusedCandidate?: boolean;
   sessionId: string;
   episodeId: string;
   /** Shown in the player's title bar. */

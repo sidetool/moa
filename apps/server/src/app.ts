@@ -12,7 +12,7 @@ import { config as makeConfig, type Config } from './config.js';
 import { Store } from './db.js';
 import { registerDownloadRoutes } from './downloads/routes.js';
 import { Downloads } from './downloads/service.js';
-import { params } from './http.js';
+import { params, requestDevice } from './http.js';
 import { registerLibraryRoutes } from './library/routes.js';
 import { Library } from './library/service.js';
 import { AniListClient } from './metadata/anilist-client.js';
@@ -43,6 +43,7 @@ import { registerSettingsRoutes } from './profiles/settings.js';
 import { NativeShorts, ytDlpExtractor } from './shorts/native.js';
 import { registerShortsRoutes } from './shorts/routes.js';
 import { Shorts } from './shorts/service.js';
+import { searchKoreanTrailer } from './shorts/korean-trailer.js';
 import { registerSourceRoutes } from './sources/routes.js';
 import { Sources } from './sources/service.js';
 import { SubtitleLibrary } from './subtitles/library.js';
@@ -87,7 +88,7 @@ export async function buildApp(overrides: Partial<Config> = {}, logger = true, s
   const nativeShorts = new NativeShorts(cfg.shortsExtractor ? ytDlpExtractor(cfg.shortsExtractor, {mode: cfg.shortsExtractorMode}) : undefined);
   catalog.metadata = tmdb.enabled;
   const anilist = new AniListClient(services.reviews?.fetch);
-  const recommendations = new Recommendations(db, tmdb, Date.now, new AniListRecommendations(q=>tmdb.search(q),undefined,Date.now,anilist));
+  const recommendations = new Recommendations(catalog, tmdb, Date.now, new AniListRecommendations(q=>tmdb.search(q),undefined,Date.now,anilist));
   const groups = new TitleGroups(catalog);
   const franchises = new Franchises(catalog, groups, sources, tmdb);
   // Session tokens live only in memory. Remove their obsolete segments after a restart.
@@ -158,6 +159,7 @@ export async function buildApp(overrides: Partial<Config> = {}, logger = true, s
       if (typeof header !== 'string' || !db.get('SELECT id FROM profiles WHERE id=? AND account_id=?', header, req.moaAccount.id)) throw new ApiFailure(401, 'profile-required');
       req.moaProfile = header;
       pins.assert(header, req);
+      if (!sessionAsset && req.method !== 'DELETE') remotePlayback.preparations.profileChanged(req.moaAccount.id, header, requestDevice(req));
     }
     if (sessionAsset) {
       const sessionId = params(req).sessionId;
@@ -168,7 +170,9 @@ export async function buildApp(overrides: Partial<Config> = {}, logger = true, s
   });
   const watchlistRefresh = registerProfileRoutes(app, { db, cfg, pins, online, translations, remotePlayback, playback, recommendations, catalog, groups, sources });
   const discovery = new PluginDiscovery(db, tmdb);
-  const shorts = new Shorts(db, tmdb, recommendations, youtube);
+  const binary = cfg.shortsExtractor;
+  const shorts = new Shorts(catalog, tmdb, recommendations, youtube, Date.now, binary
+    ? (target, signal) => searchKoreanTrailer(binary, target, sources.proxy() ?? '', signal) : undefined);
   registerShortsRoutes(app, { db, shorts, nativeShorts, sources, pins, translations });
   registerWebsitePlugins(app, db, discovery,
     new PluginPeople(db, tmdb, Date.now, { catalog, groups }),
@@ -186,10 +190,10 @@ export async function buildApp(overrides: Partial<Config> = {}, logger = true, s
   registerTranslationRoutes(app, { jimaku, translations, subtitleLibrary });
 
   app.get('/api/health', async () => ({ ok: true, version: '0.1.0' }));
-  registerSettingsRoutes(app, { db });
+  registerSettingsRoutes(app, { db, onSettingsChange: (account, profile, device) => remotePlayback.settingsChanged(account, profile, device) });
   registerCatalogRoutes(app, { db, catalog, groups, tmdb, sources, franchises, youtube, pins });
   registerLibraryRoutes(app, { db, cfg, library, playback });
-  registerPlaybackRoutes(app, { db, catalog, sources, playback, remotePlayback, downloads, subtitleLibrary, online, translations, casting, enrichment, generalMarkers });
+  registerPlaybackRoutes(app, { db, pins, catalog, sources, playback, remotePlayback, downloads, subtitleLibrary, online, translations, casting, enrichment, generalMarkers });
   registerSubtitleRoutes(app, { subtitleLibrary, online, playback, remotePlayback });
   registerDownloadRoutes(app, { downloads });
   let web = false;

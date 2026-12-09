@@ -1,4 +1,5 @@
 import { CacheStats, type CacheOperation } from '../system/cache-stats.js';
+import { BackgroundDeferred } from './queue.js';
 import { Store } from '../db.js';
 import { ApiFailure } from '../util.js';
 
@@ -74,7 +75,7 @@ export class SourceReadCache {
       const pending=Promise.resolve().then(()=>loader(current,background)).then(value=>{current();if(policy.cache!==false)this.put(source,key,value);return value;}).catch(error=>{
         if(!this.signal.aborted && (this.revisions.get(source)||0)===revision) {
           if(error instanceof ApiFailure && error.error === 'source-filters-changed') this.db.run('DELETE FROM source_read_cache WHERE source_id=? AND cache_key=?',source,key);
-          else this.db.run('UPDATE source_read_cache SET retry=? WHERE source_id=? AND cache_key=?',this.clock()+30_000,source,key);
+          else if (!(error instanceof BackgroundDeferred)) this.db.run('UPDATE source_read_cache SET retry=? WHERE source_id=? AND cache_key=?',this.clock()+30_000,source,key);
         }
         throw error;
       }).finally(()=>{if(this.flights.get(identity)===pending)this.flights.delete(identity);});
@@ -86,7 +87,16 @@ export class SourceReadCache {
       return cached!.value;
     }
     this.stats?.cache(source,operation,'miss');
-    try{return await refresh();}
+    const joined = this.flights.has(identity);
+    try {
+      // A concurrent speculative caller can be denied before it starts. A reader
+      // that joined its flight still gets admission with its own priority.
+      return await refresh().catch(error => {
+        if (!joined || !(error instanceof BackgroundDeferred)) throw error;
+        current();
+        return refresh();
+      });
+    }
     catch(error){current();if(!policy.force && usable && policy.fallback!==false)return cached!.value;throw error;}
   }
   has(source:string,key:string) {

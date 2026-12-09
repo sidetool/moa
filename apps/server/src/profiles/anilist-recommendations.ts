@@ -3,6 +3,7 @@ import type { MetadataCandidate } from '@moa/shared';
 
 export interface AnimeSeed { kind:'tv'|'movie'; id:number; title:string; originalTitle?:string; year:number }
 interface Anime { id:number; type:string; format:string; isAdult:boolean; title:{native?:string;romaji?:string;english?:string}; startDate:{year?:number}; recommendations?:{nodes?:{rating:number;mediaRecommendation?:Anime}[]} }
+const seedKey = (seed: AnimeSeed) => JSON.stringify([seed.kind,seed.id,seed.year,seed.originalTitle||seed.title]);
 const names=(a:Anime)=>Object.values(a.title??{}).filter((s):s is string=>typeof s==='string'&&s.length>0&&s.length<=300);
 // Keep numerals/season qualifiers. No fuzzy franchise or season collapsing.
 const normalized=(s:string)=>s.normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]/gu,'');
@@ -23,26 +24,27 @@ const query=`query($search:String!,$format:MediaFormat!,$from:FuzzyDateInt!,$to:
 /** Optional, bounded public metadata lookup. No profile, history, source URL or account is sent. */
 export class AniListRecommendations {
   private cache=new Map<string,{until:number;items:MetadataCandidate[]}>();
-  private pending=false;
+  private pending?: string;
   private nextRequest=0;
   private closed=false;
   private abort?:AbortController;
   constructor(private search:(q:string)=>Promise<MetadataCandidate[]>,fetcher:typeof fetch=fetch,private now=Date.now,private client=new AniListClient(fetcher,now)){}
-  get busy(){return this.pending;}
+  get busy(){return this.pending !== undefined;}
+  refreshing(seed: AnimeSeed) { return this.pending === seedKey(seed); }
   close(){this.closed=true;this.abort?.abort();this.cache.clear();}
   lookup(seed:AnimeSeed):MetadataCandidate[]{
-    const key=JSON.stringify([seed.kind,seed.id,seed.year,seed.originalTitle||seed.title]);
+    const key=seedKey(seed);
     const cached=this.cache.get(key);
     if(cached&&cached.until>this.now())return cached.items;
     if(this.closed||this.pending||this.now()<this.nextRequest||!this.client.available)return [];
-    this.pending=true;this.nextRequest=this.now()+3000;
+    this.pending=key;this.nextRequest=this.now()+3000;
     const abort=new AbortController();this.abort=abort;
     void this.load(seed,AbortSignal.any([abort.signal,AbortSignal.timeout(10000)])).then(items=>{
       if(this.closed)return;
       this.cache.set(key,{items,until:this.now()+(items.length?6*3600_000:3600_000)});
       if(this.cache.size>128)this.cache.delete(this.cache.keys().next().value!);
     }).catch(()=>{if(!this.closed){this.cache.set(key,{items:[],until:this.now()+3600_000});if(this.cache.size>128)this.cache.delete(this.cache.keys().next().value!);}})
-      .finally(()=>{this.pending=false;if(this.abort===abort)this.abort=undefined;});
+      .finally(()=>{this.pending=undefined;if(this.abort===abort)this.abort=undefined;});
     return [];
   }
   private async load(seed:AnimeSeed,signal:AbortSignal):Promise<MetadataCandidate[]>{

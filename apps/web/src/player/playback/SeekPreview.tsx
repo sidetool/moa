@@ -1,19 +1,18 @@
-import { useEffect, useRef, useState, useSyncExternalStore, type CSSProperties } from 'react';
-import type Hls from 'hls.js';
+import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type CSSProperties } from 'react';
 import { PROFILE_HEADER, type PlaybackSession } from '@moa/shared';
 import { Spinner } from '../../components/ui';
 import { currentProfileId } from '../../lib/api';
 import { cx } from '../../lib/format';
-import { hasPreviewFragments, previewBufferedLevel, previewFragmentOptions } from './preview-fragments';
-import { captureVideoStill } from './resume-scene';
+import { EXACT_SECONDS, NEAR_SECONDS, gestureDecoder } from './seek-preview-decoder';
+import { previewNative, previewPlayback } from './preview-playlists';
+import type { sourceTrack } from './preview-source-track';
+import type { ReadyFrame } from './seek-preview-surface';
 import type { SeekFrames } from './seek-frames';
 
 const DWELL_MS = 180;
-const EXACT_SECONDS = .001;
+const MP4_DWELL_MS = 120; // MP4 starts its only seek after the pointer rests.
 // Only a frame stored for the exact requested time is final; 1ms away can already be across a cut.
 const FINAL_SECONDS = 0;
-// After the dwell a stand-in must be within one sheet cell, or the cache's nearby window without a sheet.
-const NEAR_SECONDS = 8;
 class PreviewBusy extends Error {}
 
 async function jpeg(url: string, signal: AbortSignal, limit: number) {
@@ -40,99 +39,16 @@ async function jpeg(url: string, signal: AbortSignal, limit: number) {
   }
 }
 
-// The preview video has its own decoder. A successful readback releases it immediately
-// after at most one nearby frame from media it has already buffered.
-function decodePreview(video: HTMLVideoElement, session: PlaybackSession, position: number, cache: SeekFrames, showVideo: () => void, failed: () => void) {
-  let hls: Hls | undefined;
-  let disposed = false;
-  let target = position;
-  let warming = false;
-  let timer: number;
-  const dispose = () => {
-    if (disposed) return;
-    disposed = true;
-    window.clearTimeout(timer);
-    video.removeEventListener('loadedmetadata', seek);
-    video.removeEventListener('loadeddata', loaded);
-    video.removeEventListener('seeked', loaded);
-    video.removeEventListener('error', fail);
-    hls?.destroy();
-    video.removeAttribute('src');
-    video.load();
-  };
-  const fail = () => {
-    if (disposed) return;
-    dispose();
-    if (!warming) failed();
-  };
-  const seek = () => {
-    if (!Number.isFinite(video.duration)) return;
-    // A different length on the preview rendition cannot supply this timestamp.
-    if (position > video.duration + EXACT_SECONDS) { fail(); return; }
-    target = Math.min(position, Math.max(0, video.duration - EXACT_SECONDS));
-    video.currentTime = target;
-  };
-  const loaded = () => {
-    if (disposed || video.seeking || video.readyState < 2 || Math.abs(video.currentTime - target) > EXACT_SECONDS) return;
-    window.clearTimeout(timer);
-    hls?.stopLoad();
-    // Key the sample by what was asked for. The currentTime tolerance and end clamp above still apply.
-    const frame = captureVideoStill(video, warming ? target : position);
-    if (!frame) {
-      if (warming) dispose();
-      else showVideo(); // A paused native frame still works when canvas readback is unavailable.
-      return;
-    }
-    cache.add(frame, true);
-    const neighbor = position + 4;
-    if (!warming && neighbor < video.duration && !cache.nearest(neighbor, FINAL_SECONDS, true)) {
-      for (let i = 0; i < video.buffered.length; i++) {
-        if (video.buffered.start(i) <= neighbor && neighbor + .25 < video.buffered.end(i)) {
-          warming = true;
-          target = neighbor;
-          timer = window.setTimeout(dispose, 350);
-          video.currentTime = neighbor;
-          return;
-        }
-      }
-    }
-    dispose();
-  };
-
-  timer = window.setTimeout(fail, 10_000);
-  video.addEventListener('loadedmetadata', seek);
-  video.addEventListener('loadeddata', loaded);
-  video.addEventListener('seeked', loaded);
-  video.addEventListener('error', fail);
-  void (async () => {
-    try {
-      const isHls = session.mime === 'application/vnd.apple.mpegurl' || /\.m3u8(?:\?|$)/i.test(session.url);
-      if (isHls && (hasPreviewFragments(session.sessionId) || !video.canPlayType('application/vnd.apple.mpegurl'))) {
-        const { default: HlsClass } = await import('hls.js');
-        if (disposed) return;
-        if (HlsClass.isSupported()) {
-          hls = new HlsClass({
-            ...previewFragmentOptions(session.sessionId, HlsClass.DefaultConfig.loader),
-            startPosition: position, startLevel: previewBufferedLevel(session.sessionId, position) ?? 0, maxBufferLength: 2, maxMaxBufferLength: 4,
-            backBufferLength: 0, maxBufferSize: 2 * 1024 * 1024
-          });
-          hls.on(HlsClass.Events.ERROR, (_, data) => { if (data.fatal) fail(); });
-          hls.loadSource(session.url);
-          hls.attachMedia(video);
-          return;
-        }
-        if (!video.canPlayType('application/vnd.apple.mpegurl')) { fail(); return; }
-      }
-      video.src = session.url;
-    } catch { fail(); }
-  })();
-  return dispose;
-}
-
-export function SeekPreview({ session, seconds, duration, cache }: { session: PlaybackSession; seconds: number; duration: number; cache: SeekFrames }) {
+export function SeekPreview({ session, seconds, duration, cache, buffering }: { session: PlaybackSession; seconds: number; duration: number; cache: SeekFrames; buffering: boolean }) {
   const video = useRef<HTMLVideoElement>(null);
+  const canvas = useRef<HTMLCanvasElement>(null);
+  const trackCanvas = useRef<HTMLCanvasElement>(null);
+  const track = useRef<ReturnType<typeof sourceTrack>>(undefined);
+  const updateTrack = useRef<(at: number) => void>(undefined);
+  const [trackTime, setTrackTime] = useState<number>();
   const at = Math.max(0, Math.min(seconds, duration - EXACT_SECONDS));
-  const [nativeAt, setNativeAt] = useState<number>();
+  const [ready, setReady] = useState<ReadyFrame>();
+  const decoder = useRef<ReturnType<typeof gestureDecoder> | null>(null);
   const [failedAt, setFailedAt] = useState<number>();
   const [settledAt, setSettledAt] = useState<number>();
   useSyncExternalStore(cache.subscribe, cache.version);
@@ -145,6 +61,54 @@ export function SeekPreview({ session, seconds, duration, cache }: { session: Pl
   const frame = precise ?? cache.nearest(at);
   const exact = Boolean(precise);
   const server = Boolean(sheet) || session.mode !== 'direct';
+  const yieldDecoder = !server && buffering;
+
+  useLayoutEffect(() => {
+    setReady(undefined);
+    setTrackTime(undefined);
+    setFailedAt(undefined);
+    if (server || yieldDecoder || !video.current || !canvas.current) return;
+    let disposed = false, attempted = false, latest = 0;
+    updateTrack.current = at => {
+      latest = at;
+      if (cache.nearest(at, 0, true)) return;
+      if (track.current) { track.current.update(at); return; }
+      if (attempted) return;
+      const playback = previewPlayback(session.sessionId);
+      const native = previewNative(session.sessionId);
+      if (!native && !playback) return;
+      attempted = true;
+      if (!native && !playback?.main.iframeVariants.length && !playback?.master.text.includes('#EXT-X-IMAGE-STREAM-INF:')) return;
+      void import('./preview-source-track').then(({ sourceTrack }) => {
+        if (disposed || !trackCanvas.current || cache.nearest(latest, 0, true)) return;
+        track.current = sourceTrack(session.sessionId, trackCanvas.current, setTrackTime, gesture.borrowVideo);
+        track.current?.update(latest);
+      }).catch(() => {});
+    };
+    const gesture = gestureDecoder(video.current, canvas.current, session, cache, setReady, setFailedAt,
+      at => track.current?.has(at) ?? false);
+    decoder.current = gesture;
+    return () => {
+      disposed = true;
+      updateTrack.current = undefined;
+      track.current?.dispose();
+      track.current = undefined;
+      gesture.dispose();
+      decoder.current = null;
+    };
+  }, [server, yieldDecoder, session, cache]);
+
+  useLayoutEffect(() => {
+    updateTrack.current?.(at);
+    setSettledAt(undefined);
+    setFailedAt(undefined);
+    decoder.current?.update(at, false);
+    const timer = window.setTimeout(() => {
+      setSettledAt(at);
+      decoder.current?.update(at, true);
+    }, decoder.current?.isMp4 ? MP4_DWELL_MS : DWELL_MS);
+    return () => window.clearTimeout(timer);
+  }, [at, yieldDecoder, cache, session]);
 
   useEffect(() => {
     if (!sheet || sheetImage || exact) return;
@@ -159,10 +123,8 @@ export function SeekPreview({ session, seconds, duration, cache }: { session: Pl
   }, [cache, sheet, sheetImage, index, exact]);
 
   useEffect(() => {
+    if (!server || settledAt !== at || cache.nearest(at, FINAL_SECONDS, true)) return;
     const abort = new AbortController();
-    let dispose: (() => void) | undefined;
-    setNativeAt(undefined);
-    setFailedAt(undefined);
     let retry: number | undefined;
     const fetchPrecise = (attempt: number) => {
       void jpeg(`/api/playback/${encodeURIComponent(session.sessionId)}/preview?at=${at}&exact=1`, abort.signal, 64 * 1024)
@@ -173,34 +135,35 @@ export function SeekPreview({ session, seconds, duration, cache }: { session: Pl
           else setFailedAt(at);
         });
     };
-    const timer = window.setTimeout(() => {
-      setSettledAt(at);
-      if (cache.nearest(at, FINAL_SECONDS, true)) return;
-      if (server) fetchPrecise(0);
-      else if (video.current) {
-        dispose = decodePreview(video.current, session, at, cache, () => setNativeAt(at), () => setFailedAt(at));
-      }
-    }, DWELL_MS);
-    return () => { window.clearTimeout(timer); window.clearTimeout(retry); abort.abort(); dispose?.(); };
-  }, [at, cache, session, server]);
+    fetchPrecise(0);
+    return () => { window.clearTimeout(retry); abort.abort(); };
+  }, [at, settledAt, cache, session, server]);
 
   const sheetDistance = sheet && sheetImage ? at - tile * sheet.interval : Infinity;
   const showSheet = sheet && sheetImage && (!frame || sheetDistance < Math.abs(frame.position - at)) && !exact;
-  const nativeReady = nativeAt === at;
+  const showTrack = !exact && ready?.exactAt !== at && trackTime !== undefined && track.current?.has(at) &&
+    (!frame || Math.abs(trackTime - at) <= Math.abs(frame.position - at));
+  const prepared = !exact && !showTrack && ready && (ready.exactAt === at ||
+    (Math.abs(ready.position - at) <= NEAR_SECONDS && (!frame || Math.abs(ready.position - at) < Math.abs(frame.position - at)))) ? ready : undefined;
   // Moving shows the nearby picture as is. Once the pointer rests, it only stands in, dimmed with a
   // spinner, until the exact frame replaces it; a distant one is dropped rather than shown as this time.
-  const waiting = settledAt === at && !exact && !nativeReady;
-  const nearbyAt = showSheet ? tile * sheet.interval : frame?.position;
+  const waiting = settledAt === at && !exact && prepared?.exactAt !== at;
+  const nearbyAt = exact ? at : showSheet ? tile * sheet.interval : frame?.position;
   const nearby = nearbyAt !== undefined && Math.abs(nearbyAt - at) <= (sheet ? sheet.interval : NEAR_SECONDS);
   const image = waiting && !nearby ? undefined : showSheet ? sheetImage : frame?.image;
   const style: CSSProperties | undefined = showSheet ? {
     position: 'absolute', width: `${sheet.columns * 100}%`, height: `${sheet.rows * 100}%`, maxWidth: 'none',
     left: `${-(tile % sheet.columns) * 100}%`, top: `${-Math.floor(tile % cells / sheet.columns) * 100}%`
   } : undefined;
-  if (failedAt === at && !exact) return null;
-  return <span className={cx("seek-preview", waiting && image && "is-approximate")} data-frame-time={nativeReady ? at : image ? nearbyAt : undefined} aria-hidden="true">
-    {image && !nativeReady && <img src={image} alt="" style={style} />}
-    {!server && <video ref={video} muted playsInline preload="metadata" style={{ position: 'absolute', opacity: nativeReady ? 1 : 0 }} />}
-    {(!image || waiting) && !nativeReady && <Spinner size={18} />}
+  const preparedTime = showTrack ? trackTime : prepared?.exactAt === at ? at : prepared?.position;
+  if (server && failedAt === at && !exact) return null;
+  return <span className={cx("seek-preview", waiting && (image || prepared || showTrack) && "is-approximate")} data-frame-time={preparedTime ?? (image ? nearbyAt : undefined)} style={failedAt === at && !exact && !showTrack ? { display: 'none' } : undefined} aria-hidden="true">
+    {image && !prepared && !showTrack && <img src={image} alt="" style={style} />}
+    {!server && <>
+      <video ref={video} muted playsInline preload="metadata" style={{ position: 'absolute', opacity: prepared?.surface === 'video' ? undefined : 0 }} />
+      <canvas ref={canvas} style={{ position: 'absolute', visibility: prepared?.surface === 'canvas' ? 'visible' : 'hidden' }} />
+      <canvas ref={trackCanvas} style={{ position: 'absolute', visibility: showTrack ? 'visible' : 'hidden' }} />
+    </>}
+    {((!image && !prepared && !showTrack) || waiting) && <Spinner size={18} />}
   </span>;
 }

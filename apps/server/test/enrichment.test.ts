@@ -120,7 +120,7 @@ test('season queue is serial, survives restart, cancels stale revisions and pres
     assert.equal(db.all("SELECT * FROM skip_analysis_jobs WHERE status='complete'").length, 2);
     const marker = db.get('SELECT * FROM episode_skip_markers WHERE episode_id=?', 'media-1')!;
     assert.equal(marker.file_size, old.size + 1); assert.equal(validMarkers(marker, old), null);
-    assert.equal((await enrichment.markers('media-1'))!.creditsEnd, 1420);
+    assert.equal(enrichment.initialMarkers('media-1', { path: old.path, size: old.size + 1, mtime: old.mtime })!.creditsEnd, 1420);
     enrichment.schedule(); await enrichment.pending; assert.equal(calls, 3);
     // Removing an episode changes season membership and invalidates every old season detection.
     db.run('DELETE FROM episodes WHERE id=?', 'media-3'); enrichment.schedule(); await enrichment.pending;
@@ -132,23 +132,93 @@ test('season queue is serial, survives restart, cancels stale revisions and pres
     restarted.schedule(); await restarted.pending; await restarted.close();
   } finally { online.close(); await enrichment.close(); db.close(); await rm(temp, { recursive: true, force: true }); }
 });
-test('AniSkip fills undetected intervals, creditsEnd reaches playback, manual wins and changed editions invalidate', async () => {
+test('local sessions return file markers immediately and resolve missing intervals against the same file revision', async t => {
   const temp = await mkdtemp(path.join(os.tmpdir(), 'moa-markers-')), root = path.join(temp, 'media'); await mkdir(root);
   let queries = 0;
+  let started!: () => void;
+  const secondLookup = new Promise<void>(resolve => { started = resolve; });
   const markers: SkipMarkers = { introStart: 5, introEnd: 95, creditsStart: 1320, creditsEnd: 1410, source: 'aniskip', confidence: .75 };
-  const env = await buildApp({ dataDir: temp, mediaRoot: root }, false, { subtitleClient: client, aniSkip: { async lookup(q) { queries++; assert.equal(q.episodeLength, 1500); return { match: null, intervals: [], markers }; } } });
+  const env = await buildApp({ dataDir: temp, mediaRoot: root }, false, { subtitleClient: client, aniSkip: { async lookup(q) {
+    queries++;
+    if (queries === 2) started();
+    assert.equal(q.episodeLength, 1499);
+    await new Promise(resolve => setTimeout(resolve, 800));
+    return { match: null, intervals: [], markers };
+  } } });
   try {
     await env.app.ready(); await populate(env.db, root);
     const p = (await env.app.inject({ method: 'POST', url: '/api/profiles', payload: { name: 'P' } })).json();
-    const session = (await env.app.inject({ method: 'POST', url: '/api/playback', headers: { 'x-moa-profile': p.id }, payload: { episodeId: 'media-1', capabilities: { h264: true, hevc: false, av1: false } } })).json();
-    assert.deepEqual(session.markers, { introStart: 5, introEnd: 95, creditsStart: 1320, creditsEnd: 1410, source: 'aniskip' });
+    const headers = { 'x-moa-profile': p.id }, capabilities = { h264: true, hevc: false, av1: false };
+    const open = async () => {
+      const result = await env.app.inject({ method: 'POST', url: '/api/playback', headers, payload: { episodeId: 'media-1', capabilities } });
+      assert.equal(result.statusCode, 200, result.body);
+      return result.json();
+    };
+    const get = async (session: string) => {
+      const result = await env.app.inject({ url: `/api/episodes/media-1/markers?duration=1499&sessionId=${session}`, headers });
+      assert.equal(result.statusCode, 200, result.body);
+      return result.json();
+    };
     const f = env.db.get('SELECT * FROM files')!;
-    env.db.run('INSERT INTO episode_skip_markers VALUES(?,?,?,?,?,?,?,?)', 'media-1', 'manual', JSON.stringify({ introStart: 10, introEnd: 100, source: 'manual', confidence: 1 }), f.path, f.size, f.mtime, null, Date.now());
-    const combined = await env.enrichment.markers('media-1'); assert.equal(combined!.introStart, 10); assert.equal(combined!.creditsEnd, 1410); assert.equal(combined!.source, 'manual');
+    const save = (source: string, ranges: object, mtime = f.mtime) => env.db.run('INSERT OR REPLACE INTO episode_skip_markers VALUES(?,?,?,?,?,?,?,?)',
+      'media-1', source, JSON.stringify({ ...ranges, source }), f.path, f.size, mtime, null, Date.now());
+    const start = performance.now(), session = await open(), elapsed = performance.now() - start;
+    assert.equal(session.mode, 'direct'); assert.equal(session.markers, undefined);
+    assert.equal(queries, 0);
+    const createStart = performance.now(); await env.playback.create(p.id, 'media-1', capabilities);
+    t.diagnostic(`direct POST ${elapsed.toFixed(1)}ms, Playback.create ${(performance.now() - createStart).toFixed(1)}ms, injected lookup 800ms`);
+
+    save('manual', { introStart: 10, introEnd: 100 });
+    save('fingerprint', { introStart: 15, introEnd: 90, creditsStart: 1350, creditsEnd: 1400 }, f.mtime - 1);
+    const local = await open();
+    assert.equal(local.markers.source, 'manual'); assert.equal(local.markers.introStart, 10); assert.equal(local.markers.creditsStart, undefined);
+    const [first, duplicate] = await Promise.all([get(local.sessionId), get(local.sessionId)]);
+    assert.equal(queries, 1); assert.deepEqual(first, duplicate);
+    assert.equal(first.markers.introStart, 10); assert.equal(first.markers.creditsEnd, 1410);
+    assert.deepEqual(first.markers.provenance, { intro: 'manual', credits: 'aniskip' });
+    assert.equal((await open()).markers.creditsStart, undefined, 'cached online ranges stay off the start path');
+
+    save('fingerprint', { introStart: 15, introEnd: 90, creditsStart: 1350, creditsEnd: 1400 });
+    assert.equal((await open()).markers.creditsEnd, 1400);
+    assert.deepEqual((await get(local.sessionId)).markers.provenance, { intro: 'manual', credits: 'fingerprint' });
+    assert.equal(queries, 1);
+    env.db.run("DELETE FROM episode_skip_markers WHERE source='fingerprint'");
+    const inFlight = get(local.sessionId);
+    await Promise.race([secondLookup, inFlight.then(() => assert.fail('expected a second online lookup'))]);
     env.db.run('UPDATE files SET mtime=mtime+1');
-    assert.equal((await env.enrichment.markers('media-1'))!.introStart, 5);
-    assert.ok(queries >= 2);
+    assert.deepEqual(await inFlight, { markers: null, status: 'unavailable' });
+    assert.deepEqual(await get(local.sessionId), { markers: null, status: 'unavailable' });
+    assert.equal(queries, 2);
+    assert.equal((await open()).markers, undefined);
   } finally { await env.app.close(); await rm(temp, { recursive: true, force: true }); }
+});
+
+test('local series keep fingerprint intervals when the general provider supplies missing credits', async t => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'moa-series-markers-'));
+  const calls: URL[] = [];
+  const env = await buildApp({ dataDir: dir, mediaRoot: dir }, false, { aniSkip: noAni, generalMarkerFetch: async input => {
+    const url = new URL(String(input)); calls.push(url);
+    const identity = { type: 'tv', tmdb_id: 32, season: 2, episode: 3 };
+    return Response.json(url.searchParams.has('list_versions') ? { ...identity, versions: [{ duration_ms: 1500000 }] }
+      : { ...identity, intro: [{ start_ms: 0, end_ms: 80000 }], credits: [{ start_ms: 1350000, end_ms: 1410000 }] });
+  } });
+  t.after(async () => { await env.app.close(); await rm(dir, { recursive: true, force: true }); });
+  await env.app.ready(); await populate(env.db, dir);
+  env.db.run("UPDATE media SET type='series'");
+  env.db.run("INSERT INTO tmdb_links(media_id,kind,tmdb_id,status,checked_at) VALUES('media','tv',32,'manual',1)");
+  const f = env.db.get('SELECT * FROM files')!;
+  env.db.run('INSERT INTO episode_skip_markers VALUES(?,?,?,?,?,?,?,?)', 'media-1', 'fingerprint',
+    JSON.stringify({ source: 'fingerprint', introStart: 12, introEnd: 99 }), f.path, f.size, f.mtime, null, 1);
+  const profile = (await env.app.inject({ method: 'POST', url: '/api/profiles', payload: { name: 'series' } })).json().id;
+  const headers = { 'x-moa-profile': profile };
+  const session = (await env.app.inject({ method: 'POST', url: '/api/playback', headers,
+    payload: { episodeId: 'media-1', capabilities: { h264: true, hevc: false, av1: false } } })).json();
+  assert.equal(session.markers.introEnd, 99); assert.equal(calls.length, 0);
+  const url = `/api/episodes/media-1/markers?duration=1500&sessionId=${session.sessionId}`;
+  const merged = (await env.app.inject({ url, headers })).json();
+  assert.equal(merged.markers.introEnd, 99); assert.equal(merged.markers.creditsEnd, 1410);
+  assert.deepEqual(merged.markers.provenance, { intro: 'fingerprint', credits: 'theintrodb' });
+  assert.equal(calls.length, 2);
 });
 
 // The remaining known title tests the bundled episode-offset/alias policy; all responses are synthetic.

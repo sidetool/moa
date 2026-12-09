@@ -30,6 +30,9 @@
 .art-wide { width: 100%; height: 100%; border-radius: 0; }
 .art img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; opacity: 0; transition: opacity .35s var(--ease), transform .4s var(--ease); }
 .art.is-loaded img { opacity: 1; }
+.art img.art-overlay { z-index: 1; }
+.art img.art-overlay:not(.is-shown) { opacity: 0; }
+.art img.art-overlay.is-shown { opacity: 1; }
 .art-label {
   position: absolute;
   inset: auto 0 0 0;
@@ -218,6 +221,7 @@
 .hero-actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 22px; }
 .hero-dots { position: absolute; right: var(--gutter); bottom: clamp(56px, 9vh, 110px); display: flex; gap: 6px; }
 .hero-dot { width: 28px; height: 20px; display: grid; align-items: center; }
+.hero-dots.is-empty { height: 20px; visibility: hidden; pointer-events: none; }
 .hero-dot i { display: block; height: 3px; border-radius: 2px; background: rgba(255, 255, 255, .3); overflow: hidden; position: relative; }
 .hero-dot.is-active i::after { content: ""; position: absolute; inset: 0; background: #fff; transform-origin: left; animation: dot-fill var(--hero-interval) linear both; }
 .hero-dot.is-active.is-paused i::after { animation-play-state: paused; }
@@ -420,6 +424,8 @@ html[data-tv] .password-toggle:focus { outline-offset: -3px !important; }
 .feed-note a { color: var(--text-2); text-decoration: underline; text-underline-offset: 3px; }
 .feed-note a:hover { color: #fff; }
 .avatar.has-art { overflow: hidden; background: var(--surface-2); }
+.avatar.has-photo { overflow: hidden; background: var(--surface-2); }
+.avatar.has-photo img { display: block; width: 100%; height: 100%; object-fit: cover; }
 .avatar-art { display: block; width: 100%; height: 100%; }
 .card-season { display: block; margin-top: 2px; overflow: hidden; color: var(--text-3); font-size: .76rem; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
 .card-lang { position: absolute; top: 8px; right: 8px; z-index: 2; padding: 2px 6px; border-radius: 4px; background: rgba(9, 9, 11, .62); box-shadow: inset 0 0 0 1px rgba(255, 255, 255, .22); color: rgba(255, 255, 255, .82); backdrop-filter: blur(6px); font-size: .64rem; font-weight: 800; letter-spacing: .04em; }

@@ -125,8 +125,8 @@ try {
       if (scene) {
         assert.ok(supportsResumeScenes, 'legacy progress schemas reject unknown fields');
         assert.equal(scene.second, Math.floor(position));
-        assert.ok(scene.image.startsWith('data:image/jpeg;base64,') && scene.image.length <= 32 * 1024);
-        if (isExitSave(route.request())) assert.ok(route.request().postDataBuffer().length < 64 * 1024);
+        assert.ok(scene.image.startsWith('data:image/jpeg;base64,') && scene.image.length <= 128 * 1024);
+        if (isExitSave(route.request())) assert.ok(scene.image.length <= 56 * 1024 && route.request().postDataBuffer().length < 60 * 1024);
       }
       const image = scene?.image ?? (currentScene?.second === Math.floor(position) && duration === progress.duration ? currentScene.image : undefined);
       progress = { duration, position, completed: false, updatedAt: new Date(Date.UTC(2026, 10, 1) + ++revision).toISOString() };
@@ -161,14 +161,15 @@ try {
   await context.route(url => url.pathname.startsWith('/api/'), apiRoute);
 
   await page.goto(base);
-  const image = page.locator('.landscape-card img');
-  const waitForArt = src => page.waitForFunction(url => document.querySelector('.landscape-card img')?.getAttribute('src') === url, src);
+  // The scene fades in over the title art, so the shown image is the last visible layer.
+  const image = page.locator('.landscape-card img').first();
+  const waitForArt = src => page.waitForFunction(url => [...document.querySelectorAll('.landscape-card img')].reverse().find(img => !img.classList.contains('art-overlay') || img.classList.contains('is-shown'))?.getAttribute('src') === url, src);
   await image.waitFor({ timeout: 12_000 }).catch(async err => { throw new Error([err.message, errors.join(' '), diagnostics.slice(0, 12).join(' '), (await page.locator('body').innerText()).slice(0, 800)].join('\n')); });
   await waitForArt(backdrop);
   const waitForScene = async (tab, expected) => {
     assert.ok(expected?.startsWith('data:image/jpeg;base64,'), 'the server has the exact JPEG');
     await tab.waitForFunction(async data => {
-      const img = document.querySelector('.landscape-card img');
+      const img = [...document.querySelectorAll('.landscape-card img')].reverse().find(img => !img.classList.contains('art-overlay') || img.classList.contains('is-shown'));
       if (!img?.src.startsWith('blob:') || !img.complete || !img.naturalWidth) return false;
       const blob = await fetch(img.src).then(response => response.blob()).catch(() => null);
       if (!blob) return false;
@@ -290,7 +291,7 @@ try {
     if (mode === 'paused' && !process.env.MOA_TEST_VIDEO) {
       assert.equal(progress.position, 30.75, 'progress preserves fractional precision');
       assert.ok((await page.locator('.landscape-card .card-frame').getAttribute('href')).endsWith('?t=30&resume=1'));
-      const [red, , blue] = await image.evaluate(async img => {
+      const [red, , blue] = await page.locator('.landscape-card img[src^="blob:"]').first().evaluate(async img => {
         await img.decode();
         const canvas = document.createElement('canvas'), context = canvas.getContext('2d');
         context.drawImage(img, 0, 0);
@@ -326,18 +327,18 @@ try {
     Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
     document.dispatchEvent(new Event('visibilitychange', { bubbles: true }));
   });
-  await otherHome.waitForFunction(url => document.querySelector('.landscape-card img')?.getAttribute('src') === url
+  await otherHome.waitForFunction(url => [...document.querySelectorAll('.landscape-card img')].reverse().find(img => !img.classList.contains('art-overlay') || img.classList.contains('is-shown'))?.getAttribute('src') === url
     && document.querySelector('.landscape-card .card-frame')?.href.endsWith('?t=8&resume=1'), backdrop);
   progress = savedProgress;
   account = 'other';
   await otherHome.reload();
-  await otherHome.waitForFunction(url => document.querySelector('.landscape-card img')?.getAttribute('src') === url, backdrop);
+  await otherHome.waitForFunction(url => [...document.querySelectorAll('.landscape-card img')].reverse().find(img => !img.classList.contains('art-overlay') || img.classList.contains('is-shown'))?.getAttribute('src') === url, backdrop);
   account = 'local';
   sceneReadFailure = true;
   const missingScene = otherHome.waitForResponse(response => response.url().includes('/api/resume-scenes/') && response.status() === 404);
   await otherHome.reload();
   await missingScene;
-  await otherHome.waitForFunction(url => document.querySelector('.landscape-card img')?.getAttribute('src') === url, backdrop);
+  await otherHome.waitForFunction(url => [...document.querySelectorAll('.landscape-card img')].reverse().find(img => !img.classList.contains('art-overlay') || img.classList.contains('is-shown'))?.getAttribute('src') === url, backdrop);
   sceneReadFailure = false;
   assert.deepEqual(unexpectedMedia, []);
   await deviceB.close();
@@ -508,7 +509,7 @@ try {
     await authTab.locator('#password').fill(password);
     await authTab.getByRole('button', { name: '로그인', exact: true }).click();
     await authTab.waitForURL(base + '/');
-    await authTab.locator('.landscape-card img').waitFor();
+    await authTab.locator('.landscape-card img').first().waitFor();
   };
   await authTab.goto(base + '/__moa/login');
   assert.ok(await scenes(), 'visiting the form alone preserves scenes');

@@ -1,23 +1,24 @@
 import { watchRevision } from '../profiles/watch-status.js';
-import type { ClientCapabilities } from '@moa/shared';
+import type { ProfilePins } from '../profiles/pin.js';
+import type { PlaybackRequest } from './preparations.js';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import type { Catalog } from '../catalog/service.js';
 import type { Store } from '../db.js';
 import type { Downloads } from '../downloads/service.js';
-import { idParams, object, params, profile, query, sendFile, string } from '../http.js';
+import { idParams, object, params, profile, query, requestDevice, sendFile, string } from '../http.js';
 import type { Sources } from '../sources/service.js';
 import type { SubtitleLibrary } from '../subtitles/library.js';
 import type { OnlineSubtitles } from '../subtitles/online.js';
 import type { Translations } from '../translation/service.js';
 import { ApiFailure, safePath } from '../util.js';
 import type { Casting } from './casting.js';
-import type { Enrichment } from './enrichment.js';
+import type { Enrichment, MarkerFile } from './enrichment.js';
 import type { GeneralMarkers } from './general-markers.js';
 import type { RemotePlayback } from './remote.js';
 import type { Playback } from './service.js';
 
-export function registerPlaybackRoutes(app: FastifyInstance, { db, catalog, sources, playback, remotePlayback, downloads, subtitleLibrary, online, translations, casting, enrichment, generalMarkers }: {
-  db: Store; catalog: Catalog; sources: Sources; playback: Playback; remotePlayback: RemotePlayback; downloads: Downloads; subtitleLibrary: SubtitleLibrary; online: OnlineSubtitles; translations: Translations; casting: Casting; enrichment: Enrichment; generalMarkers: GeneralMarkers;
+export function registerPlaybackRoutes(app: FastifyInstance, { db, pins, catalog, sources, playback, remotePlayback, downloads, subtitleLibrary, online, translations, casting, enrichment, generalMarkers }: {
+  db: Store; pins: ProfilePins; catalog: Catalog; sources: Sources; playback: Playback; remotePlayback: RemotePlayback; downloads: Downloads; subtitleLibrary: SubtitleLibrary; online: OnlineSubtitles; translations: Translations; casting: Casting; enrichment: Enrichment; generalMarkers: GeneralMarkers;
 }) {
   app.get('/api/episodes/:id/markers', { schema: { params: idParams(), querystring: object({ duration: {type:'number',minimum:60,maximum:21600},sessionId:string }, ['duration']) } }, async (req,reply) => {
     reply.header('Cache-Control','private, no-store');
@@ -25,26 +26,61 @@ export function registerPlaybackRoutes(app: FastifyInstance, { db, catalog, sour
     if(!episode)throw new ApiFailure(404,'episode-not-found');
     catalog.kids.assert(episode.media_id,profile(req));
     const {duration,sessionId}=req.query as {duration:number;sessionId?:string};
-    if(sessionId){
-      const s=remotePlayback.sessions.has(sessionId)?remotePlayback.get(sessionId,profile(req)):playback.get(sessionId,profile(req));
-      if(s.response.episodeId!==params(req).id||s.response.live)throw new ApiFailure(400,'marker-session-mismatch');
+    let file: MarkerFile | undefined;
+    let anime = episode.type === 'anime';
+    if (sessionId) {
+      const remote = remotePlayback.sessions.has(sessionId);
+      const session = remote ? remotePlayback.get(sessionId,profile(req)) : playback.get(sessionId,profile(req));
+      if (session.response.episodeId !== params(req).id || session.response.live) throw new ApiFailure(400,'marker-session-mismatch');
+      if ('markerFile' in session && session.markerFile) {
+        file = session.markerFile;
+        anime = session.response.mediaType === 'anime';
+      }
+    } else if (anime) {
+      file = db.get<MarkerFile>('SELECT path,size,mtime FROM files WHERE episode_id=? AND NOT EXISTS (SELECT 1 FROM source_media WHERE media_id=?)', params(req).id, episode.media_id);
+    }
+    if (file) {
+      const general = !anime && sessionId && db.settings(profile(req)).generalSkipEnabled !== false
+        ? () => generalMarkers.get(params(req).id, sessionId, duration) : undefined;
+      const markers = await enrichment.markers(params(req).id, file, duration, general);
+      return { markers, status: markers ? 'matched' : 'unavailable' };
     }
     if(episode.type==='anime')return enrichment.remoteMarkers(params(req).id,duration);
     if(!sessionId||db.settings(profile(req)).generalSkipEnabled===false)return {markers:null,status:'unsupported'};
     const markers=await generalMarkers.get(params(req).id,sessionId,duration);
     return {markers,status:markers?'matched':'unavailable'};
   });
-  app.post('/api/playback', { schema: { body: object({ episodeId: string, location: {type:'string',enum:['auto','saved','source']}, capabilities: object({ h264: { type: 'boolean' }, hevc: { type: 'boolean' }, av1: { type: 'boolean' }, vp9: { type: 'boolean' }, audioCodecs: { type: 'array', items: { type: 'string', maxLength: 32 }, maxItems: 32 }, maxHeight: { type: 'integer', minimum: 2 } }, ['h264', 'hevc', 'av1']), audioTrackId: string, streamId: string, startPosition: { type: 'number', minimum: 0 } }, ['episodeId', 'capabilities']) } }, async req => {
-    const body = req.body as { episodeId: string; capabilities: ClientCapabilities; location?:'auto'|'saved'|'source'; audioTrackId?: string; streamId?: string; startPosition?: number };
+  const playbackFields = { episodeId: string, location: {type:'string',enum:['auto','saved','source']}, capabilities: object({ h264: { type: 'boolean' }, hevc: { type: 'boolean' }, av1: { type: 'boolean' }, vp9: { type: 'boolean' }, audioCodecs: { type: 'array', items: { type: 'string', maxLength: 32 }, maxItems: 32 }, maxHeight: { type: 'integer', minimum: 2 } }, ['h264', 'hevc', 'av1']), audioTrackId: string, streamId: string, startPosition: { type: 'number', minimum: 0 } };
+  const required = ['episodeId','capabilities'];
+  app.post('/api/playback/prepare', { schema: { body: object(playbackFields, required) } }, async (req, reply) => {
+    const body = req.body as PlaybackRequest;
+    const episode = db.get('SELECT media_id FROM episodes WHERE id=?', body.episodeId);
+    if (episode) catalog.kids.assert(episode.media_id, profile(req));
+    return reply.header('Cache-Control', 'private, no-store').send(remotePlayback.preparations.prepare(req.moaAccount.id, profile(req), body, requestDevice(req)));
+  });
+  app.delete('/api/playback/prepare/:prepareId', { schema: { params: idParams('prepareId') } }, async (req, reply) => {
+    remotePlayback.preparations.cancel(req.moaAccount.id, profile(req), params(req).prepareId);
+    return reply.code(204).send();
+  });
+  app.post('/api/playback', { schema: { body: object({ ...playbackFields, prepareId: string, previousSessionId: string, refreshRejectedCandidate: { type: 'boolean' } }, required) } }, async req => {
+    const body = req.body as PlaybackRequest & { prepareId?: string; previousSessionId?: string; refreshRejectedCandidate?: boolean };
     const episode = db.get('SELECT media_id FROM episodes WHERE id=?', body.episodeId);
     if (episode) catalog.kids.assert(episode.media_id, profile(req));
     // Capture before opening a slow source. A hide while this request is in flight wins.
     const revision = watchRevision(db, profile(req), body.episodeId);
     const hidden = episode && db.get('SELECT token FROM hidden_continue WHERE profile_id=? AND media_id=?', profile(req), episode.media_id);
-    const openSource=()=>sources.remoteEpisode(body.episodeId)
-      ? remotePlayback.create(profile(req), body.episodeId, body.startPosition, body.streamId)
+    const prepared = body.refreshRejectedCandidate ? undefined : await remotePlayback.preparations.adopt(req.moaAccount.id, profile(req), body, body.prepareId, requestDevice(req));
+    if (body.prepareId) {
+      pins.assertOwner(profile(req), req);
+      if (episode) catalog.kids.assert(episode.media_id, profile(req));
+    }
+    const openSource = () => (body.refreshRejectedCandidate || sources.remoteEpisode(body.episodeId))
+      ? remotePlayback.create(profile(req), body.episodeId, body.startPosition, body.streamId, prepared, {
+        account: req.moaAccount.id, device: requestDevice(req), location: body.location ?? 'auto', previousSessionId: body.previousSessionId, refreshRejectedCandidate: body.refreshRejectedCandidate
+      })
       : playback.create(profile(req), body.episodeId, body.capabilities, body.audioTrackId, body.startPosition);
-    const result=body.location==='source'?await openSource():await downloads.withSaved(body.episodeId,async asset=>{
+    const sourceOnly = body.refreshRejectedCandidate || body.location === 'source';
+    const result = sourceOnly ? await openSource() : await downloads.withSaved(body.episodeId, async asset => {
       if(asset)return playback.create(profile(req),body.episodeId,body.capabilities,body.audioTrackId,body.startPosition,asset);
       if(body.location==='saved')throw new ApiFailure(404,'download-file-missing');
       return openSource();
@@ -68,6 +104,8 @@ export function registerPlaybackRoutes(app: FastifyInstance, { db, catalog, sour
   });
   casting.asset(app, '/api/playback/:sessionId/remote/:asset', async (req, reply) => remotePlayback.proxy(req, reply, params(req).sessionId, params(req).asset));
   const session = (req: FastifyRequest) => playback.get(params(req).sessionId, req.moaProfile);
+  app.get('/api/playback/:sessionId/preview-tracks', { schema: { params: idParams('sessionId') } }, async (req, reply) =>
+    reply.header('Cache-Control', 'private, no-store').send(remotePlayback.previewTracks(params(req).sessionId, req.moaProfile)));
   app.get('/api/playback/:sessionId/preview', { schema: { params: idParams('sessionId'), querystring: object({ at: { type: 'number', minimum: 0, maximum: 864000 }, exact: { type: 'integer', enum: [0, 1] } }, ['at']) } }, async (req, reply) => {
     const exact = query(req).exact === 1;
     const controller = new AbortController(), disconnect = () => controller.abort();

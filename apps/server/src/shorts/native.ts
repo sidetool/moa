@@ -1,3 +1,4 @@
+import { audioPriority, formatAudioPriority, type AudioHints } from './trailer-audio.js';
 import { Readable } from 'node:stream';
 import { capturedMasters, ExtractorPool, SharedExtractorFailure, type ExtractorOptions } from './extractor.js';
 export { extractorFailure } from './extractor.js';
@@ -9,7 +10,8 @@ import { subtitleDocument } from '../translation/subtitle.js';
 import { rewritePlaylist } from '../playback/remote.js';
 
 type Caption={url:string;lang:string;label:string;auto:boolean};
-export type NativeTrailer = { videoId?:string; title?:string; subtitles?:Caption[]; url:string; mime:'video/mp4'|'application/vnd.apple.mpegurl'; headers:Record<string,string>; master?:boolean; snapshot?:CachedAsset };
+type Mp4Fallback = {url:string; headers:Record<string,string>; priority:number};
+export type NativeTrailer = { videoId?:string; title?:string; subtitles?:Caption[]; url:string; mime:'video/mp4'|'application/vnd.apple.mpegurl'; headers:Record<string,string>; master?:boolean; audioHints?:AudioHints; snapshot?:CachedAsset; mp4Fallback?:Mp4Fallback };
 export type TrailerExtractor = (id:string,signal:AbortSignal,proxy?:string)=>Promise<NativeTrailer>;
 const fail = (status=502,code='shorts-native-unavailable')=>new ApiFailure(status,code);
 const token=()=>randomBytes(24).toString('base64url');
@@ -48,54 +50,111 @@ function captions(value:any):Caption[]{
   }
   return found.sort((a,b)=>Number(b.lang.startsWith('ko'))-Number(a.lang.startsWith('ko'))||Number(a.auto)-Number(b.auto)).slice(0,24);
 }
+function mediaHeaders(value:any,format:any) {
+  const headers:Record<string,string>={};
+  for(const [key,v] of Object.entries({...value.http_headers,...format.http_headers}))
+    if(/^(user-agent|referer|origin|accept-language)$/i.test(key)&&typeof v==='string'&&v.length<=2048&&!/[\r\n]/.test(v))headers[key]=v;
+  return headers;
+}
 export function selectNativeTrailer(value:any,id:string):NativeTrailer {
   if(!value||value.id!==id||value.is_live||value.has_drm||!Number.isFinite(value.duration)||value.duration<=0||value.duration>600)throw fail(422,'shorts-native-unsupported');
-  const formats=(Array.isArray(value.formats)?value.formats:[]).filter((f:any)=>
-    f&&!f.has_drm&&/^avc1/.test(f.vcodec)&&/^mp4a/.test(f.acodec)&&f.ext==='mp4'&&f.height>0&&f.height<=720&&
-    ['https','m3u8_native','m3u8'].includes(f.protocol));
-  formats.sort((a:any,b:any)=>b.height-a.height);
-  for(const f of formats){
-    try{
-      const url=trailerMediaUrl(f.url),headers:Record<string,string>={};
-      for(const [key,v] of Object.entries({...value.http_headers,...f.http_headers}))
-        if(/^(user-agent|referer|origin|accept-language)$/i.test(key)&&typeof v==='string'&&v.length<=2048&&!/[\r\n]/.test(v))headers[key]=v;
-      return {videoId:id,title:typeof value.title==='string'?value.title.slice(0,300):'Trailer',subtitles:captions(value),url,headers,mime:f.protocol==='https'?'video/mp4':'application/vnd.apple.mpegurl'};
-    }catch{/* another playable format may exist */}
+  const formats: any[] = Array.isArray(value.formats) ? value.formats : [];
+  const audioByMaster = new Map<string, Map<string,number>>();
+  for (const f of formats) {
+    if (!f || f.has_drm || f.vcodec !== 'none' || (f.acodec && !/^(?:mp4a(?:\.|$)|aac$)/i.test(f.acodec)) || !f.manifest_url || typeof f.url !== 'string'
+      || !['m3u8_native','m3u8'].includes(f.protocol)) continue;
+    const hints = audioByMaster.get(f.manifest_url) ?? new Map<string,number>();
+    hints.set(f.url, formatAudioPriority(f));
+    audioByMaster.set(f.manifest_url,hints);
   }
-  // YouTube commonly exposes HLS with separate audio renditions. Preserve the master audio
-  // group instead of treating a video-only media playlist as a complete playable movie.
-  for(const f of (Array.isArray(value.formats)?value.formats:[])){
-    if(f&&!f.has_drm&&/^avc1/.test(f.vcodec)&&f.height>0&&f.height<=720&&['m3u8_native','m3u8'].includes(f.protocol)){
-      try{
-        const url=trailerMediaUrl(f.manifest_url),headers:Record<string,string>={};
-        for(const [key,v] of Object.entries({...value.http_headers,...f.http_headers}))
-          if(/^(user-agent|referer|origin|accept-language)$/i.test(key)&&typeof v==='string'&&v.length<=2048&&!/[\r\n]/.test(v))headers[key]=v;
-        return {videoId:id,title:typeof value.title==='string'?value.title.slice(0,300):'Trailer',subtitles:captions(value),url,headers,mime:'application/vnd.apple.mpegurl',master:true,snapshot:masterSnapshot(url,value[capturedMasters]?.[url])};
-      }catch{/* no usable master */}
+
+  const choices: { format:any; url:string; master:boolean; priority:number; hints?:AudioHints; snapshot?:CachedAsset }[] = [];
+  const masters = new Set<string>();
+  for (const f of formats) {
+    if (!f || f.has_drm || !/^avc1/.test(f.vcodec) || !(f.height > 0 && f.height <= 720)) continue;
+    const hls = ['m3u8_native','m3u8'].includes(f.protocol);
+    if (!hls && f.protocol !== 'https') continue;
+    const muxed = f.ext === 'mp4' && /^mp4a/.test(f.acodec);
+    if (muxed) {
+      try {
+        choices.push({format:f, url:trailerMediaUrl(f.url), master:false, priority:formatAudioPriority(f)});
+      } catch { /* An independently validated master can still be playable. */ }
     }
+    if (!hls || !f.manifest_url || masters.has(f.manifest_url)) continue;
+    try {
+      const url = trailerMediaUrl(f.manifest_url);
+      masters.add(f.manifest_url);
+      const hints = audioByMaster.get(f.manifest_url);
+      const raw = value[capturedMasters]?.[url];
+      const snapshot = raw === undefined ? undefined : masterSnapshot(url,raw,hints);
+      // Only an unseen master can provisionally compete on rendition hints.
+      const priority = snapshot?.priority ?? (hints ? Math.max(0,...hints.values()) : 0);
+      choices.push({format:f, url, master:true, priority, hints, snapshot:snapshot?.asset});
+    } catch { /* another playable format may exist */ }
+  }
+  // At equal audio priority retain muxed-first, highest resolution and stable master order.
+  choices.sort((a,b) => b.priority-a.priority || Number(a.master)-Number(b.master)
+    || (a.master ? 0 : b.format.height-a.format.height));
+  const best = choices[0];
+  if (best) {
+    const mp4 = best.master && choices.find(choice=>choice.format.protocol==='https');
+    const headers = mediaHeaders(value,best.format);
+    return {videoId:id,title:typeof value.title==='string'?value.title.slice(0,300):'Trailer',subtitles:captions(value),
+      url:best.url,headers,mime:best.format.protocol==='https'?'video/mp4':'application/vnd.apple.mpegurl',
+      ...(best.master ? {master:true, audioHints:best.hints, snapshot:best.snapshot} : {}),
+      ...(mp4 ? {mp4Fallback:{url:mp4.url, headers:mediaHeaders(value,mp4.format), priority:mp4.priority}} : {})};
   }
   throw fail(422,'shorts-native-unsupported');
 }
 
 /** Keep browser-compatible, bounded video variants and their matching audio renditions together. */
-export function selectTrailerMaster(body:string):string {
+function rankedMaster(body:string, base?:string, hints?:AudioHints) {
   const lines=body.split(/\r?\n/).map(line=>line.trim());
   if(lines[0]!=='#EXTM3U')throw fail();
   const attr=(line:string)=>Object.fromEntries([...line.matchAll(/([A-Z0-9-]+)=("[^"]*"|[^,]*)/g)].map(m=>[m[1],m[2].replace(/^"|"$/g,'')]));
-  const media=lines.filter(line=>line.startsWith('#EXT-X-MEDIA:'));
-  const variants:string[]=[],groups=new Set<string>();
+  const groups = new Map<string, {line:string; priority:number; unnamed:boolean; uri:boolean}[]>();
+  for (const line of lines) {
+    if (!line.startsWith('#EXT-X-MEDIA:')) continue;
+    const a = attr(line);
+    if (a.TYPE !== 'AUDIO' || !a['GROUP-ID']) continue;
+    const hinted = a.URI ? hints?.get(URL.parse(a.URI,base)?.href ?? a.URI) ?? 0 : 0;
+    const name = a.NAME === 'Default' ? '' : a.NAME;
+    const priority = audioPriority(name,undefined,a.DEFAULT === 'YES',hinted);
+    const unnamed = !a.LANGUAGE && !name && !hinted;
+    const group = groups.get(a['GROUP-ID']) ?? [];
+    group.push({line,priority,unnamed,uri:Boolean(a.URI)});
+    groups.set(a['GROUP-ID'],group);
+  }
+  const variants:{line:string;url:string;group:string;priority:number}[]=[];
   for(let i=0;i<lines.length;i++){
     if(!lines[i].startsWith('#EXT-X-STREAM-INF:'))continue;
     const a=attr(lines[i]),codecs=(a.CODECS||'').split(',').map(c=>c.trim());
     const height=Number((a.RESOLUTION||'').split('x')[1]),url=lines[i+1];
     if(!(height>0&&height<=720)||!url||url.startsWith('#')||!codecs.some(c=>/^avc1\./.test(c))||!codecs.some(c=>/^mp4a\./.test(c))||codecs.some(c=>! /^(avc1|mp4a)\./.test(c)))continue;
-    if(a.AUDIO&&!media.some(line=>{const m=attr(line);return m.TYPE==='AUDIO'&&m['GROUP-ID']===a.AUDIO&&m.URI;}))continue;
-    if(a.AUDIO)groups.add(a.AUDIO);
-    variants.push(lines[i],url);
+    const tracks = groups.get(a.AUDIO);
+    if(a.AUDIO && !tracks?.some(t=>t.uri || (t.priority > 0 && !t.unnamed)))continue;
+    const priority = tracks ? Math.max(...tracks.map(t=>t.priority)) : 0;
+    variants.push({line:lines[i],url,group:a.AUDIO,priority});
   }
   if(!variants.length)throw fail(422,'shorts-native-unsupported');
-  return ['#EXTM3U',...lines.filter(line=>/^#EXT-X-(VERSION:|INDEPENDENT-SEGMENTS$)/.test(line)),
-    ...media.filter(line=>{const a=attr(line);return a.TYPE==='AUDIO'&&groups.has(a['GROUP-ID']);}),...variants,''].join('\n');
+  const priority = Math.max(...variants.map(v=>v.priority));
+  const selected = variants.filter(v=>v.priority===priority);
+  const kept = new Set<string>();
+  let routePriority = 0;
+  for (const group of new Set(selected.map(v=>v.group))) {
+    const tracks = groups.get(group);
+    if (!tracks) continue;
+    // The usual single unnamed "Default" carries no evidence for switching away from MP4.
+    if (tracks.length > 1 || !tracks[0].unnamed) routePriority = priority;
+    if (priority) kept.add(tracks.find(t=>t.priority===priority)!.line);
+    else for (const track of tracks) kept.add(track.line);
+  }
+  return {priority:routePriority, body:['#EXTM3U',...lines.filter(line=>/^#EXT-X-(VERSION:|INDEPENDENT-SEGMENTS$)/.test(line)),
+    ...lines.filter(line=>kept.has(line)),...selected.flatMap(v=>[v.line,v.url]),''].join('\n')};
+}
+
+export function selectTrailerMaster(body:string, base?:string, hints?:AudioHints):string {
+  return rankedMaster(body,base,hints).body;
 }
 
 export function ytDlpExtractor(binary: string, options?: ExtractorOptions) {
@@ -115,23 +174,26 @@ function signedReuseUntil(value:string){
   return Math.min(Infinity,...stamps.filter(stamp=>/^\d+$/.test(stamp)).map(stamp=>Number(stamp)*1000-30_000));
 }
 
-function masterSnapshot(url:string,raw:unknown):CachedAsset|undefined {
-  if(typeof raw!=='string'||Buffer.byteLength(raw)>512*1024||/#EXT-X-(?:(?:SESSION-)?KEY:|DEFINE:)|\{\$/.test(raw))return;
-  try{
-    const filtered=selectTrailerMaster(raw);
-    let until=signedReuseUntil(url);
-    rewritePlaylist(filtered,url,child=>{
-      until=Math.min(until,signedReuseUntil(trailerMediaUrl(child)));
-      return child;
-    });
-    const body=Buffer.from(filtered);
-    return {body,type:'application/vnd.apple.mpegurl',url,start:0,total:body.length,until};
-  }catch{return undefined;}
+const PLAYLIST_LIMIT = 512*1024;
+function masterSnapshot(url:string,raw:unknown,hints?:AudioHints) {
+  if(typeof raw!=='string'||Buffer.byteLength(raw)>PLAYLIST_LIMIT||/#EXT-X-(?:(?:SESSION-)?KEY:|DEFINE:)|\{\$/.test(raw))throw fail();
+  const {body:filtered,priority}=rankedMaster(raw,url,hints);
+  let until=signedReuseUntil(url);
+  rewritePlaylist(filtered,url,child=>{
+    until=Math.min(until,signedReuseUntil(trailerMediaUrl(child)));
+    return child;
+  });
+  const body=Buffer.from(filtered);
+  return {priority,asset:{body,type:'application/vnd.apple.mpegurl',url,start:0,total:body.length,until}};
+}
+
+function useMp4(selected:NativeTrailer,mp4:Mp4Fallback):NativeTrailer {
+  return {videoId:selected.videoId,title:selected.title,subtitles:selected.subtitles,url:mp4.url,headers:mp4.headers,mime:'video/mp4'};
 }
 
 type Quality='auto'|'360p'|'480p'|'720p';
 type CachedAsset={body:Buffer;type:string;url:string;start:number;total:number;until?:number};
-type Asset={url:string;headers:Record<string,string>;playlist:boolean;master?:boolean;cached?:CachedAsset;loading?:Promise<void>};
+type Asset={url:string;headers:Record<string,string>;playlist:boolean;master?:boolean;audioHints?:AudioHints;cached?:CachedAsset;loading?:Promise<void>};
 type CaptionAsset=Caption & {content?:string;loading?:Promise<string>};
 type Extraction={abort:AbortController;result:Promise<NativeTrailer>;users:number;foreground:number};
 type HomeReservation={key:string;policy:string;leaseExpires:number};
@@ -146,7 +208,12 @@ export class NativeShorts {
   private warming=0;
   private captionLoads=0;
   constructor(private extractor:(TrailerExtractor & {close?:()=>void})|undefined,private transport=publicStream,private now=Date.now){
-    this.sweep=setInterval(()=>{for(const [id,s] of this.sessions)if(s.expires<=this.now())this.release(id);},30_000);this.sweep.unref();
+    this.sweep=setInterval(()=>{
+      const now=this.now();
+      for(const [id,s] of this.sessions)if(s.expires<=now)this.release(id);
+      for(const [key,entry] of this.resolved)if(entry.expires<=now)this.resolved.delete(key);
+    },30_000);
+    this.sweep.unref();
   }
   get available(){return Boolean(this.extractor)&&!this.closed;}
   get busy(){return this.pending.size>0||[...this.sessions.values()].some(s=>s.expires>this.now());}
@@ -159,13 +226,38 @@ export class NativeShorts {
     if(s.assets.size>=1024)throw fail();
     const key=token();s.assets.set(key,asset);return `/api/playback/${id}/shorts/${key}`;
   }
+  // Decide the root MIME before issuing a lease. The two routes can require different headers.
+  private async confirmMaster(selected:NativeTrailer,signal:AbortSignal,proxy?:string) {
+    const mp4=selected.mp4Fallback;
+    if(!mp4 || selected.snapshot)return selected;
+    const check=AbortSignal.any([signal,AbortSignal.timeout(3_000)]);
+    try {
+      const {url,response}=await this.transport(trailerMediaUrl(selected.url),selected.headers,check,proxy);
+      try {
+        if(response.statusCode!==200)throw fail();
+        const base=trailerMediaUrl(url),chunks:Buffer[]=[];
+        let bytes=0;
+        for await(const chunk of response){
+          bytes+=chunk.length;
+          if(bytes>PLAYLIST_LIMIT)throw fail();
+          chunks.push(Buffer.from(chunk));
+        }
+        check.throwIfAborted();
+        const {priority,asset}=masterSnapshot(base,Buffer.concat(chunks).toString('utf8'),selected.audioHints);
+        if(priority>mp4.priority)return {...selected,snapshot:asset};
+      } finally { response.destroy(); }
+    } catch { signal.throwIfAborted(); }
+    return useMp4(selected,mp4);
+  }
   private async extract(key:string,ids:string[],signal:AbortSignal,proxy?:string){
     let lastError:ApiFailure|undefined;
     for(const candidate of ids.slice(0,2)){
       signal.throwIfAborted();
       let selected:NativeTrailer;
-      try{selected=await this.extractor!(candidate,signal,proxy);}
-      catch(error){
+      try{
+        selected=await this.extractor!(candidate,signal,proxy);
+        selected=await this.confirmMaster(selected,signal,proxy);
+      }catch(error){
         signal.throwIfAborted();
         if(error instanceof ApiFailure){
           if(error instanceof SharedExtractorFailure||error.statusCode===503)throw error;
@@ -174,11 +266,13 @@ export class NativeShorts {
         continue;
       }
       signal.throwIfAborted();
-      const expires=Math.min(this.now()+120_000,signedReuseUntil(selected.url));
-      if(expires>this.now()){
+      const {snapshot,...metadata}=selected;
+      // A cached HLS decision with an MP4 alternative must retain its checked master.
+      const retained=selected.mp4Fallback ? snapshot : undefined;
+      const expires=Math.min(this.now()+120_000,signedReuseUntil(selected.url),retained?.until??Infinity);
+      if(expires>this.now() && (!retained || this.cacheFits(0,retained))){
         if(this.resolved.size>=64)this.resolved.delete(this.resolved.keys().next().value!);
-        const {snapshot,...metadata}=selected;
-        this.resolved.set(key,{value:metadata,expires});
+        this.resolved.set(key,{value:retained ? selected : metadata,expires});
       }
       return selected;
     }
@@ -230,7 +324,7 @@ export class NativeShorts {
   }
   async prepare(profile:string,ids:string[],signal:AbortSignal,proxy?:string,spare=false,quality:Quality='auto'){
     const cacheKey=createHash('sha256').update(JSON.stringify([profile,proxy||'',ids.slice(0,2)])).digest('hex');
-    const selected=await this.reference(cacheKey,ids,signal,proxy,spare);
+    let selected=await this.reference(cacheKey,ids,signal,proxy,spare);
     signal.throwIfAborted();if(!this.available)throw fail(503,'shorts-native-unconfigured');
     for(const [id,s] of this.sessions)if(s.expires<=this.now())this.release(id);
     const own=[...this.sessions].filter(([,s])=>s.profile===profile);
@@ -245,8 +339,9 @@ export class NativeShorts {
     }
     const id=token(),s:Session={spare,profile,expires:this.now()+TTL,proxy,abort:new AbortController(),assets:new Map(),bytes:0,active:0,cacheKey,title:selected.title||'Trailer',videoId:selected.videoId||ids[0],captions:new Map(),cleanups:new Map()};
     const {snapshot}=selected;
-    const cached=snapshot&&(snapshot.until??Infinity)>this.now()&&this.cacheFits(snapshot.body.length)?snapshot:undefined;
-    const url=this.asset(id,s,{url:selected.url,headers:selected.headers,master:selected.master,playlist:selected.mime!=='video/mp4',cached});
+    const cached=snapshot&&(snapshot.until??Infinity)>this.now()&&this.cacheFits(0,snapshot)?snapshot:undefined;
+    if(!cached && selected.mp4Fallback)selected=useMp4(selected,selected.mp4Fallback);
+    const url=this.asset(id,s,{url:selected.url,headers:selected.headers,master:selected.master,audioHints:selected.audioHints,playlist:selected.mime!=='video/mp4',cached});
     this.sessions.set(id,s);
     // Speculative leases keep their existing explicit warm policy.
     if(cached&&!spare)s.priming=this.prefetch(id,s,signal,quality,true);
@@ -320,9 +415,15 @@ export class NativeShorts {
     signal.throwIfAborted();this.current(id,profile);
     return {content:caption.content!,format:'vtt',sourceLabel:caption.label,sourceLanguage:caption.lang,title:s.title,videoId:s.videoId};
   }
-  private cacheFits(bytes:number){
-    const used=[...this.sessions.values()].reduce((n,row)=>n+[...row.assets.values()].reduce((m,a)=>m+(a.cached?.body.length||0),0),0);
-    return used+bytes<=32*1024*1024;
+  private cacheFits(bytes:number,snapshot?:CachedAsset){
+    // Joined leases and the extraction cache can share a single master buffer.
+    const held=new Set<CachedAsset>();
+    if(snapshot)held.add(snapshot);
+    for(const {value} of this.resolved.values())if(value.snapshot)held.add(value.snapshot);
+    for(const session of this.sessions.values())
+      for(const asset of session.assets.values())if(asset.cached)held.add(asset.cached);
+    for(const asset of held)bytes+=asset.body.length;
+    return bytes<=32*1024*1024;
   }
   private expireSnapshot(asset:Asset){
     if(asset.cached?.until!==undefined&&asset.cached.until<=this.now())asset.cached=undefined;
@@ -352,7 +453,7 @@ export class NativeShorts {
           if(![200,206].includes(response.statusCode||0)||!/^(video\/|audio\/|application\/(?:octet-stream|[^;]*mpegurl))/i.test(type))throw fail();
           const chunks:Buffer[]=[];let bytes=0;
           for await(const chunk of response){bytes+=chunk.length;received+=chunk.length;s.bytes+=chunk.length;
-            if(bytes>(asset.playlist?512*1024:2*1024*1024)||received>8*1024*1024||s.bytes>BYTE_LIMIT)throw fail();
+            if(bytes>(asset.playlist?PLAYLIST_LIMIT:2*1024*1024)||received>8*1024*1024||s.bytes>BYTE_LIMIT)throw fail();
             chunks.push(Buffer.from(chunk));
           }
           combined.throwIfAborted();
@@ -394,7 +495,7 @@ export class NativeShorts {
       if(!root.playlist){await load(root,'bytes=0-524287');return {ready:true};}
       await load(root);
       if(!root.master){await segment(root);return {ready:true};}
-      const body=selectTrailerMaster(root.cached!.body.toString('utf8')),lines=body.split('\n');
+      const body=selectTrailerMaster(root.cached!.body.toString('utf8'),root.cached!.url,root.audioHints),lines=body.split('\n');
       const variants=lines.flatMap((line,i)=>{const h=Number(/RESOLUTION=\d+x(\d+)/.exec(line)?.[1]);return line.startsWith('#EXT-X-STREAM-INF:')&&h?[{height:h,url:lines[i+1],audio:/AUDIO="([^"]+)"/.exec(line)?.[1]}]:[];}).sort((a,b)=>a.height-b.height);
       const height=(variants.filter(v=>v.height<=(quality==='auto'?360:parseInt(quality,10))).at(-1)||variants[0])?.height;
       const picked=variants.find(v=>v.height===height);if(!picked)throw fail();
@@ -449,10 +550,10 @@ export class NativeShorts {
       if(asset.playlist||/mpegurl/i.test(type)){
         try{
           let size=0;const chunks:Buffer[]=[];
-          for await(const chunk of response){size+=chunk.length;if(size>512*1024)throw fail();chunks.push(Buffer.from(chunk));}
+          for await(const chunk of response){size+=chunk.length;if(size>PLAYLIST_LIMIT)throw fail();chunks.push(Buffer.from(chunk));}
           let body=Buffer.concat(chunks).toString('utf8');
           if(/#EXT-X-(?:SESSION-)?KEY:[^\n]*METHOD=(?!NONE)/.test(body))throw fail(422,'shorts-native-unsupported');
-          if(asset.master)body=selectTrailerMaster(body);
+          if(asset.master)body=selectTrailerMaster(body,upstream.url,asset.audioHints);
           const playlist=rewritePlaylist(body,upstream.url,url=>this.asset(id,s,{url,headers:asset.headers,playlist:/\.m3u8$/i.test(new URL(url).pathname)}));
           return reply.type('application/vnd.apple.mpegurl').send(playlist);
         }finally{response.destroy();clean();}

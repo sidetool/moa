@@ -6,11 +6,12 @@ import { Artwork, TitleLogo } from "../../components/Artwork";
 import { Button, ProgressBar, Skeleton } from "../../components/ui";
 import { TYPE_LABEL, certLabel, cx } from "../../lib/format";
 import { resumeTarget } from "./card-meta";
+import { cardState, directWatchPath } from "../title/card-preview";
 
 const INTERVAL = 9000;
 
 export function playPath(card: MediaCard) {
-  return resumeTarget(card)?.path ?? `/play/${encodeURIComponent(card.id)}`;
+  return resumeTarget(card)?.path ?? directWatchPath(card) ?? `/play/${encodeURIComponent(card.id)}`;
 }
 
 /** Rotating featured banner. Pauses while hovered, focused or hidden. */
@@ -77,12 +78,14 @@ export function Hero({ items }: { items: MediaCard[] }) {
           <Button variant="primary" size="l" data-remote-entry icon={<Play size={22} fill="currentColor" />} onClick={() => navigate(playPath(card))}>
             {resume?.kind === "next" ? "다음 회차 보기" : resume ? "이어보기" : "재생"}
           </Button>
-          <Button variant="secondary" size="l" icon={<Info size={22} />} onClick={() => navigate(`/title/${encodeURIComponent(card.id)}`)}>
+          <Button variant="secondary" size="l" data-detail-intent={card.episodePreview ? undefined : card.id} icon={<Info size={22} />} onClick={() => navigate(`/title/${encodeURIComponent(card.id)}`, { state: cardState(card) })}>
             상세 정보
           </Button>
         </div>
       </div>
 
+      {/* The dot row keeps its height with one slide, so later slides don't push the content below. */}
+      {count <= 1 && <div className="hero-dots is-empty" aria-hidden="true" />}
       {count > 1 && (
         <div className="hero-dots" role="tablist" aria-label="추천 작품 선택" data-remote-skip>
           {items.map((item, i) => (

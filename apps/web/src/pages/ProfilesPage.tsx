@@ -1,4 +1,4 @@
-import { Check, LockKeyhole, Pencil, Plus } from "lucide-react";
+import { Check, ImagePlus, LockKeyhole, Pencil, Plus } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { useQueryClient } from "@tanstack/react-query";
@@ -8,13 +8,36 @@ import { Avatar, Logo } from "../features/layout/AppShell";
 import { AVATAR_GROUPS, AvatarArt, avatarSpec, randomAvatar } from "../components/avatars";
 import { Button, PasswordInput, Skeleton } from "../components/ui";
 import { clearResumeScenes } from '../player/playback/resume-scene';
-import { api, ApiError, currentProfileId, setCurrentProfileId } from "../lib/api";
+import { api, ApiError, currentProfileId, setCurrentProfileId, uploadProfilePhoto } from "../lib/api";
+import { isPhotoAvatar, profilePhotoUrl } from "../lib/profile-photo";
+import { isRemoteMode } from "../lib/remote";
+import { PhotoCropper } from "../features/profiles/PhotoCropper";
 import { cx } from "../lib/format";
+import { clearLinkedCards } from "../features/title/card-preview";
 
 const MAX_PROFILES = 5;
+/** Avatar value while a cropped picture waits for the profile to be saved. */
+const PENDING_PHOTO = "photo:pending";
+/** Larger originals are refused before decoding; the crop is what gets uploaded. */
+const MAX_PICKED_BYTES = 40 * 1024 * 1024;
 
-function AvatarPicker({ value, onPick }: { value: string; onPick: (id: string) => void }) {
+/** The editor's own picture: one waiting to upload, else the saved one. */
+type OwnPhoto = { avatar: string; url: string };
+
+function AvatarPicker({ value, onPick, photo, onUpload }: { value: string; onPick: (id: string) => void; photo?: OwnPhoto; onUpload?: () => void }) {
   return <div className="avatar-picker">
+    {(photo || onUpload) && <section aria-label="내 사진">
+      <h3>내 사진</h3>
+      <div className="avatar-picker-grid" role="radiogroup" aria-label="내 사진">
+        {photo && <button type="button" role="radio" aria-checked={photo.avatar === value} aria-label="내 사진" className={cx("avatar-choice", photo.avatar === value && "is-active")} onClick={() => onPick(photo.avatar)}>
+          <img className="avatar-choice-photo" src={photo.url} alt="" draggable={false} />
+          {photo.avatar === value && <Check size={18} className="avatar-choice-check" aria-hidden="true" />}
+        </button>}
+        {onUpload && <button type="button" className="avatar-choice avatar-upload" onClick={onUpload}>
+          <ImagePlus size={24} aria-hidden="true" /><span>{photo ? "다른 사진" : "사진 올리기"}</span>
+        </button>}
+      </div>
+    </section>}
     {AVATAR_GROUPS.map(group => <section key={group.label} aria-label={group.label}>
       <h3>{group.label}</h3>
       <div className="avatar-picker-grid" role="radiogroup" aria-label={group.label}>
@@ -29,7 +52,21 @@ function AvatarPicker({ value, onPick }: { value: string; onPick: (id: string) =
 
 function ProfileEditor({ profile, onDone, onCancel, onDelete }: { profile?: Profile; onDone: (profile: Profile) => void; onCancel?: () => void; onDelete?: () => void }) {
   const [name, setName] = useState(profile?.name ?? "");
-  const [avatar, setAvatar] = useState(() => profile?.avatar && avatarSpec(profile.avatar) ? profile.avatar : randomAvatar());
+  const [avatar, setAvatar] = useState(() => profile?.avatar && (avatarSpec(profile.avatar) || isPhotoAvatar(profile.avatar)) ? profile.avatar : randomAvatar());
+  const [pendingPhoto, setPendingPhoto] = useState<{ image: Blob; url: string }>();
+  const [cropping, setCropping] = useState<File>();
+  const fileInput = useRef<HTMLInputElement>(null);
+  // Once created, later attempts (e.g. a retried photo upload) update the same profile.
+  const saved = useRef<Profile | undefined>(profile);
+  useEffect(() => () => { if (pendingPhoto) URL.revokeObjectURL(pendingPhoto.url); }, [pendingPhoto]);
+  const savedPhoto = saved.current && isPhotoAvatar(saved.current.avatar) ? { avatar: saved.current.avatar, url: profilePhotoUrl(saved.current.id, saved.current.avatar) } : undefined;
+  const ownPhoto: OwnPhoto | undefined = pendingPhoto ? { avatar: PENDING_PHOTO, url: pendingPhoto.url } : savedPhoto;
+  const pickFile = (file?: File) => {
+    if (!file) return;
+    if (!/^image\//.test(file.type) || file.size > MAX_PICKED_BYTES) { setError("JPEG, PNG, WebP, GIF 사진만 올릴 수 있어요. 40MB 이하로 골라 주세요."); return; }
+    setError("");
+    setCropping(file);
+  };
   const [kids, setKids] = useState(profile?.kids ?? false);
   const [pinEnabled, setPinEnabled] = useState(profile?.hasPin ?? false);
   const [pin, setPin] = useState("");
@@ -43,10 +80,31 @@ function ProfileEditor({ profile, onDone, onCancel, onDelete }: { profile?: Prof
     if (!name.trim()) return;
     if (pinEnabled && (pin || !profile?.hasPin) && (pin !== confirmation || !/^[0-9]{4,8}$/.test(pin))) { setError("4~8자리 숫자 PIN을 동일하게 두 번 입력해 주세요."); return; }
     setBusy(true); setError("");
-    const body = { name: name.trim(), avatar, kids, ...(!pinEnabled && profile?.hasPin ? { pin: null } : pinEnabled && pin ? { pin } : {}) };
-    try { onDone(await api<Profile>(profile ? `/profiles/${encodeURIComponent(profile.id)}` : "/profiles", { method: profile ? "PATCH" : "POST", body })); }
-    catch (e) { setError(e instanceof ApiError && e.code === "profile-limit" ? `프로필은 계정당 ${MAX_PROFILES}개까지 만들 수 있어요.` : "저장하지 못했어요. 다시 시도해 주세요."); }
-    finally { setBusy(false); }
+    const upload = avatar === PENDING_PHOTO ? pendingPhoto : undefined;
+    const target = saved.current;
+    // A new picture is attached after the profile exists; until then a new profile has no picture.
+    const avatarField = upload ? (target ? {} : { avatar: null }) : { avatar };
+    const body = { name: name.trim(), kids, ...avatarField, ...(!pinEnabled && profile?.hasPin ? { pin: null } : pinEnabled && pin ? { pin } : {}) };
+    try { saved.current = await api<Profile>(target ? `/profiles/${encodeURIComponent(target.id)}` : "/profiles", { method: target ? "PATCH" : "POST", body }); if (target) clearLinkedCards(); }
+    catch (e) {
+      setError(e instanceof ApiError && e.code === "profile-limit" ? `프로필은 계정당 ${MAX_PROFILES}개까지 만들 수 있어요.` : "저장하지 못했어요. 다시 시도해 주세요.");
+      setBusy(false);
+      return;
+    }
+    if (upload) {
+      try {
+        saved.current = await uploadProfilePhoto(saved.current.id, upload.image);
+        setPendingPhoto(undefined);
+        setAvatar(saved.current.avatar ?? randomAvatar());
+      } catch (e) {
+        const code = e instanceof ApiError ? e.status : 0;
+        setError(code === 413 ? "사진이 너무 커요. 다른 사진을 골라 주세요." : code === 415 || code === 422 ? "이 사진은 쓸 수 없어요. 다른 사진을 골라 주세요." : "프로필은 저장했지만 사진을 올리지 못했어요. 다시 저장해 주세요.");
+        setBusy(false);
+        return;
+      }
+    }
+    setBusy(false);
+    onDone(saved.current);
   };
   const remove = async () => {
     if (!profile) return;
@@ -57,10 +115,15 @@ function ProfileEditor({ profile, onDone, onCancel, onDelete }: { profile?: Prof
   return (
     <form className="profile-editor" onSubmit={submit}>
       <button type="button" className="profile-editor-avatar" aria-expanded={picking} aria-label="프로필 이미지 바꾸기" onClick={() => setPicking(v => !v)}>
-        <Avatar profile={{ name: name || "?", color: "violet", avatar }} size={120} />
+        <Avatar profile={{ name: name || "?", color: "violet", avatar, id: saved.current?.id, photoUrl: avatar === PENDING_PHOTO ? pendingPhoto?.url : undefined }} size={120} />
         <span className="profile-editor-pencil" aria-hidden="true"><Pencil size={16} /></span>
       </button>
-      {picking && <AvatarPicker value={avatar} onPick={id => setAvatar(id)} />}
+      {picking && <AvatarPicker value={avatar} onPick={id => setAvatar(id)} photo={ownPhoto}
+        onUpload={isRemoteMode() ? undefined : () => fileInput.current?.click()} />}
+      <input ref={fileInput} type="file" accept="image/jpeg,image/png,image/webp,image/gif" hidden
+        onChange={event => { pickFile(event.target.files?.[0]); event.target.value = ""; }} />
+      {cropping && <PhotoCropper file={cropping} onCancel={() => setCropping(undefined)}
+        onDone={image => { setCropping(undefined); setPendingPhoto({ image, url: URL.createObjectURL(image) }); setAvatar(PENDING_PHOTO); }} />}
       <input autoFocus={!!profile} value={name} maxLength={20} placeholder="이름" aria-label="프로필 이름" onChange={event => setName(event.target.value)} />
       <label className="profile-kids">
         <span><b>어린이 프로필</b><small>12세 이하 등급이거나 가족·키즈 장르인 작품만 보여요.</small></span>
@@ -117,7 +180,8 @@ export function ProfilesPage() {
   const finishEditing = async () => {
     if (busy) return;
     setBusy(true); setError("");
-    try { await api("/profiles/lock", { method: "POST" }); await refresh(); setEditing(null); }
+    // An edit may have changed kids rules or locks; previews opened before it must not come back.
+    try { await api("/profiles/lock", { method: "POST" }); clearLinkedCards(); await refresh(); setEditing(null); }
     catch { setError("프로필을 잠그지 못했어요. 다시 시도해 주세요."); }
     finally { setBusy(false); }
   };

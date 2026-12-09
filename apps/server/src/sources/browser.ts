@@ -1,3 +1,4 @@
+import type { DocumentContext } from './documents.js';
 import { SourceSessions } from './session.js';
 import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
@@ -49,12 +50,19 @@ export class SourceBrowser {
 
   get configured() { return this.endpoint !== undefined; }
 
-  invocation(scope: string, proxy: string | undefined): Pick<MangayomiInvocation, 'webview' | 'http' | 'timeoutMs'> {
-    return this.configured ? {
-      timeoutMs: 120_000,
-      http: (request, signal) => this.sessions.request(scope, proxy, request, signal),
-      webview: (request, signal) => this.evaluate(scope, proxy, request, signal),
-    } : {};
+  invocation(scope: string, proxy: string | undefined, documents?: DocumentContext, enabled = true): Pick<MangayomiInvocation, 'webview' | 'http' | 'timeoutMs'> {
+    const browser = enabled && this.configured;
+    if (!browser && !documents) return {};
+    return {
+      http: (request, signal) => {
+        if (request.options?.browserSession && !browser) throw new Error('source_browser_unavailable');
+        return this.sessions.request(scope, proxy, request, signal, undefined, documents);
+      },
+      ...(browser && {
+        timeoutMs: 120_000,
+        webview: (request, signal) => this.evaluate(scope, proxy, request, signal),
+      }),
+    };
   }
 
   async evaluate(scope: string, proxy: string | undefined, input: SourceWebViewRequest, signal: AbortSignal): Promise<unknown> {

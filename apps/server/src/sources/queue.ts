@@ -1,20 +1,29 @@
+import { outsideExtensionTask } from './extensions/vendor/host.mjs';
+import { ApiFailure } from '../util.js';
+
+export class BackgroundDeferred extends ApiFailure {
+  constructor() { super(429, 'source-busy'); }
+}
+
 export type SourceLane = 'background' | 'interactive' | 'exclusive';
 interface Job { lane: SourceLane; start: () => void }
 interface Queue { jobs: Job[]; active: Set<SourceLane>; idle: (() => void)[] }
 /** One list lane and one reserved page/player lane; management operations exclude both. */
 export class SourceQueue {
   private queues = new Map<string, Queue>();
+  idle(id: string) { return !this.queues.has(id); }
   run<T>(id: string, lane: SourceLane, task: () => Promise<T>): Promise<T> {
     const queue = this.queues.get(id) || { jobs: [], active: new Set<SourceLane>(), idle: [] };
     if (queue.jobs.filter(job => job.lane === lane).length + Number(queue.active.has(lane)) >= 8) return Promise.reject(new Error('source-busy'));
     this.queues.set(id, queue);
     return new Promise<T>((resolve, reject) => {
-      queue.jobs.push({ lane, start: () => {
+      // Register the task and its queue-pump continuation outside the previous job's lane.
+      queue.jobs.push({ lane, start: () => outsideExtensionTask(() => {
         queue.active.add(lane);
         Promise.resolve().then(task).then(resolve, reject).finally(() => {
           queue.active.delete(lane); this.pump(id, queue);
         });
-      } });
+      }) });
       this.pump(id, queue);
     });
   }

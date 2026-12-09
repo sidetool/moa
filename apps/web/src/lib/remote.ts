@@ -143,8 +143,10 @@ export function installRemoteNavigation(router: ReturnType<typeof createBrowserR
     const target=event.target instanceof HTMLElement ? event.target : document.activeElement as HTMLElement;
     const typing=target.matches('textarea,input:not([type="range"]):not([type="checkbox"]):not([type="radio"]),[contenteditable="true"]');
     const select = target.matches('select,[role="combobox"]');
-    if (remotePreference()==='auto' && !document.querySelector('.player') && arrow && !typing && !select) { directionalInput=true; paintMode(); }
-    if (!isRemoteMode()) return;
+    // Direct-manipulation surfaces (e.g. a photo crop) move their content with arrows instead of focus.
+    const ownsArrows = arrow && !!target.closest('[data-own-arrows]');
+    if (remotePreference()==='auto' && !document.querySelector('.player') && arrow && !typing && !select && !ownsArrows) { directionalInput=true; paintMode(); }
+    if (!isRemoteMode() || ownsArrows) return;
     if (arrow || key==='Enter') { autoFocused=false; }
     const back=key==='Back' || (key==='Backspace' && !typing);
     if (!arrow && !back && key!=='Enter' && !key.startsWith('Media')) return;
@@ -174,7 +176,11 @@ export function installRemoteNavigation(router: ReturnType<typeof createBrowserR
       event.preventDefault();event.stopImmediatePropagation();
       const root=scope(), choices=items(root), active=document.activeElement as HTMLElement;
       if (!choices.includes(active)) { focus(choices[0]); return; }
-      focus(nearest(active,choices,key,root.matches(modalSelector)));
+      const next = nearest(active,choices,key,root.matches(modalSelector));
+      focus(next);
+      if (!event.repeat && next && next !== active && document.activeElement === next) {
+        next.dispatchEvent(new Event('moa:directional-focus', { bubbles: true }));
+      }
     } else if (key==='Enter' && (!target.matches('input,textarea,select,[contenteditable="true"]') || target.matches('input[type="checkbox"],input[type="radio"]'))) {
       event.preventDefault();event.stopImmediatePropagation();
       if (event.repeat) return;

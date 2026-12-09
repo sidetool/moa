@@ -116,7 +116,7 @@ test('legacy details acquire new observations safely; completed detail reads sta
  db.run("INSERT INTO source_media VALUES('m','s','/m',?)",Date.now()-30*DAY);
  try {
   assert.equal(db.get('SELECT * FROM source_detail_observations'),undefined);
-  await sources.detail('m');assert.equal(calls,1);
+  await sources.detail('m');await sources['reads'].drain('s');assert.equal(calls,1);
   // Historical detail_at did not invent a long stable period.
   assert.deepEqual(new DetailPolicy(db).policy('m'),ACTIVE_DETAIL_POLICY);
   db.run('UPDATE source_detail_observations SET changed_at=?',Date.now()-22*DAY);
@@ -125,7 +125,7 @@ test('legacy details acquire new observations safely; completed detail reads sta
   await sources.close();db.close();db=new Store(root);sources=create();
   await sources.detail('m');assert.equal(calls,1);
   db.run('UPDATE source_read_cache SET fetched=?',Date.now()-4*DAY);
-  await sources.detail('m');await sources.close();assert.equal(calls,2);
+  await sources.detail('m');await sources['reads'].drain('s');await sources.close();assert.equal(calls,2);
   assert.deepEqual(new DetailPolicy(db).policy('m'),COMPLETED_DETAIL_POLICY);
  } finally {await sources.close();db.close();await rm(root,{recursive:true,force:true});}
 });

@@ -1,7 +1,7 @@
 import { catalogFreshMs } from '../system/catalog-refresh.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { TmdbScheduler, type TmdbWork, type TmdbPriority } from './tmdb-scheduler.js';
-import { trailerCandidates } from './tmdb-trailers.js';
+import { tmdbTrailers, trailerSearchTitle, type TrailerSearchTitle } from './tmdb-trailers.js';
 import { koreanReviewText, reviewText } from './review-text.js';
 import { tmdbPeople, tmdbPersonWorks } from './tmdb-people.js';
 import { parseSeasonInfo } from '../catalog/season-info.js';
@@ -15,6 +15,7 @@ const API = 'https://api.themoviedb.org/3';
 const IMG = 'https://image.tmdb.org/t/p/';
 const DAY = 86_400_000;
 const TITLE_TTL = 7 * DAY, MISS_TTL = 3 * DAY;
+export const titleFreshMs = (db: Store) => catalogFreshMs(db, TITLE_TTL);
 const ACCEPT = 80;
 export const MATCH_VERSION = 2;
 
@@ -32,7 +33,16 @@ interface CardInfo {
   adult?: boolean; genreIds?: number[]; rating?: number; certification?: string; overview?: string; animation: boolean; originCountries?: string[]; runtime?: number;
   seasons?: Record<string, { poster?: string; year?: number; episodes?: number }>;
 }
-interface DetailInfo { tagline?: string; people: Person[]; trailer?: string; trailers?: string[]; trailerCheckedAt?: number; similar: MetadataCandidate[] }
+export function cachedTitleCards(db: Store, items: { kind: string; id: number }[]) {
+  const cards = new Map<string, CardInfo>();
+  if (!items.length) return cards;
+  const rows = db.all(`SELECT kind,tmdb_id,card FROM tmdb_titles WHERE (kind,tmdb_id) IN
+    (SELECT json_extract(value,'$[0]'),json_extract(value,'$[1]') FROM json_each(?))`,
+    JSON.stringify(items.map(item => [item.kind, item.id])));
+  for (const row of rows) cards.set(`${row.kind}:${row.tmdb_id}`, JSON.parse(row.card));
+  return cards;
+}
+interface DetailInfo { tagline?: string; people: Person[]; trailer?: string; trailers?: string[]; trailerCheckedAt?: number; trailerSearch?: TrailerSearchTitle | null; englishFallback?: string; similar: MetadataCandidate[] }
 interface EpisodeInfo { number: number; name?: string; overview?: string; still?: string; airDate?: string; runtime?: number }
 interface Target { text: string; season?: number }
 
@@ -258,17 +268,24 @@ export class Tmdb {
   }
 
   /** Explicit trailer discovery: fixed TMDB identity, no extension extraction or automatic title linking. */
-  async shortTrailers(kind: MetadataKind, id: number): Promise<{trailers:string[]; adult:boolean}> {
+  async shortTrailers(kind: MetadataKind, id: number, priority: TmdbPriority = 'foreground'): Promise<{trailers:string[]; adult:boolean; search?:TrailerSearchTitle; englishFallback?:string; stale?:boolean}> {
     if (!this.enabled) throw new ApiFailure(503,'metadata-unconfigured');
     if (!['tv','movie'].includes(kind) || !Number.isSafeInteger(id) || id <= 0) throw new ApiFailure(400,'invalid-metadata-identity');
     const cached=this.db.get('SELECT card,detail,fetched_at FROM tmdb_titles WHERE kind=? AND tmdb_id=?',kind,id);
     if(cached){
-      void this.title(kind,id).catch(()=>{});
-      const detail=JSON.parse(cached.detail),card=JSON.parse(cached.card);
-      if(Array.isArray(detail.trailers))return {trailers:detail.trailers,adult:card.adult!==false};
+      const detail: DetailInfo = JSON.parse(cached.detail), card: CardInfo = JSON.parse(cached.card);
+      // Upgrade old trailer lists on access using the same background deduplication and backoff as stale titles.
+      const stale = detail.trailerSearch === undefined || cached.fetched_at <= Date.now() - titleFreshMs(this.db);
+      if (stale) void this.title(kind,id,false,true).catch(()=>{});
+      if (Array.isArray(detail.trailers)) return {
+        trailers: detail.trailers, adult: card.adult !== false, search: detail.trailerSearch ?? undefined,
+        englishFallback: detail.englishFallback, stale: stale || this.titleRefreshing(kind, id),
+      };
     }
-    const data=await this.get(`/${kind}/${id}`,{language:'ko-KR',append_to_response:'videos',include_video_language:'ko,en,ja,null'});
-    return {trailers:trailerCandidates(data?.videos?.results),adult:data?.adult!==false};
+    const data=await this.context.run({priority, revision:this.configurationRevision}, () =>
+      this.get(`/${kind}/${id}`,{language:'ko-KR',append_to_response:'videos',include_video_language:'ko,en,ja,null'}));
+    const { trailers, hasKorean, englishFallback } = tmdbTrailers(data?.videos?.results);
+    return { trailers, englishFallback, adult: data?.adult !== false, search: hasKorean ? undefined : trailerSearchTitle(data) };
   }
 
   async upcoming(kind:'movie'|'tv',id:number):Promise<Array<Omit<import('@moa/shared').WatchlistNewsEvent,'mediaId'|'title'>>>{
@@ -325,12 +342,12 @@ export class Tmdb {
     return seasons.length ? seasons.map(row => row.season) : [1];
   }
   /** A first detail can use a small matching budget. Persisted playable detail renders immediately. */
-  async ensureDetail(id: string, budgetMs: number) {
+  async ensureDetail(id: string, budgetMs: number, priority?: TmdbPriority) {
     if (!this.enabled) return;
     const existing = linked(this.db,id);
     const ready = existing && Array.isArray(JSON.parse(existing.detail).trailers)
       || this.db.get('SELECT 1 FROM episodes WHERE media_id=? LIMIT 1',id);
-    const context = this.currentWork();
+    const context = priority ? { ...this.currentWork(), priority } : this.currentWork();
     const work = this.context.run(context, async () => {
       await this.link(id);
       if (!this.validRevision(context.revision)) return;
@@ -366,7 +383,7 @@ export class Tmdb {
     const retry = row && (row.status === 'none' || row.status === 'auto' && row.score < 100) && foreignSource(this.db, id).foreign && (this.db.get('SELECT version FROM tmdb_match_versions WHERE media_id=?', id)?.version || 0) < MATCH_VERSION;
     if (!force && !retry && row?.status === 'none' && row.checked_at > Date.now() - Math.min(MISS_TTL,catalogFreshMs(this.db,MISS_TTL))) return Promise.resolve();
     if (!retry && accepted && row.fetched_at != null) {
-      if (row.fetched_at <= Date.now()-catalogFreshMs(this.db,TITLE_TTL)) void this.title(row.kind,row.tmdb_id).catch(() => {});
+      if (row.fetched_at <= Date.now()-titleFreshMs(this.db)) void this.title(row.kind,row.tmdb_id).catch(() => {});
       return Promise.resolve();
     }
     const context = {...this.currentWork()};
@@ -447,12 +464,20 @@ export class Tmdb {
       if (!current) return;
       const fresh: DetailInfo = JSON.parse(current.detail);
       if (Array.isArray(fresh.trailers)) return; // a concurrent title refresh already supplied newer metadata
-      const trailers = trailerCandidates(data.results);
-      this.db.run('UPDATE tmdb_titles SET detail=? WHERE kind=? AND tmdb_id=?',JSON.stringify({...fresh,trailer:trailers[0],trailers}),kind,id);
+      const { trailers, hasKorean, englishFallback } = tmdbTrailers(data.results);
+      this.db.run('UPDATE tmdb_titles SET detail=? WHERE kind=? AND tmdb_id=?',JSON.stringify({...fresh,trailer:trailers[0],trailers,englishFallback,trailerSearch:hasKorean ? null : fresh.trailerSearch}),kind,id);
     })().finally(() => { if (this.trailerRequests.get(key) === work) this.trailerRequests.delete(key); });
     this.trailerRequests.set(key,work); return work;
   }
-  private title(kind: MetadataKind, tmdbId: number, force = false): Promise<CardInfo | null> {
+  titleRefreshing(kind: MetadataKind, id: number) {
+    return this.titleRequests.has(`title:${kind}:${id}`);
+  }
+  /** Recommendation seeds already have accepted external IDs. Join only the title write. */
+  async warmRecommendationTitle(kind: MetadataKind, id: number) {
+    if (!this.enabled || (this.retryAfter.get(`title:${kind}:${id}`) ?? 0) > Date.now()) return;
+    await this.context.run({priority:'background', revision:this.configurationRevision}, () => this.title(kind, id, true));
+  }
+  private title(kind: MetadataKind, tmdbId: number, force = false, refreshCached = false): Promise<CardInfo | null> {
     const key = `title:${kind}:${tmdbId}`, revision = this.currentWork().revision;
     const cached = this.db.get('SELECT card,fetched_at FROM tmdb_titles WHERE kind=? AND tmdb_id=?',kind,tmdbId);
     const refresh = (background: boolean) => {
@@ -472,7 +497,7 @@ export class Tmdb {
       this.titleRequests.set(key,{work,context}); return work;
     };
     if(cached && !force) {
-      if(cached.fetched_at <= Date.now()-catalogFreshMs(this.db,TITLE_TTL) && (this.retryAfter.get(key)||0)<=Date.now()) void refresh(true).catch(()=>{});
+      if((refreshCached || cached.fetched_at <= Date.now()-titleFreshMs(this.db)) && (this.retryAfter.get(key)||0)<=Date.now()) void refresh(true).catch(()=>{});
       return Promise.resolve(JSON.parse(cached.card));
     }
     return refresh(false);
@@ -523,9 +548,9 @@ export class Tmdb {
       runtime: d.runtime || undefined, ...(kind === 'tv' ? { seasons } : {}),
     };
     const cast: any[] = (kind === 'tv' ? d.aggregate_credits?.cast : d.credits?.cast) || [];
-    const trailers = trailerCandidates(d.videos?.results);
+    const { trailers, hasKorean, englishFallback } = tmdbTrailers(d.videos?.results);
     const detail: DetailInfo = {
-      tagline: d.tagline || undefined, trailer: trailers[0], trailers,
+      tagline: d.tagline || undefined, trailer: trailers[0], trailers, englishFallback, trailerSearch: hasKorean ? null : trailerSearchTitle(d) ?? null,
       people: cast.slice(0, 16).map(p => ({ ...(Number.isSafeInteger(p.id) && p.id > 0 ? {identity:{provider:this.providerId,id:String(p.id)}} : {}), name: p.name, role: (p.roles?.[0]?.character || p.character || '').replace(/\s*\((?:voice|목소리)\)\s*$/i, '') || undefined, photo: img('w185', p.profile_path) })),
       similar: (d.recommendations?.results || []).filter((r: any) => r.poster_path).slice(0, 18).map((r: any) => candidate(r, kind)),
     };
@@ -535,7 +560,7 @@ export class Tmdb {
   private season(tvId: number, number: number, force = false): Promise<void> {
     const key = `${tvId}:${number}`, retryKey = 'season:'+key;
     const cached = this.db.get('SELECT fetched_at,payload FROM tmdb_seasons WHERE tmdb_id=? AND season=?',tvId,number);
-    const freshMs = cached?.payload === '[]' ? Math.min(60_000,catalogFreshMs(this.db,TITLE_TTL)) : catalogFreshMs(this.db,TITLE_TTL);
+    const freshMs = cached?.payload === '[]' ? Math.min(60_000,titleFreshMs(this.db)) : titleFreshMs(this.db);
     if (!force && ((this.retryAfter.get(retryKey) ?? 0) > Date.now() || cached && Date.now()-cached.fetched_at < freshMs)) return Promise.resolve();
     let running = this.seasonRequests.get(key);
     if (running) {
@@ -662,10 +687,13 @@ export function linkInfo(db: Store, id: string, enabled: boolean): MetadataLink 
   return { status: row.status, ...(row.kind ? { kind: row.kind, id: row.tmdb_id } : {}), ...(row.season != null ? { season: row.season } : {}), ...(title ? { title: JSON.parse(title.card).title } : {}) };
 }
 /** Remote titles prefer TMDB artwork; local libraries keep their own files first. */
-export function overlayCard<T extends MediaCard>(db: Store, card: T, local: boolean, episodes?: Episode[]): T {
-  const row = linked(db, card.id);
-  const original = card.originalTitle || db.get('SELECT title FROM media WHERE id=?',card.id)?.title || card.title;
-  if (!local && db.get("SELECT 1 FROM sqlite_master WHERE name='source_entries'")) {
+export function overlayCard<T extends MediaCard>(db: Store, card: T, local: boolean, episodes?: Episode[], batch?: {
+  link?: Record<string, any>; original: string; lang?: string; sourceLang?: string; seasons: Map<string,string>;
+}): T {
+  const row = batch ? batch.link : linked(db, card.id);
+  const original = card.originalTitle || batch?.original || db.get('SELECT title FROM media WHERE id=?',card.id)?.title || card.title;
+  if (!local && batch?.lang) card = { ...card, provider: { ...card.provider, lang: batch.lang } };
+  if (!local && !batch && db.get("SELECT 1 FROM sqlite_master WHERE name='source_entries'")) {
     const entry = db.get('SELECT entry FROM source_entries WHERE id=?', card.provider.id);
     const lang = entry && JSON.parse(entry.entry).lang;
     if (lang) card = { ...card, provider: { ...card.provider, lang } };
@@ -681,7 +709,8 @@ export function overlayCard<T extends MediaCard>(db: Store, card: T, local: bool
     const targetId = resume.episodeId;
     const target = episodes.find(episode => episode.id === targetId);
     if (target) {
-      const cached = cachedSeason(db, row.tmdb_id, !local && row.season != null ? row.season : target.season);
+      const seasonNumber = !local && row.season != null ? row.season : target.season;
+      const cached: EpisodeInfo[] | undefined = batch ? JSON.parse(batch.seasons.get(`${row.tmdb_id}:${seasonNumber}`) ?? 'null') : cachedSeason(db, row.tmdb_id, seasonNumber);
       if (cached?.length) {
         const season = episodes.filter(episode => episode.season === target.season);
         const thumb = matchSeasonEpisodes(season, cached).get(target.number)?.still;
@@ -689,16 +718,17 @@ export function overlayCard<T extends MediaCard>(db: Store, card: T, local: bool
       }
     }
   }
+  const foreign = !local && (batch ? Boolean(batch.sourceLang && !/^ko(?:-|$)/i.test(batch.sourceLang)) : foreignSource(db, card.id).foreign);
   const sourceSeason = parseSeasonInfo(original);
   const inferredSeason = row.kind === 'tv' && !local && !sourceSeason.final ? sourceSeason.season ?? 1 : undefined;
   const parsed = parseSeasonInfo(original, { season: row.season ?? inferredSeason, seasons: Object.keys(info.seasons || {}).map(Number), kind: row.kind });
   return {
     ...card,
     ...(resume ? { resume } : {}),
-    baseTitle: !local && foreignSource(db,card.id).foreign && /[가-힣]/.test(info.title) ? parseSeasonInfo(info.title).baseTitle : parsed.baseTitle,
+    baseTitle: foreign && /[가-힣]/.test(info.title) ? parseSeasonInfo(info.title).baseTitle : parsed.baseTitle,
     seasonInfo: parsed.seasonInfo,
     audio: parsed.audio,
-    ...(!local && foreignSource(db,card.id).foreign && /[가-힣]/.test(info.title) ? { title: localizedTitle(info.title, original), originalTitle: original } : {}),
+    ...(foreign && /[가-힣]/.test(info.title) ? { title: localizedTitle(info.title, original), originalTitle: original } : {}),
     ...(prefer(card.poster, poster) ? { poster: prefer(card.poster, poster) } : {}),
     ...(info.backdrop || card.backdrop ? { backdrop: info.backdrop || card.backdrop } : {}),
     ...(info.logo ? { logo: info.logo } : {}),

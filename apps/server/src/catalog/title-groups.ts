@@ -2,7 +2,7 @@ import { parseSeasonInfo, seasonIdentity, searchRelevance } from './season-info.
 import { createHash, randomUUID } from 'node:crypto';
 import { parseSeason } from '../subtitles/korean/index.js';
 import type { MediaCard, TitleGroup } from '@moa/shared';
-import { Catalog } from './service.js';
+import { Catalog, type EpisodePreviewSize } from './service.js';
 import { ApiFailure, normalize } from '../util.js';
 import { subtitleQuery } from '../subtitles/query.js';
 
@@ -156,7 +156,7 @@ export class TitleGroups {
   group(id: string, profile: string): TitleGroup {
     const map = this.mapping(profile), key = map.get(id);
     if (!key) throw new ApiFailure(404,'media-not-found');
-    return { id:key, manual:key.startsWith('manual:'), members:[...map].filter(([,g]) => g === key).map(([mid]) => this.catalog.card(this.catalog.db.get('SELECT * FROM media WHERE id=?',mid)!,profile)) };
+    return { id:key, manual:key.startsWith('manual:'), members:this.catalog.cardsById([...map].filter(([,g]) => g === key).map(([mid]) => mid), profile) };
   }
   relatedEpisodes(episodeId: string, profile: string) {
     const episode = this.catalog.db.get('SELECT media_id FROM episodes WHERE id=?', episodeId);
@@ -208,8 +208,8 @@ export class TitleGroups {
     const watched = this.latestWatchedMembers(profile, mapping, new Set(representatives.keys()));
     return [...representatives].map(([group, saved]) => ({ group, saved: saved.id, watched: watched.get(group) }));
   }
-  saved(profile: string, ids = this.savedIds(profile)) {
-    return this.resolveMapped(ids, profile, this.mapping(profile), undefined, true)
+  saved(profile: string, ids = this.savedIds(profile), previewSize: EpisodePreviewSize = 12) {
+    return this.resolveMapped(ids, profile, this.mapping(profile), { withHistory: true, previewSize })
       .map(card => ({ ...card, watchlistMediaId: card.id }));
   }
   savedMembers(profile: string, detailId: string, savedEdition: string) {
@@ -220,25 +220,28 @@ export class TitleGroups {
     return this.savedIds(profile).filter(id => mapping.get(id) === group);
   }
   resolve(ids: string[], profile: string, query?: string): MediaCard[] {
-    return this.resolveMapped(ids,profile,this.mapping(profile),query);
+    return this.resolveMapped(ids,profile,this.mapping(profile), { query });
   }
-  private resolveMapped(ids:string[],profile:string,map:Map<string,string>,query?:string,withHistory = query !== undefined):MediaCard[]{
+  private resolveMapped(ids:string[],profile:string,map:Map<string,string>, {
+    query, withHistory = query !== undefined, previewSize = 12,
+  }: { query?: string; withHistory?: boolean; previewSize?: EpisodePreviewSize } = {}):MediaCard[]{
+    const selected = [...new Set(ids)].filter(id => map.has(id));
+    const watched = withHistory ? this.latestWatchedMembers(profile, map, new Set(selected.map(id => map.get(id)!))) : undefined;
+    const hydrated = new Map(this.catalog.cardsById([...new Set([...selected, ...(watched?.values() ?? [])])], profile, { previewSize }).map(card => [card.id, card]));
     const groups = new Map<string,MediaCard[]>();
-    for (const id of new Set(ids)) {
-      const k = map.get(id); if (!k) continue;
-      const cards = groups.get(k) || [];
-      cards.push(this.catalog.card(this.catalog.db.get('SELECT * FROM media WHERE id=?',id)!,profile)); groups.set(k,cards);
+    for (const id of selected) {
+      const key = map.get(id)!, card = hydrated.get(id);
+      if (!card) continue;
+      const cards = groups.get(key) ?? [];
+      cards.push(card);
+      groups.set(key, cards);
     }
-    // History is read fresh, independently of the cached identity mapping. Only real
-    // viewing activity participates; a completed latest source must suppress an older resume.
-    const watched = withHistory ? this.latestWatchedMembers(profile, map, new Set(groups.keys())) : undefined;
     return [...groups].map(([groupId, cards]) => {
       const representative = cards.reduce((best, card) => providerRank(card.provider) < providerRank(best.provider) ? card : best);
       const watchedId = watched?.get(groupId);
-      const latest = watchedId ? cards.find(card => card.id === watchedId)
-        ?? this.catalog.card(this.catalog.db.get('SELECT * FROM media WHERE id=?', watchedId)!, profile) : undefined;
+      const latest = watchedId ? hydrated.get(watchedId) : undefined;
       return { ...representative, groupId, groupMemberIds: cards.map(card => card.id),
-        ...(latest ? { resume: latest.resume, progress: latest.progress, resumeMediaId: latest.id } : {}),
+        ...(latest ? { resume: latest.resume, progress: latest.progress, resumeMediaId: latest.id, episodePreview: latest.episodePreview } : {}),
         langs: [...new Set(cards.flatMap(c => c.provider.lang ? [c.provider.lang] : []))].sort(),
         ...(query?.trim() ? { relevance: Math.max(...cards.map(c => searchRelevance(c,query))) } : {}),
         sourceCount: new Set(cards.map(c => c.provider.id)).size };
@@ -251,15 +254,18 @@ export class TitleGroups {
       const key = mapping.get(row.id) ?? row.id;
       const group = members.get(key) ?? []; group.push(row); members.set(key, group);
     }
+    const needed = new Set(recent.filter(card => card.resume).map(card => mapping.get(card.id) ?? card.id));
+    const ids = [...needed].flatMap(key => members.get(key)!.map(row => row.id));
+    const hydrated = new Map(this.catalog.cardsById(ids, profile, { previewSize: 1 }).map(card => [card.id, card]));
     return recent.flatMap(card => {
       const key = mapping.get(card.id) ?? card.id;
       if (seen.has(key)) return [];
       seen.add(key);
       if (!card.resume) return [];
-      const group = members.get(key)!.map(row => this.catalog.card(row, profile));
+      const group = members.get(key)!.map(row => hydrated.get(row.id)!);
       const rank = (item: MediaCard) => item.provider.lang === 'ko' ? 0 : item.provider.lang === 'all' || item.provider.kind === 'local' ? 1 : 2;
       const representative = group.reduce((best, item) => rank(item) < rank(best) ? item : best);
-      return [{ ...representative, groupId: mapping.get(card.id), resumeMediaId: card.id, resume: card.resume, progress: card.progress,
+      return [{ ...representative, groupId: mapping.get(card.id), resumeMediaId: card.id, resume: card.resume, progress: card.progress, episodePreview: hydrated.get(card.id)?.episodePreview,
         sourceCount: new Set(group.map(item => item.provider.id)).size,
         langs: [...new Set(group.flatMap(item => item.provider.lang ? [item.provider.lang] : []))].sort() }];
     });
@@ -269,14 +275,16 @@ export class TitleGroups {
    * Existing identity/season/edition rules and profile overrides decide equivalence. */
   popular(lists:{sourceId:string;ids:string[]}[],profile:string):MediaCard[]{
     const map=this.mapping(profile), scores=new Map<string,{points:number;sources:number;best:number;ids:Set<string>}>();
+    const ids = [...new Set(lists.flatMap(list => list.ids))];
+    const metadata = new Map(this.catalog.db.all('SELECT id,metadata FROM media WHERE id IN (SELECT value FROM json_each(?))', JSON.stringify(ids))
+      .map(row => [row.id, JSON.parse(row.metadata)]));
     const providers=new Set<string>();
     for(const list of [...lists].sort((a,b)=>a.sourceId.localeCompare(b.sourceId))){
       if(providers.has(list.sourceId))continue;providers.add(list.sourceId);
       const seen=new Set<string>();
       for(const [i,id] of list.ids.slice(0,20).entries()){
         const key=map.get(id);if(!key||seen.has(key))continue;
-        const row=this.catalog.db.get('SELECT metadata FROM media WHERE id=?',id);
-        const meta=JSON.parse(row!.metadata);
+        const meta=metadata.get(id);
         if(meta.live||meta.provider?.id!==list.sourceId)continue;
         seen.add(key);
         const score=scores.get(key)??{points:0,sources:0,best:Infinity,ids:new Set<string>()};
@@ -284,7 +292,7 @@ export class TitleGroups {
       }
     }
     const ranked=[...scores].sort(([ka,a],[kb,b])=>b.points-a.points||b.sources-a.sources||a.best-b.best||ka.localeCompare(kb));
-    return ranked.slice(0,10).flatMap(([,score])=>this.resolveMapped([...score.ids],profile,map));
+    return this.resolveMapped(ranked.slice(0,10).flatMap(([, score]) => [...score.ids]), profile, map);
   }
   change(id: string, profile: string, action: string, otherId?: string) {
     const group = this.group(id,profile), db = this.catalog.db;

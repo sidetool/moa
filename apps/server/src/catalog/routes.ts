@@ -24,7 +24,7 @@ export function registerCatalogRoutes(app: FastifyInstance, { db, catalog, group
   };
   const assertVisible = (id: string, req: FastifyRequest) => {
     assertProfileMedia(id, req);
-    sources.assertDetailAvailable(id);
+    catalog.assertDetailAvailable(id);
   };
   app.get('/api/home', { schema: { querystring: object({ type: typeQuery, providers: { type: 'string', maxLength: 4096 }, continueScope: { type: 'string', enum: ['tab', 'all'], default: 'tab' }, watchlistScope: { type: 'string', enum: ['tab', 'all'], default: 'tab' }, titleGrouping: { type: 'string', enum: ['true', 'false'], default: 'true' } }) } }, async (req, reply) => {
     reply.header('Cache-Control', 'private, no-store');
@@ -36,7 +36,7 @@ export function registerCatalogRoutes(app: FastifyInstance, { db, catalog, group
       await tmdb.ensure(visible, cold ? 1500 : 0, cold ? 'foreground' : 'background');
       if (cold) { pins.assertOwner(profile(req),req); home = homeForProfile(); }
     }
-    return {...home, refreshing:visible.some(id=>tmdb.detailRefreshing(id)), rows:home.rows.map(row=>row.kind === 'watchlist' && query(req).titleGrouping !== 'false' ? {...row,items:groups.saved(profile(req),row.items.map(c=>c.id))} : row)};
+    return {...home, refreshing:visible.some(id=>tmdb.detailRefreshing(id)), rows:home.rows.map(row=>row.kind === 'watchlist' && query(req).titleGrouping !== 'false' ? {...row,items:groups.saved(profile(req),row.items.map(c=>c.id),1)} : row)};
   });
   app.put('/api/home/continue/:mediaId/hidden', { schema: { params: idParams('mediaId'), querystring: object({ groupId: string, resumeMediaId: string }) } }, async req => {
     const id = params(req).mediaId, viewer = profile(req);
@@ -78,11 +78,25 @@ export function registerCatalogRoutes(app: FastifyInstance, { db, catalog, group
   });
   app.get('/api/episodes/:id/context', {schema:{params:idParams()}}, async req=>{const e=db.get('SELECT media_id,season,number FROM episodes WHERE id=?',params(req).id);if(!e)throw new ApiFailure(404,'episode-not-found');return {mediaId:e.media_id,season:e.season,number:e.number};});
   app.get('/api/media/:id/franchise', { schema: { params: idParams() } }, async req => franchises.get(params(req).id, profile(req)));
-  app.get('/api/media/:id', { schema: { params: idParams() } }, async req => {
+  // A speculative GET can join the source cache, but may only start new work in B's spare lane.
+  const nextIntent = new Map<string, number>();
+  app.get('/api/media/:id', { schema: { params: idParams() } }, async (req, reply) => {
     const id = params(req).id, viewer = profile(req);
     assertVisible(id,req);
-    await sources.detail(id);
-    await tmdb.ensureDetail(id,5000);
+    const intent = req.headers['x-moa-detail-intent'] === '1';
+    reply.header('Cache-Control', 'private, no-store');
+    if (intent && req.headers['save-data'] === 'on') throw new ApiFailure(412, 'detail-intent-disabled');
+    if (intent && !sources.detailRefreshing(id)) {
+      const source = db.get('SELECT source_id FROM source_media WHERE media_id=?', id)?.source_id ?? 'local';
+      const key = JSON.stringify([req.moaAccount.id, source]);
+      const now = Date.now();
+      for (const [key, until] of nextIntent) if (until <= now) nextIntent.delete(key);
+      if (nextIntent.has(key)) throw new ApiFailure(429, 'detail-intent-busy');
+      nextIntent.set(key, now + 30_000);
+    }
+    await sources.detail(id, false, intent ? 'spare' : 'interactive', { account: req.moaAccount.id, profile: viewer });
+    if (intent && reply.raw.destroyed) return;
+    await tmdb.ensureDetail(id, intent ? 0 : 5000, intent ? 'background' : undefined);
     assertVisible(id,req);
     return { ...catalog.detail(id,viewer), refreshing:sources.detailRefreshing(id) || tmdb.detailRefreshing(id) };
   });

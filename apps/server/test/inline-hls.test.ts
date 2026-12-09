@@ -40,7 +40,9 @@ test('session proxy hides inline key, keeps auth isolation, forwards range/proxy
     const segment=playlist.body.split('\n').find(l=>l.startsWith('/api/'))!;
     assert.equal((await app.inject({url:segment,headers:{range:'bytes=0-6'}})).statusCode,206);
     assert.deepEqual(calls,[{url:'https://media.example.com/one.ts',headers:{Referer:'https://source.example/',Range:'bytes=0-6'},proxy:'socks5://proxy.example:1080'}]);
+    assert.ok(state.pool);
     remote.remove('test');assert.equal((await app.inject(keyUrl)).statusCode,404);
+    await assert.rejects(state.pool.addresses('cdn.test'), /source_connection_failed/);
   }finally{await app.close();remote.close();}
 });
 
@@ -85,7 +87,7 @@ test('real JS runtime and Sources.videos reach playback; inline credentials stay
     return remote.proxy(req,reply,p.id,p.asset);
   });
   const twoOrigins=body.replace('#EXT-X-ENDLIST','#EXTINF:5,\nhttps://cdn.example.net/two.ts\n#EXT-X-ENDLIST');
-  const headers={aUtHoRiZaTiOn:'Bearer fixture',cOoKiE:'fixture=yes',Referer:'https://source.example/','User-Agent':'fixture'};
+  const headers={aUtHoRiZaTiOn:'Bearer fixture',cOoKiE:'fixture=yes','X-Source-Token':'fixture',Referer:'https://source.example/player?signed=fixture','User-Agent':'fixture'};
   try {
     for (const [prefix,originalUrl] of [
       ['data:','https://media.example.com/list.m3u8'],
@@ -112,6 +114,7 @@ test('real JS runtime and Sources.videos reach playback; inline credentials stay
       for(const call of calls){
         assert.equal(call.proxy,'socks5://proxy.example:1080');
         assert.equal(call.headers.Referer,headers.Referer);
+        assert.equal(call.headers['X-Source-Token'],'fixture');
         assert.equal(call.headers['User-Agent'],'fixture');
         assert.equal(call.headers.Range,'bytes=0-6');
         const keep=originalUrl==='https://media.example.com/list.m3u8' && new URL(call.url).hostname==='media.example.com';
@@ -143,17 +146,17 @@ test('rejected APK formats release their lease; accepted mixed results keep the 
   const { Sources } = await import('../src/sources/service.js');
   const released:string[]=[];
   const videos:any=Object.assign([{url:'data:text/html;base64,Zml4dHVyZQ=='}],{apkLease:'fixture-lease'});
-  const source:any={
+  const source=Object.assign(Object.create(Sources.prototype), {
     remoteEpisode:()=>({source_id:'s',url:'episode'}),
     serial:(_id:string,task:()=>Promise<unknown>)=>task(),
     navigationCall:async()=>({result:videos,url:'episode',current:()=>{}}),
     apk:{release:(lease:string)=>{released.push(lease);}},
-  };
-  await assert.rejects(Sources.prototype.videos.call(source,'e'),/unsupported-stream-format/);
+  });
+  await assert.rejects(source.videos('e'),/unsupported-stream-format/);
   assert.deepEqual(released,['fixture-lease']);
   released.length=0;
   videos.push({url:'https://media.example.com/video.mp4'});
-  const result=await Sources.prototype.videos.call(source,'e');
+  const result=await source.videos('e');
   assert.equal(result.length,1);assert.equal(result.apkLease,'fixture-lease');
   assert.deepEqual(released,[]);
 });

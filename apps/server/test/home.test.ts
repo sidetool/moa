@@ -29,6 +29,10 @@ test('home resumes unlisted sources while tab discovery, profiles and completion
     add('finished', 'source-b', profile, true);
     add('not-started', 'source-b', profile, false, 0);
     add('other-profile', 'source-b', other);
+    for (let n = 2; n <= 15; n++) {
+      for (const id of ['local', 'listed'])
+        db.run('INSERT INTO episodes VALUES(?,?,?,?,?,?,?)', id + '-' + n, id, 1, n, n + '화', 100, null);
+    }
     db.run('INSERT INTO episodes VALUES(?,?,?,?,?,?,?)', 'unlisted-next', 'unlisted', 1, 2, 'Episode 2', 100, null);
     db.run('INSERT INTO progress VALUES(?,?,?,?,?,?)', profile, 'unlisted-next', 45, 100, 0, '2026-10-03T11:00:00Z');
     const get = async (query: string, who = profile) => {
@@ -43,6 +47,20 @@ test('home resumes unlisted sources while tab discovery, profiles and completion
     assert.equal(resumed.id, 'unlisted');
     assert.equal(resumed.progress.episodeId, 'unlisted-next');
     assert.equal(resumed.progress.ratio, 0.45);
+    assert.equal(resumed.episodePreview.playTarget.episodeId, 'unlisted-next');
+    const fetchCards = async (url: string) => (await app.inject({ url, headers })).json();
+    for (const grouping of ['true', 'false']) {
+      const home = await get('providers=local,source-a,source-b&continueScope=all&titleGrouping=' + grouping);
+      for (const card of [...home.hero, ...home.rows.flatMap((row: any) => row.items)])
+        assert.deepEqual(card.episodePreview.episodes.map((ep: { id: string }) => ep.id), [card.episodePreview.playTarget.episodeId]);
+    }
+    for (const card of [(await fetchCards('/api/media')).items.find((c: any) => c.id === 'listed'),
+      (await fetchCards('/api/watchlist')).find((c: any) => c.id === 'listed'),
+      (await fetchCards('/api/search?q=listed')).groups.flatMap((g: any) => g.items).find((c: any) => c.id === 'listed')]) {
+      assert.equal(card.episodePreview.episodes.length, 12);
+      assert.equal(card.episodePreview.episodes[0].id, 'listed-ep');
+      assert.equal(card.episodePreview.episodes[0].progress.position, 20);
+    }
     assert.deepEqual(global.hero.map((c: any) => c.id), ['listed']);
     assert.deepEqual(ids(global, 'watchlist'), ['listed']);
     assert.deepEqual(ids(await get('providers=source-a'), 'continue'), ['listed']);

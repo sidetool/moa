@@ -132,3 +132,30 @@ test('recycles a healthy worker after 64 completed requests', async t => {
   for (let count = 1; count < 64; count++) assert.equal((await f.run('A')).pid, pid);
   assert.notEqual((await f.run('A')).pid, pid);
 });
+
+test('search CLI sends only the localized title and inspects validated IDs on the configured route', async t => {
+  const { searchKoreanTrailer } = await import('../src/shorts/korean-trailer.js');
+  const dir=await mkdtemp(path.join(os.tmpdir(),'moa-trailer-search-')), binary=path.join(dir,'cli');
+  t.after(()=>rm(dir,{recursive:true,force:true}));
+  const target={title:'별의 노래',year:2024,publishers:['Example Pictures']};
+  const row={id:key('K'),title:'별의 노래 메인 예고편',duration:125,channel:'Example Korea'};
+  await writeFile(binary,`#!${process.execPath}
+const fs=require('node:fs'), args=process.argv.slice(2);
+fs.appendFileSync(__filename+'.log',JSON.stringify(args)+'\\n');
+const row=${JSON.stringify(row)};
+if(args.includes('--flat-playlist')){
+  console.log(JSON.stringify({...row,id:'https://invalid.example'}));
+  console.log(JSON.stringify(row));
+}else console.log(JSON.stringify({...row,channel_is_verified:true,has_drm:false,age_limit:0,vcodec:'h264',
+  live_status:'not_live',availability:'public',upload_date:'20240501'}));
+`,{mode:0o700});
+  const proxy='http://proxy.invalid:8080';
+  assert.equal(await searchKoreanTrailer(binary,target,proxy,signal),row.id);
+  const calls=(await readFile(binary+'.log','utf8')).trim().split('\n').map(line=>JSON.parse(line) as string[]);
+  assert.deepEqual(calls.map(args=>args.at(-1)),['ytsearch5:별의 노래 예고편','https://www.youtube.com/watch?v='+row.id]);
+  assert.deepEqual(calls.map(args=>args[args.indexOf('--use-extractors')+1]),['^youtube:search$,^youtube$','^youtube$']);
+  for(const args of calls){
+    assert.equal(args.at(-2),'--'); assert.equal(args[args.indexOf('--proxy')+1],proxy);
+    for(const flag of ['--ignore-config','--no-plugin-dirs','--skip-download','--no-remote-components'])assert.ok(args.includes(flag));
+  }
+});

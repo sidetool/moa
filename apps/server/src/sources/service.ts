@@ -1,8 +1,10 @@
 import { catalogFreshMs } from '../system/catalog-refresh.js';
 import { ByeDpi } from '../network/byedpi.js';
 import { SourceIdentities } from './identity.js';
-import { SourceQueue, type SourceLane } from './queue.js';
+import { runBackgroundExtensionTask, tryBackgroundExtension } from './extensions/vendor/host.mjs';
+import { BackgroundDeferred, SourceQueue, type SourceLane } from './queue.js';
 import { isInlineHls } from '../playback/inline-hls.js';
+import type { DocumentViewer, DocumentContext } from './documents.js';
 import { SourceBrowser } from './browser.js';
 import { CacheStats } from '../system/cache-stats.js';
 import { SourceReadCache } from './cache.js';
@@ -18,6 +20,8 @@ import { ApiFailure, now } from '../util.js';
 const key = (...parts: string[]) => createHash('sha256').update(JSON.stringify(parts)).digest('hex').slice(0, 40);
 const text = (value: unknown, max = 500) => typeof value === 'string' ? value.slice(0, max) : '';
 const webUrl = (value: unknown, base: string) => { try { if (!text(value, 8192)) return undefined; const u = new URL(text(value, 8192), base || undefined); return /^https?:$/.test(u.protocol) && !u.username && !u.password ? u.href : undefined; } catch { return undefined; } };
+interface SpeculativeRead { signal: AbortSignal; writes: (() => void)[] }
+export interface PreparedVideos { videos: ExtractedVideos; commit(): void }
 type ImageBatch = { urls: Map<string,((bytes?: Buffer) => void)[]>; timer?: NodeJS.Timeout };
 const hostPreference = (key: string) => key === '__moa_proxy' || key === '__moa_browser';
 const guestPreferences = (values: Record<string, unknown>) => Object.fromEntries(Object.entries(values).filter(([key]) => !hostPreference(key))) as PreferenceValues;
@@ -39,6 +43,7 @@ export class Sources {
   private navigationRevision = new Map<string,number>();
   private failedNavigation = new Map<string,{source:string;until:number}>();
   constructor(public db: Store, public catalog: Catalog, private runtime = invokeMangayomi, private fetchCode = fetchExtension, private fetchRegistry = fetchRepository, public apk = new ApkBridge(), private browser = new SourceBrowser(), private byedpi = new ByeDpi()) {
+    catalog.removingSources = this.removing;
     db.db.exec(`CREATE TABLE IF NOT EXISTS server_network(id INTEGER PRIMARY KEY CHECK(id=1),proxy TEXT NOT NULL,revision INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS source_entries(id TEXT PRIMARY KEY,repository TEXT NOT NULL,entry TEXT NOT NULL,installed_entry TEXT,code TEXT,sha256 TEXT,preferences TEXT NOT NULL DEFAULT '{}',enabled INTEGER NOT NULL DEFAULT 0,type TEXT NOT NULL DEFAULT 'series',live INTEGER NOT NULL DEFAULT 0);
       CREATE TABLE IF NOT EXISTS source_network(source_id TEXT PRIMARY KEY REFERENCES source_entries(id) ON DELETE CASCADE,proxy TEXT NOT NULL DEFAULT '',browser INTEGER NOT NULL DEFAULT 0 CHECK(browser IN (0,1)));
@@ -86,8 +91,9 @@ export class Sources {
     this.networkSaving = work;
     return work;
   }
-  private browserInvocation(id: string, proxy: string | undefined) {
-    return this.db.get('SELECT browser FROM source_network WHERE source_id=?',id)?.browser ? this.browser.invocation(id,proxy) : {};
+  private browserInvocation(id: string, proxy: string | undefined, documents?: DocumentContext) {
+    const enabled = Boolean(this.db.get('SELECT browser FROM source_network WHERE source_id=?',id)?.browser);
+    return enabled || documents ? this.browser.invocation(id, proxy, documents, enabled) : {};
   }
   saveNetwork(proxy: string, revision: number) {
     let value: string; try { value = parseOutboundProxy(proxy) || ''; } catch { throw new ApiFailure(400,'invalid-proxy-address'); }
@@ -152,11 +158,30 @@ export class Sources {
     if (!row || installed && (!row.code || !row.enabled)) throw new ApiFailure(404, 'source-unavailable');
     return row;
   }
-  async serial<T>(id: string, task: () => Promise<T>, lane: SourceLane = 'exclusive'): Promise<T> {
+  private supportsBackground(id: string) {
+    return Boolean(this.db.get(`SELECT 1 FROM source_entries e LEFT JOIN source_network n ON n.source_id=e.id
+      WHERE e.id=? AND e.enabled=1 AND e.code IS NOT NULL AND COALESCE(n.browser,0)=0
+      AND json_extract(COALESCE(e.installed_entry,e.entry),'$.format')='mangayomi-js'`, id));
+  }
+
+  private tryBackground<T>(id: string, task: () => Promise<T>) {
+    if (this.removing.has(id) || !this.queues.idle(id) || !this.supportsBackground(id)) return;
+    return tryBackgroundExtension(task, reserved => this.queues.run(id, 'background', reserved));
+  }
+
+  async serial<T>(id: string, task: () => Promise<T>, lane: SourceLane | 'spare' = 'exclusive'): Promise<T> {
     if (this.removing.has(id)) throw new ApiFailure(409, 'source-removing');
+    if (lane === 'spare') {
+      const work = this.tryBackground(id, task);
+      if (!work) throw new BackgroundDeferred();
+      return work;
+    }
     // APK packages share native worker state and retain their exclusive package lane.
     if (lane !== 'exclusive' && JSON.parse(this.row(id).installed_entry || this.row(id).entry).format === 'aniyomi-apk') lane = 'exclusive';
-    try { return await this.queues.run(id, lane, () => { this.abort.signal.throwIfAborted(); return task(); }); }
+    try { return await this.queues.run(id, lane, () => {
+      this.abort.signal.throwIfAborted();
+      return lane === 'background' ? runBackgroundExtensionTask(task) : task();
+    }); }
     catch (error) { if (error instanceof Error && error.message === 'source-busy') throw new ApiFailure(429,'source-busy'); throw error; }
   }
   private removalIds(ids: string[]) {
@@ -307,6 +332,7 @@ export class Sources {
     this.db.run('INSERT OR REPLACE INTO source_health VALUES(?,?,?,?,?)',id,Number(ok),now(),action,ok ? null : code);
   }
   invalidate(id: string) {
+    this.browser.sessions.documents.clear(id);
     this.cancelPreload(id);
     this.navigationRevision.set(id,(this.navigationRevision.get(id)||0)+1);
     for(const [key,value] of this.failedNavigation)if(value.source===id)this.failedNavigation.delete(key);
@@ -325,9 +351,12 @@ export class Sources {
     if (values.enabled === false) this.browser.clear(id);
     this.invalidate(id); return this.list().find(s => s.id === id)!;
   }
-  private async call(id: string, action: string, params: Record<string, unknown> = {}) {
+  private async call(id: string, action: string, params: Record<string, unknown> = {}, read?: SpeculativeRead, viewer?: DocumentViewer) {
     const r = this.row(id), preferences = guestPreferences(JSON.parse(r.preferences));
     const entry = JSON.parse(r.installed_entry || r.entry);
+    if (read && (entry.format !== 'mangayomi-js' || !this.supportsBackground(id))) {
+      throw new ApiFailure(409, 'source-changed');
+    }
     const operation = action === 'list' ? (params.mode === 'search' || params.query ? 'search' : 'list') : action === 'detail' || action === 'videos' || action === 'filters' ? action : undefined;
     if (entry.format === 'aniyomi-apk') return this.serial('apk:'+r.repository+':'+entry.package.pkg, async () => {
       const mapping = this.db.get('SELECT package_id FROM source_apk WHERE source_id=?',id);
@@ -337,17 +366,23 @@ export class Sources {
     });
     let result;
     const proxy = this.proxy(id);
-    const browser = ['metadata','preferences'].includes(action) ? {} : this.browserInvocation(r.id,proxy);
-    try { if(operation)this.stats.external(id,operation); result = await this.runtime({ entry: JSON.parse(r.installed_entry), source: r.code, preferences, action, params, outboundProxy: proxy, signal: this.abort.signal, ...browser }); } catch(error) {this.recordHealth(id,false,action,error);throw error;}
-    if(['list','detail','videos'].includes(action)) this.recordHealth(id,true,action);
+    const documents = viewer && {
+      ...viewer, version: key(entry.version, r.sha256 || key(r.code), r.preferences, String(this.navigationRevision.get(id) ?? 0)),
+      seed: action === 'detail',
+    };
+    const browser = ['metadata','preferences'].includes(action) ? {} : this.browserInvocation(r.id, proxy, documents);
+    try { if(operation)this.stats.external(id,operation); result = await this.runtime({ entry: JSON.parse(r.installed_entry), source: r.code, preferences, action, params, outboundProxy: proxy, signal: read?.signal ?? this.abort.signal, ...browser }); } catch(error) {if (!read) this.recordHealth(id,false,action,error);throw error;}
+    read?.signal.throwIfAborted();
     // Calls have independent guest processes. Commit only their delta against current storage;
     // another lane may have finished since this invocation read its preferences snapshot.
-    this.db.transaction(() => {
+    const publish = () => {
+      if (['list','detail','videos'].includes(action)) this.recordHealth(id,true,action);
       const latest = guestPreferences(JSON.parse(this.row(id).preferences)), changes = guestPreferences(result.changes ?? {});
       const updated = trimPreferenceState({ ...latest, ...changes }, Object.keys(changes));
       validatePreferenceState(updated);
       this.db.run('UPDATE source_entries SET preferences=? WHERE id=?', JSON.stringify(updated), id);
-    });
+    };
+    if (read) read.writes.push(publish); else this.db.transaction(publish);
     return result.result;
   }
   async preferences(id: string, changes?: Record<string, unknown>): Promise<SourcePreference[]> {
@@ -493,11 +528,11 @@ export class Sources {
     this.db.run('INSERT INTO source_media(media_id,source_id,url) VALUES(?,?,?) ON CONFLICT(media_id) DO UPDATE SET url=excluded.url', id, sourceId, url);
     return id;
   }
-  private async navigationCall(id: string, action: 'detail'|'videos', url: string, params: Record<string,unknown> = {}) {
+  private async navigationCall(id: string, action: 'detail'|'videos', url: string, params: Record<string,unknown> = {}, read?: SpeculativeRead, viewer?: DocumentViewer) {
     const row=this.row(id), entry=JSON.parse(row.installed_entry || row.entry);
     const revision=this.navigationRevision.get(id)||0;
     const current=()=>{
-      this.abort.signal.throwIfAborted();
+      (read?.signal ?? this.abort.signal).throwIfAborted();
       if(this.removing.has(id) || (this.navigationRevision.get(id)||0)!==revision)throw new ApiFailure(409,'source-changed');
       const latest=this.row(id);
       if(latest.installed_entry!==row.installed_entry || latest.sha256!==row.sha256)throw new ApiFailure(409,'source-changed');
@@ -506,7 +541,7 @@ export class Sources {
     const field=action==='detail'?'workUrl':'episodeUrl', failureKey=key(id,action,url,resolved);
     const invoke=async(value:string)=>{
       current();
-      const result=await (action==='detail'?this.readCall(id,action,{...params,[field]:value}):this.call(id,action,{...params,[field]:value}));
+      const result=await (action==='detail'?this.readCall(id,action,{...params,[field]:value},viewer):this.call(id,action,{...params,[field]:value},read,viewer));
       try { current(); } catch(error) { if(action==='videos')void this.apk.release((result as ExtractedVideos)?.apkLease);throw error; }
       return result;
     };
@@ -517,27 +552,31 @@ export class Sources {
         if(valid)return {result,url:resolved,current};
         if(action==='videos')void this.apk.release((result as ExtractedVideos)?.apkLease);
       } catch(error) { current(); }
+      // Leave alias recovery and its guest storage changes to a real playback.
+      if (read) throw new Error('source-navigation-changed');
       // Bound both retry count and repeated failures without storing raw signed URLs.
       if(this.failedNavigation.size>=1024)this.failedNavigation.delete(this.failedNavigation.keys().next().value!);
       this.failedNavigation.set(failureKey,{source:id,until:Date.now()+5*60_000});
     }
     return {result:await invoke(url),url,current};
   }
-  private async readCall(id:string,action:string,params:Record<string,unknown>={}) {
+  private async readCall(id:string,action:string,params:Record<string,unknown>={},viewer?:DocumentViewer) {
     const started=Date.now();
-    try { return await this.call(id,action,params); }
+    try { return await this.call(id,action,params,undefined,viewer); }
     catch(error) {
       const code=error instanceof Error?error.message:'';
       // One quick retry for a transient read failure; never replay installation, settings or extraction.
       if(Date.now()-started>1500 || !/^(source_connection_failed|source-busy|execution_busy|apk_worker_busy|apk_network_failed|ECONNRESET|EPIPE)$/.test(code))throw error;
-      await delay(250,undefined,{signal:this.abort.signal});return this.call(id,action,params);
+      await delay(250,undefined,{signal:this.abort.signal});return this.call(id,action,params,undefined,viewer);
     }
   }
   // Filter positions can change at the source; coalesce concurrent reads but always revalidate.
-  private async schema(id: string): Promise<BrowseSchema> {
+  private async schema(id: string, preloadSignal?: AbortSignal): Promise<BrowseSchema> {
     if (this.removing.has(id)) return Promise.reject(new ApiFailure(409, 'source-removing'));
     this.row(id);
     return this.reads.read(id,'schema',{freshMs:0,staleMs:0,background:false,fallback:false,cache:false},current=>this.serial(id,async()=>{
+      // A foreground reader sharing a cancelled, still-queued preload can retry its own flight.
+      if (preloadSignal?.aborted) throw new BackgroundDeferred();
       current();
       const schema = await this.schemaValue(id); current(); return schema;
     }, 'background'));
@@ -566,11 +605,12 @@ export class Sources {
     return this.trackRead(id,()=>this.browseRead(id,profile,mode,page,query,selection,preferCached));
   }
   private async browseRead(id: string, profile: string, mode: string, page: number, query: string, selection?: BrowseSelection, preferCached = false) {
-    const result = await this.browsePage(id, mode, page, query, selection, preferCached);
-    const ids=result.ids.filter(mid=>this.db.get('SELECT 1 FROM media WHERE id=?',mid));
-    return {items:this.catalog.kids.filter(ids.map(id=>({id})),profile).map(({id:mid})=>this.catalog.card(this.db.get('SELECT * FROM media WHERE id=?',mid)!,profile)),page,hasNextPage:result.more,refreshing:result.refreshing, cached:result.cached};
+    const result = await this.browsePage(id, mode, page, query, { selection, preferCached });
+    return {items:this.catalog.cardsById(result.ids, profile),page,hasNextPage:result.more,refreshing:result.refreshing, cached:result.cached};
   }
-  private async browsePage(id: string, mode: string, page: number, query: string, selection?: BrowseSelection, preferCached = false) {
+  private async browsePage(id: string, mode: string, page: number, query: string, { selection, preferCached, preloadSignal }: {
+    selection?: BrowseSelection; preferCached?: boolean; preloadSignal?: AbortSignal;
+  }) {
     if (this.removing.has(id)) throw new ApiFailure(409, 'source-removing');
     this.row(id);
     // Validation also shares its schema read. Do it outside the source lane to avoid nested queue waits.
@@ -578,7 +618,8 @@ export class Sources {
     if(query || selection?.filters.length)mode='search';
     const cacheKey='browse:'+key(mode,String(page),query,JSON.stringify(selection||null));
     const cached = this.reads.has(id, cacheKey);
-    const result=await this.reads.read(id,cacheKey,{freshMs:catalogFreshMs(this.db,mode==='search'?6*60*60_000:5*60_000),staleMs:Infinity,empty:value=>!(value as {ids:string[]}).ids.length,operation:mode==='search'?'search':'list'},current=>this.serial(id,async()=>{
+    const result=await this.reads.read(id,cacheKey,{freshMs:catalogFreshMs(this.db,mode==='search'?6*60*60_000:5*60_000),staleMs:Infinity,background:!preloadSignal && this.supportsBackground(id),fallback:!preloadSignal,empty:value=>!(value as {ids:string[]}).ids.length,operation:mode==='search'?'search':'list'},(current,background)=>this.serial(id,async()=>{
+      if (preloadSignal?.aborted) throw new BackgroundDeferred();
       current();this.row(id);
       // A preference update can enter the lane after the first validation. Check again before using positional values.
       if(selection)await this.checkFilters(id,selection,await this.schemaValue(id));
@@ -591,7 +632,7 @@ export class Sources {
       const ids:string[]=[];
       this.db.transaction(()=>{for(const item of items){const mid=this.putItem(id,item);if(mid&&!ids.includes(mid))ids.push(mid);}});
       return {ids,more:Boolean(raw.hasNextPage)};
-    }, 'background'));
+    }, background ? 'spare' : 'background'));
     this.row(id);
     return {...result, cached, refreshing:this.reads.pending(id,cacheKey)};
   }
@@ -616,13 +657,13 @@ export class Sources {
     this.preloads.set(id, job);
     const signal = AbortSignal.any([job.abort.signal, this.abort.signal]);
     job.work = this.trackRead(id, async () => {
-      const schema = await this.schema(id);
+      const schema = await this.retryBusyRead(() => this.schema(id, signal), signal);
       const mode = schema.availableModes.includes('popular') ? 'popular' : schema.availableModes.includes('latest') ? 'latest' : undefined;
       if (!mode) throw new ApiFailure(400, 'source-preload-unavailable');
       const seen = new Set<string>(), started = Date.now();
       for (let page = 1; page <= 500; page++) {
         signal.throwIfAborted();
-        const result = await this.browsePage(id, mode, page, '');
+        const result = await this.retryBusyRead(() => this.browsePage(id, mode, page, '', { preloadSignal: signal }), signal);
         signal.throwIfAborted();
         const before = seen.size;
         for (const mid of result.ids) seen.add(mid);
@@ -639,11 +680,13 @@ export class Sources {
     }).finally(() => { job.status.updatedAt = now(); job.work = undefined; });
     return this.preloadStatus(id);
   }
-  assertDetailAvailable(id:string) {
-    const mapping = this.db.get('SELECT source_id FROM source_media WHERE media_id=?', id);
-    if (!mapping) return;
-    if (this.removing.has(mapping.source_id)) throw new ApiFailure(409, 'source-removing');
-    this.row(mapping.source_id);
+  private async retryBusyRead<T>(read: () => Promise<T>, signal: AbortSignal) {
+    try { return await read(); }
+    catch (error) {
+      if (!(error instanceof ApiFailure && error.error === 'source-busy')) throw error;
+      await delay(250, undefined, { signal });
+      return read();
+    }
   }
   detailFreshMs(id: string) {
     return catalogFreshMs(this.db, this.catalog.details.policy(id).freshMs);
@@ -652,15 +695,18 @@ export class Sources {
     const mapping=this.db.get('SELECT source_id FROM source_media WHERE media_id=?',id);
     return Boolean(mapping && this.reads.pending(mapping.source_id,'detail:'+id));
   }
-  detail(id:string, force = false, lane: 'interactive' | 'background' = 'interactive') {
+  detail(id:string, force = false, lane: 'interactive' | 'background' | 'spare' = 'interactive', viewer?: DocumentViewer) {
     const mapping=this.db.get('SELECT source_id FROM source_media WHERE media_id=?',id);
-    return mapping?this.trackRead(mapping.source_id,()=>this.detailRead(id, force, lane)):Promise.resolve();
+    if (!mapping) return Promise.resolve();
+    const read = () => this.detailRead(id, force, lane, viewer);
+    return this.trackRead(mapping.source_id, () => lane === 'background' ? this.retryBusyRead(read, this.abort.signal) : read());
   }
-  private async detailRead(id: string, force: boolean, lane: 'interactive' | 'background') {
+  private async detailRead(id: string, force: boolean, lane: 'interactive' | 'background' | 'spare', viewer?: DocumentViewer) {
     const mapping = this.db.get('SELECT * FROM source_media WHERE media_id=?', id);
     if (!mapping) return;
     if (this.removing.has(mapping.source_id)) throw new ApiFailure(409, 'source-removing');
     this.row(mapping.source_id);
+    if (force) this.browser.sessions.documents.clear(mapping.source_id);
     const cacheKey='detail:'+id;
     // Reuse successful details from before the persistent shared cache migration.
     const hasEpisodes = Boolean(this.db.get('SELECT 1 FROM available_episodes WHERE media_id=? LIMIT 1', id));
@@ -669,12 +715,12 @@ export class Sources {
     if (mapping.detail_at > 0 || this.db.get('SELECT 1 FROM source_detail_observations WHERE media_id=? AND episode_ids IS NOT NULL', id)) {
       this.reads.prime(mapping.source_id, cacheKey, hasEpisodes, mapping.detail_at);
     }
-    return this.reads.read(mapping.source_id,cacheKey,{freshMs:this.detailFreshMs(id),staleMs:Infinity,emptyStaleMs:Infinity,empty:value=>value===false || value===true && !hasEpisodes,force},(current,background)=>this.serial(mapping.source_id, async () => {
+    return this.reads.read(mapping.source_id,cacheKey,{freshMs:this.detailFreshMs(id),staleMs:Infinity,emptyStaleMs:Infinity,background:this.supportsBackground(mapping.source_id),empty:value=>value===false || value===true && !hasEpisodes,force},(current,background)=>this.serial(mapping.source_id, async () => {
       current();const row = this.row(mapping.source_id);
       const entry = JSON.parse(row.installed_entry || row.entry);
       const title=this.db.get('SELECT title FROM media WHERE id=?',id)?.title||'';
       const currentUrl=this.db.get('SELECT url FROM source_media WHERE media_id=?',id)!.url;
-      const navigation=await this.navigationCall(mapping.source_id,'detail',currentUrl,{title});
+      const navigation=await this.navigationCall(mapping.source_id,'detail',currentUrl,{title},undefined, force || background ? undefined : viewer);
       const raw = navigation.result as SourceItem;
       current();this.row(mapping.source_id);
       // Only a complete listing can withdraw previously playable episodes.
@@ -712,35 +758,72 @@ export class Sources {
         this.db.run('UPDATE source_media SET detail_at=? WHERE media_id=?', Date.now(), id);
       });
       return parsed.length > 0;
-    }, background ? 'background' : lane));
+    }, background ? 'spare' : lane));
   }
   remoteEpisode(episodeId: string, includeWithdrawn = false) {
     const episodes = includeWithdrawn ? 'episodes' : 'available_episodes';
     return this.db.get(`SELECT s.source_id,s.media_id,e.url FROM source_episodes e JOIN ${episodes} ep ON ep.id=e.episode_id
       JOIN source_media s ON s.media_id=ep.media_id WHERE e.episode_id=?`, episodeId);
   }
-  async videos(episodeId: string) {
-    const source = this.remoteEpisode(episodeId); if (!source) throw new ApiFailure(404, 'episode-not-found');
-    return this.serial(source.source_id, async () => {
-      const mapping=this.remoteEpisode(episodeId); if(!mapping)throw new ApiFailure(404,'episode-not-found');
-      const navigation=await this.navigationCall(mapping.source_id,'videos',mapping.url);
-      const videos = navigation.result as ExtractedVideos;
-      try { navigation.current(); } catch(error) { void this.apk.release(videos?.apkLease);throw error; }
-      if (!Array.isArray(videos)) throw new ApiFailure(502, 'source-invalid-response');
-      const filtered: ExtractedVideos = videos.filter(v => v && typeof v.url === 'string' && (v.url.startsWith('edl://') || webUrl(v.url, '') || isInlineHls(v.url))).slice(0, 32);
-      if (videos.length && !filtered.length) {
-        // No playback session will own this lease when all returned formats are rejected.
-        if (videos.apkLease) void this.apk.release(videos.apkLease);
-        throw new ApiFailure(502, 'unsupported-stream-format');
-      }
-      if(filtered.length && navigation.url!==mapping.url)this.db.transaction(()=>{
+  videoCandidateKey(mapping: NonNullable<ReturnType<Sources['remoteEpisode']>>, forPreparation = false) {
+    if (this.removing.has(mapping.source_id)) return;
+    const row = this.db.get(`SELECT e.sha256,e.preferences,n.browser FROM source_entries e LEFT JOIN source_network n ON n.source_id=e.id
+      WHERE e.id=? AND e.enabled=1 AND e.code IS NOT NULL AND (?=0 OR (e.live=0 AND COALESCE(n.browser,0)=0))
+      AND json_extract(COALESCE(e.installed_entry,e.entry),'$.format')='mangayomi-js'`, mapping.source_id, Number(forPreparation));
+    if (!row) return;
+    const credentials = row.browser ? this.browser.sessions.credentialKey(mapping.source_id) : '';
+    if (credentials === undefined) return;
+    return key(mapping.source_id, mapping.media_id, mapping.url, row.sha256, row.preferences, credentials,
+      String(this.navigationRevision.get(mapping.source_id) ?? 0), this.proxy(mapping.source_id) ?? '');
+  }
+
+  videoPreparationKey(episodeId: string) {
+    const mapping = this.remoteEpisode(episodeId);
+    return mapping && this.videoCandidateKey(mapping, true);
+  }
+
+  tryPrepareVideos(episodeId: string, cancel: AbortSignal, viewer?: DocumentViewer) {
+    const mapping = this.remoteEpisode(episodeId);
+    if (!mapping || !this.videoPreparationKey(episodeId)) return;
+    const read: SpeculativeRead = { signal: AbortSignal.any([this.abort.signal, cancel]), writes: [] };
+    return this.tryBackground(mapping.source_id, async (): Promise<PreparedVideos> => {
+      read.signal.throwIfAborted();
+      const videos = await this.extractVideos(episodeId, read, viewer);
+      return { videos, commit: () => {
+        read.signal.throwIfAborted();
+        this.db.transaction(() => { for (const write of read.writes) write(); });
+      } };
+    });
+  }
+
+  async videos(episodeId: string, viewer?: DocumentViewer) {
+    const source = this.remoteEpisode(episodeId);
+    if (!source) throw new ApiFailure(404, 'episode-not-found');
+    return this.serial(source.source_id, () => this.extractVideos(episodeId, undefined, viewer), 'interactive');
+  }
+
+  private async extractVideos(episodeId: string, read?: SpeculativeRead, viewer?: DocumentViewer) {
+    const mapping=this.remoteEpisode(episodeId); if(!mapping)throw new ApiFailure(404,'episode-not-found');
+    const navigation=await this.navigationCall(mapping.source_id,'videos',mapping.url,{},read,viewer);
+    const videos = navigation.result as ExtractedVideos;
+    try { navigation.current(); } catch(error) { void this.apk.release(videos?.apkLease);throw error; }
+    if (!Array.isArray(videos)) throw new ApiFailure(502, 'source-invalid-response');
+    const filtered: ExtractedVideos = videos.filter(v => v && typeof v.url === 'string' && (v.url.startsWith('edl://') || webUrl(v.url, '') || isInlineHls(v.url))).slice(0, 32);
+    if (videos.length && !filtered.length) {
+      // No playback session will own this lease when all returned formats are rejected.
+      if (videos.apkLease) void this.apk.release(videos.apkLease);
+      throw new ApiFailure(502, 'unsupported-stream-format');
+    }
+    if(filtered.length && navigation.url!==mapping.url) {
+      const publish = () => {
         const entry=JSON.parse(this.row(mapping.source_id).installed_entry);
         this.identities.episode(mapping.media_id,episodeId,mapping.url,entry.baseUrl,false);
         this.identities.episode(mapping.media_id,episodeId,navigation.url,entry.baseUrl,false);
         this.db.run('UPDATE source_episodes SET url=? WHERE episode_id=? AND url=?',navigation.url,episodeId,mapping.url);
-      });
-      filtered.apkLease = videos.apkLease; return filtered;
-    }, 'interactive');
+      };
+      if (read) read.writes.push(publish); else this.db.transaction(publish);
+    }
+    filtered.apkLease = videos.apkLease; return filtered;
   }
   async close() { this.abort.abort(); this.browser.close(); await Promise.allSettled([...this.reading.values()].flatMap(readers=>[...readers])); await this.reads.drain(); await this.queues.drain(); await this.networkSaving.catch(() => {}); await this.byedpi.stop(); }
 }

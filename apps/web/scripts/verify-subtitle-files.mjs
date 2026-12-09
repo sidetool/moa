@@ -36,7 +36,10 @@ try {
     const start = Number(range?.[1] || 0), end = Math.min(bytes.length - 1, range?.[2] ? Number(range[2]) : bytes.length - 1);
     return route.fulfill({ status: range ? 206 : 200, contentType: 'video/mp4', body: bytes.subarray(start, end + 1), headers: { 'Accept-Ranges': 'bytes', ...(range ? { 'Content-Range': `bytes ${start}-${end}/${bytes.length}` } : {}) } });
   });
-  await page.route('**/fixture/*.vtt*', route => route.fulfill({ contentType: 'text/vtt', body: vtt }));
+  await page.route('**/fixture/*.vtt*', route => {
+    const revision = new URL(route.request().url()).searchParams.get('r');
+    return route.fulfill({ contentType: 'text/vtt', body: revision ? vtt.replace('번역한 자막', `번역한 자막 r=${revision}`) : vtt });
+  });
   await page.route(url => url.pathname.startsWith('/api/'), async route => {
     const request = route.request(), pathname = new URL(request.url()).pathname;
     const json = body => route.fulfill({ json: body });
@@ -187,19 +190,19 @@ try {
   await page.evaluate(() => sessionStorage.setItem('moa.translationJob:["test","e1"]', JSON.stringify({ id: 'job', label: 'English', origin: 'auto' })));
   await page.reload();
   await ready();
-  await page.waitForFunction(() => document.querySelector('track')?.src.includes('translated'));
+  await page.waitForFunction(() => document.querySelector('track')?.label === '한국어 · AI 번역');
   await page.getByRole('button', { name: '재생 설정', exact: true }).click();
   await page.getByRole('button', { name: '다른 소스 선택', exact: true }).click();
   await page.getByRole('button', { name: '소스 B', exact: true }).click();
   await page.getByRole('button', { name: '이 회차로 재생', exact: true }).click();
-  await page.waitForFunction(() => document.querySelector('.player-title')?.textContent.includes('자막 검증') && document.querySelector('track')?.src.includes('translated'));
+  await page.waitForFunction(() => document.querySelector('.player-title')?.textContent.includes('자막 검증') && document.querySelector('track')?.label === '한국어 · AI 번역');
   await ready();
   await openSubs();
   assert.match(await page.getByRole('button', { name: /한국어 AI 번역 번역 중/ }).getAttribute('class'), /is-active/);
   assert.equal(await page.evaluate(() => sessionStorage.getItem('moa.translationJob:["test","e1"]')), null);
   await page.locator('video').evaluate(video => video.pause());
   completed = true;
-  await page.waitForFunction(() => document.querySelector('track')?.src.includes('r=2')).catch(async error => { console.error({ jobs, cancelled, errors }, await page.evaluate(() => ({ text: document.body.innerText, tracks: [...document.querySelectorAll('track')].map(track => ({ src: track.src, ready: track.readyState, mode: track.track.mode })), store: {...sessionStorage} }))); throw error; });
+  await page.waitForFunction(() => document.querySelector('track')?.track.cues?.[0]?.text.includes('r=2')).catch(async error => { console.error({ jobs, cancelled, errors }, await page.evaluate(() => ({ text: document.body.innerText, tracks: [...document.querySelectorAll('track')].map(track => ({ src: track.src, ready: track.readyState, mode: track.track.mode })), store: {...sessionStorage} }))); throw error; });
   assert.deepEqual(cancelled, []);
   backend.db.run("INSERT INTO translation_cache(key,format,chunks,content,touched,complete) VALUES('test','vtt','[]',?,?,1)", vtt, Date.now());
   backend.db.run("INSERT INTO online_subtitles VALUES('online','e1','제작자','https://example.com/sub','vtt',?,'hash','token',?)", vtt, Date.now());

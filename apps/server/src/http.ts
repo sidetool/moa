@@ -5,6 +5,10 @@ import { stat } from 'node:fs/promises';
 
 declare module 'fastify' { interface FastifyRequest { moaProfile?: string; moaAccount: Account } }
 const TYPES = ['movie', 'series', 'anime'];
+export function requestDevice(req: FastifyRequest) {
+  const id = req.headers['x-moa-device'];
+  return typeof id === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(id) ? id.toLowerCase() : undefined;
+}
 export const string = { type: 'string', minLength: 1, maxLength: 200 };
 export const idParams = (key = 'id') => ({ type: 'object', required: [key], properties: { [key]: string } });
 export const object = (properties: Record<string, unknown>, required: string[] = []) => ({ type: 'object', additionalProperties: false, properties, required });

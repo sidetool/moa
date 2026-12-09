@@ -10,6 +10,7 @@ import { Catalog } from '../src/catalog/service.js';
 import { TitleGroups } from '../src/catalog/title-groups.js';
 import { Store } from '../src/db.js';
 import { WatchlistRefresh } from '../src/profiles/watchlist-refresh.js';
+import { SourceBrowser } from '../src/sources/browser.js';
 import type { invokeMangayomi } from '../src/sources/extensions/index.js';
 import { Sources } from '../src/sources/service.js';
 import { setCatalogRefreshSettings } from '../src/system/catalog-refresh.js';
@@ -457,6 +458,12 @@ test('HTTP source browse and detail signal ongoing work while retaining the cach
   gate = new Promise(resolve => { release = resolve; });
   const oldLists = await Promise.all(Array.from({ length: 6 }, () => get(browse)));
   assert.ok(oldLists.every(page => page.items[0].title === 'Saved list' && page.refreshing));
+  // A second stale refresh cannot queue behind the first. Its cached title stays usable.
+  assert.equal((await get(detail)).seasons[0].episodes.length, 1);
+  assert.equal(detailCalls, 1);
+  release();
+  await sources['queues'].drain();
+  gate = new Promise(resolve => { release = resolve; });
   const oldDetails = await Promise.all(Array.from({ length: 6 }, () => get(detail)));
   assert.ok(oldDetails.every(title => title.seasons[0].episodes.length === 1 && title.refreshing));
   assert.equal(listCalls, 2);
@@ -513,4 +520,161 @@ test('watchlist checks use completed-title freshness and share the per-minute bu
   assert.equal(started.filter(id => id.startsWith('alice')).length, 10);
   assert.equal(started.filter(id => id.startsWith('bob')).length, 10);
   assert.ok(!started.some(id => id.endsWith('00')), 'stable completed shows are still fresh after two hours');
+});
+
+for (const format of ['browser JS', 'APK'] as const) {
+  test(`${format} preloads idle pages, waits at the next page and refreshes watched episodes`, async t => {
+    const dir = await workDirectory(), db = new Store(dir), catalog = new Catalog(db);
+    const browser = new SourceBrowser({});
+    t.mock.getter(browser, 'configured', () => true);
+    const pages: number[] = [];
+    let schemaReads = 0;
+    const release = Promise.withResolvers<void>();
+    const holding = Promise.withResolvers<void>();
+    let contend = false;
+    const result = (action: string, params?: Record<string, unknown>) => {
+      if (action === 'filters') { schemaReads++; return { browse: { filters: [], availableModes: ['popular'] } }; }
+      if (action === 'detail') return { name: 'Title 1', chapters: [1, 2].map(number => ({ number, name: String(number), url: '/ep/' + number })) };
+      assert.equal(action, 'list');
+      const page = Number(params?.page);
+      pages.push(page);
+      if (contend && page === 1) {
+        void sources.serial('fixture', async () => { holding.resolve(); await release.promise; });
+      }
+      return { list: [{ name: 'Title ' + page, link: '/title/' + page }], hasNextPage: page === 1 };
+    };
+    const sources: Sources = new Sources(db, catalog, async input => {
+      assert.equal(format, 'browser JS');
+      assert.equal(typeof input.webview, 'function');
+      return { result: result(input.action, input.params), changes: {} };
+    }, undefined, undefined, undefined, browser);
+    const scheduler = new WatchlistRefresh(db, sources, new TitleGroups(catalog));
+    t.after(async () => {
+      release.resolve(); await scheduler.close(); await sources.close(); db.close(); await rm(dir, { recursive: true });
+    });
+    seedSource(db, 'fixture');
+    if (format === 'APK') {
+      const entry = JSON.stringify({ ...JSON.parse(sources.row('fixture').entry), format: 'aniyomi-apk', package: { pkg: 'fixture' } });
+      db.run('UPDATE source_entries SET entry=?,installed_entry=? WHERE id=?', entry, entry, 'fixture');
+      db.run('INSERT INTO source_apk VALUES(?,?)', 'fixture', 'package');
+      t.mock.method(sources.apk, 'call', async (pkg, _entry, action, params) => {
+        assert.equal(pkg, 'package');
+        return result(action, params);
+      });
+    } else db.run('INSERT INTO source_network(source_id,browser) VALUES(?,1)', 'fixture');
+
+    const preload = () => {
+      sources.preload('fixture');
+      return sources['preloads'].get('fixture')!.work!;
+    };
+    await preload();
+    assert.equal(sources.preloadStatus('fixture').state, 'completed');
+    assert.deepEqual(pages, [1, 2]);
+
+    sources.invalidate('fixture');
+    contend = true;
+    const work = preload();
+    await Promise.race([holding.promise, work]);
+    // Keep the exclusive operation active across the delay between pages.
+    await setTimeout(350);
+    assert.equal(sources.preloadStatus('fixture').state, 'running');
+    assert.deepEqual(pages, [1, 2, 1]);
+    release.resolve(); await work;
+    assert.equal(sources.preloadStatus('fixture').state, 'completed');
+    assert.deepEqual(pages, [1, 2, 1, 2]);
+
+    const unlock = Promise.withResolvers<void>();
+    const exclusive = sources.serial('fixture', () => unlock.promise);
+    const cancelled = preload();
+    await setImmediate();
+    sources.cancelPreload('fixture');
+    unlock.resolve(); await exclusive; await cancelled;
+    assert.equal(sources.preloadStatus('fixture').state, 'cancelled');
+    assert.equal(schemaReads, 2, 'a cancelled, queued preload never invokes the source');
+
+    const id = db.get("SELECT media_id FROM source_media WHERE url='/title/1'")!.media_id;
+    db.run("INSERT INTO profiles(id,name,color,kids,created_at) VALUES('viewer','Viewer','blue',0,'2026')");
+    db.run("INSERT INTO episodes VALUES('watched',?,1,1,'1',1200,NULL)", id);
+    db.run("INSERT INTO watchlist VALUES('viewer',?,'2026')", id);
+    db.run("INSERT INTO progress VALUES('viewer','watched',1200,1200,1,'2026')");
+    assert.equal(scheduler.request('viewer').running, true);
+    await scheduler['worker'];
+    assert.ok(db.get('SELECT 1 FROM available_episodes WHERE media_id=? AND number=2', id));
+  });
+}
+
+test('a running background detail never serializes another source’s foreground videos', async t => {
+  const { invokeMangayomi } = await import('../src/sources/extensions/index.js');
+  const dir = await workDirectory();
+  const db = new Store(dir);
+  let entered!: () => void, release!: () => void;
+  const started = new Promise<void>(resolve => { entered = resolve; });
+  const blocked = new Promise<void>(resolve => { release = resolve; });
+  const sources = new Sources(db, new Catalog(db), input => invokeMangayomi(input, async () => {
+    entered();
+    await blocked;
+    return { statusCode: 200, bytes: Buffer.from('ok'), headers: {}, contentType: 'text/plain', url: 'https://fixture.invalid' };
+  }));
+  t.after(async () => { release(); await sources.close(); db.close(); await rm(dir, { recursive: true }); });
+  for (const id of ['one', 'two']) {
+    seedSource(db, id);
+    db.run('UPDATE source_entries SET code=? WHERE id=?', `class DefaultExtension extends MProvider {
+      async getDetail(){if ('${id}'==='one') await new Client().get('https://fixture.invalid');return {name:'One',chapters:[]}}
+      async getVideoList(){return [{quality:'720p',url:'https://fixture.invalid/movie.mp4'}]}
+    }`, id);
+    db.run('INSERT INTO media VALUES(?,NULL,?,\'series\',\'{}\',\'2026\')', id, id);
+    db.run('INSERT INTO source_media VALUES(?,?,?,0)', id, id, '/work');
+  }
+  db.run("INSERT INTO episodes VALUES('episode','two',1,1,'e',0,NULL)");
+  db.run("INSERT INTO source_episodes VALUES('episode','/e')");
+  const refresh = sources.detail('one', true, 'background');
+  try {
+    await Promise.race([started, refresh.then(() => { throw Error('refresh did not reach transport'); })]);
+    const videos = await Promise.race([
+      sources.videos('episode'),
+      setTimeout(6000, undefined, { ref: false }).then(() => { throw Error('foreground waited for blocked refresh'); }),
+    ]);
+    assert.equal(videos.length, 1);
+    const refused = sources.detail('two', true, 'spare');
+    const opened = sources.detail('two', true);
+    await assert.rejects(refused, /source-busy/);
+    await opened;
+  } finally { release(); await refresh; }
+});
+
+test('detail intent respects visibility, spare admission and account/source budget while a real open can proceed', async t => {
+  const dir = await workDirectory();
+  const { app, db, sources } = await buildApp({ dataDir: dir, mediaRoot: dir, webDir: dir }, false, { tmdb: { token: '', key: '' } });
+  t.after(async () => { await app.close(); await rm(dir, { recursive: true }); });
+  for (const id of ['first', 'second']) {
+    seedSource(db, id);
+    db.run('UPDATE source_entries SET code=? WHERE id=?', "class DefaultExtension extends MProvider { async getDetail() {return {name:'Fixture', chapters:[]}} }", id);
+    for (const title of [id + 'a', id + 'b']) {
+      db.run("INSERT INTO media VALUES(?,NULL,?,'series','{}','2026')", title, title);
+      db.run('INSERT INTO source_media VALUES(?,?,?,0)', title, id, '/title/' + title);
+    }
+  }
+  const profile = async (name: string, kids = false) =>
+    (await app.inject({ method: 'POST', url: '/api/profiles', payload: { name, kids } })).json().id;
+  const adult = await profile('Adult'), other = await profile('Other'), child = await profile('Child', true);
+  const read = (id: string, who: string, intent = true) => app.inject({
+    url: '/api/media/' + id, headers: { 'x-moa-profile': who, ...(intent ? { 'x-moa-detail-intent': '1' } : {}) },
+  });
+  assert.equal((await read('firsta', child)).json().error, 'kids-restricted');
+  const saver = await app.inject({ url: '/api/media/firsta', headers: {
+    'x-moa-profile': adult, 'x-moa-detail-intent': '1', 'save-data': 'on',
+  } });
+  assert.equal(saver.json().error, 'detail-intent-disabled');
+  const allowed = await read('firsta', adult);
+  assert.equal(allowed.statusCode, 200, allowed.body);
+  assert.equal(allowed.headers['cache-control'], 'private, no-store');
+  assert.equal((await read('firstb', other)).json().error, 'detail-intent-busy');
+  assert.equal((await read('firstb', other, false)).statusCode, 200);
+  let release!: () => void;
+  const blocked = new Promise<void>(resolve => { release = resolve; });
+  const active = sources.serial('second', () => blocked, 'interactive');
+  try {
+    assert.equal((await read('seconda', adult)).json().error, 'source-busy');
+  } finally { release(); await active; }
+  assert.equal((await read('seconda', adult, false)).statusCode, 200);
 });
