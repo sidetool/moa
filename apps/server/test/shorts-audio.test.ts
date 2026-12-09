@@ -62,3 +62,21 @@ test('an in-band original remains selectable and filtered masters can be served 
   assert.doesNotMatch(filtered,/auto\.m3u8/);
   assert.equal(selectTrailerMaster(filtered),filtered);
 });
+
+test('an original on an Opus-only variant cannot outrank playable MP4 or AAC variants', () => {
+  const mp4Choice = mp4('playable.mp4',360);
+  const track = {protocol:'m3u8_native',manifest_url:split.manifest_url,url:base+'original.m3u8',
+    vcodec:'none',format_note:'Japanese - original',language_preference:10};
+  const opusVariant = variant('main',720).replace('mp4a.40.2','opus');
+  const rejected = playlist(original,opusVariant);
+  const mixed = playlist(original,opusVariant,variant('aac',360),
+    rendition('aac','aac.m3u8','NAME="Default",DEFAULT=YES'));
+  assert.equal(pick([mp4Choice,split,{...track,acodec:'opus'}]).url,mp4Choice.url);
+  for (const master of [rejected,mixed]) {
+    assert.equal(pick([mp4Choice,split,track],{[split.manifest_url]:master}).url,mp4Choice.url);
+  }
+  assert.throws(()=>pick([split,track],{[split.manifest_url]:rejected}),{statusCode:422});
+  const pending = pick([mp4Choice,split,track]);
+  assert.equal(pending.url,split.manifest_url);
+  assert.equal(pending.mp4Fallback?.url,mp4Choice.url);
+});
