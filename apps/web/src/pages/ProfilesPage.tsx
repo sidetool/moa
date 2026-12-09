@@ -85,7 +85,7 @@ function ProfileEditor({ profile, onDone, onCancel, onDelete }: { profile?: Prof
     // A new picture is attached after the profile exists; until then a new profile has no picture.
     const avatarField = upload ? (target ? {} : { avatar: null }) : { avatar };
     const body = { name: name.trim(), kids, ...avatarField, ...(!pinEnabled && profile?.hasPin ? { pin: null } : pinEnabled && pin ? { pin } : {}) };
-    try { saved.current = await api<Profile>(target ? `/profiles/${encodeURIComponent(target.id)}` : "/profiles", { method: target ? "PATCH" : "POST", body }); }
+    try { saved.current = await api<Profile>(target ? `/profiles/${encodeURIComponent(target.id)}` : "/profiles", { method: target ? "PATCH" : "POST", body }); if (target) clearLinkedCards(); }
     catch (e) {
       setError(e instanceof ApiError && e.code === "profile-limit" ? `프로필은 계정당 ${MAX_PROFILES}개까지 만들 수 있어요.` : "저장하지 못했어요. 다시 시도해 주세요.");
       setBusy(false);

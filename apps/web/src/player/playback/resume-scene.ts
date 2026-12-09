@@ -3,6 +3,8 @@ import { MAX_RESUME_SCENE_LENGTH, RESUME_SCENE_HEIGHT, RESUME_SCENE_WIDTH, type 
 const PREFIX = 'moa.resumeScene:';
 const LOGOUT = 'moa.resumeSceneLogout';
 const CHANGE = 'moa:resume-scene-changed';
+/** Same-tab scene changes: a forgotten history entry, a purge or a sign-out. */
+export const RESUME_SCENES_CHANGED = CHANGE;
 
 function purgeScenes(generation: string) {
   try {

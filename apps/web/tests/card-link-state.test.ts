@@ -57,3 +57,14 @@ test('a profile edit drops held cards', () => {
   clearLinkedCards();
   assert.equal(linkedCard(state), undefined);
 });
+
+test('a kids, PIN or lock change saved in another tab stops this tab handing on what it shows', () => {
+  setCurrentProfileId('adult');
+  const drawn = card('g');
+  const state = cardState(drawn);
+  (globalThis as unknown as { window: EventTarget }).window.dispatchEvent(storageEvent('moa.profileRules'));
+  assert.equal(linkedCard(state), undefined);
+  assert.deepEqual(cardState(drawn), {});
+  setCurrentProfileId('adult');
+  assert.equal(linkedCard(cardState(card('h'))) !== undefined, true, 'picking the profile again resumes');
+});

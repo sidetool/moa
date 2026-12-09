@@ -14,13 +14,19 @@ let counter = 0;
 // and the profile id alone cannot tell. Stop handing cards on until this tab picks a profile itself.
 let foreign = false;
 
-/** Drops every held card, e.g. after a profile's kids setting or lock changed. */
-export function clearLinkedCards() { cards.clear(); }
+const RULES_KEY = "moa.profileRules";
+
+/** A profile's kids setting, PIN or lock changed: every tab drops held cards, and tabs other than this
+ *  one stop handing cards on until they pick a profile, since what they show predates the change. */
+export function clearLinkedCards() {
+  cards.clear();
+  try { localStorage.setItem(RULES_KEY, `${Date.now()}-${Math.random().toString(36).slice(2)}`); } catch { /* private mode */ }
+}
 
 if (typeof window !== "undefined") {
   window.addEventListener(PROFILE_CHANGED, () => { cards.clear(); foreign = false; });
   window.addEventListener("storage", event => {
-    if (event.key === PROFILE_KEY || event.key === null) { cards.clear(); foreign = true; }
+    if (event.key === PROFILE_KEY || event.key === RULES_KEY || event.key === null) { cards.clear(); foreign = true; }
   });
 }
 
