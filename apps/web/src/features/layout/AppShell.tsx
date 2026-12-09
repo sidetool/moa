@@ -5,6 +5,7 @@ import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Link, NavLink, Outlet, useLocation, useNavigate, useSearchParams } from "react-router-dom";
 import type { Profile } from "@moa/shared";
 import { useMe, useProfiles, useSettings } from "../../api/queries";
+import { useHomePrewarm } from "../shorts/useHomePrewarm";
 import { shortsAvailable } from "../../api/shorts";
 import { logout } from "../../pages/AccountsPage";
 import { currentProfileId, setCurrentProfileId } from "../../lib/api";
@@ -134,7 +135,9 @@ export function AppShell() {
   const location = useLocation();
   const profiles = useProfiles();
   const profile = profiles.data?.find(item => item.id === currentProfileId());
-  const shorts = shortsAvailable(useSettings().data, profile?.kids);
+  const settings = useSettings().data;
+  const shorts = shortsAvailable(settings, profile?.kids);
+  useHomePrewarm(location.pathname, profile, settings);
   const onShorts = location.pathname === "/shorts";
   const sections = [...tabs.map(t => ({ to: tabPath(t.id), label: t.name, end: true })), { to: "/my-list", label: "내 목록", end: true }, ...(shorts ? [{ to: "/shorts", label: "쇼츠", end: true }] : [])];
   const [searchOpen, setSearchOpen] = useState(location.pathname === "/search");

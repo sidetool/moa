@@ -8,7 +8,9 @@ import { keys, useMe, useProfiles, useSaveSettings, useSettings, useWatchlistCha
 import { recommendationTarget } from "../api/recommendations";
 import { useShortsNative, markShortSkipped, SHORTS_CATEGORIES, shortsAvailable, shortsFeedKey, uniqueItems, useShortsFeed } from "../api/shorts";
 import { ShortsNativePlayer } from "../features/shorts/ShortsNativePlayer";
+import { useNativeStandby } from "../features/shorts/useNativeStandby";
 import { NativePool } from "../features/shorts/shorts-native-pool";
+import { TrailerLists } from "../features/shorts/trailer-lists";
 import { ShortsPlayer, type ShortsControl, type ShortsSession } from "../features/shorts/ShortsPlayer";
 import { Button, ButtonLink, EmptyState, IconButton, Spinner } from "../components/ui";
 import { api, currentProfileId, sized } from "../lib/api";
@@ -61,13 +63,20 @@ function ShortsReel({ items, feed, replay, fit, onFit, fitError, native, quality
   const [embedded, setEmbedded] = useState<ReadonlySet<string>>(() => new Set()); // works switched to the YouTube player by hand
   const pool = useRef<NativePool | null>(null);
   pool.current ??= new NativePool();
+  const lists = useRef<TrailerLists | null>(null);
+  lists.current ??= new TrailerLists();
   // The next two works that would play directly; YouTube-fallback works are not prepared.
   const aheadOf = (index: number) => items.slice(index + 1, index + 3).filter(item => !embedded.has(item.key)).map(item => item.key);
+  // The next work's YouTube candidate list, asked for while this one plays; only where it will use YouTube.
+  const embedAhead = (index: number) => items.slice(index + 1, index + 2).filter(item => !native || embedded.has(item.key)).map(item => item.key);
   const scroller = useRef<HTMLDivElement>(null);
   const [active, setActive] = useState(0);
   const [shownKey, setShownKey] = useState<string | null>(null); // only this work has a mostly visible stage
   const activeKey = items[active]?.key;
   const [visible, setVisible] = useState(() => document.visibilityState === "visible");
+  const nextKey = items[active + 1]?.key;
+  const standby = useNativeStandby(pool.current, visible && native && activeKey && !embedded.has(activeKey) ? activeKey : undefined,
+    nextKey && !embedded.has(nextKey) ? nextKey : undefined, quality);
   const [blocked, setBlocked] = useState(false);
   const control = useRef<ShortsControl | null>(null);
   const [muted, setMuted] = useState(false);
@@ -104,7 +113,7 @@ function ShortsReel({ items, feed, replay, fit, onFit, fitError, native, quality
   useEffect(() => {
     const el = scroller.current;
     if (!el) return;
-    let timer = 0;
+    let timer = 0, lastTop = el.scrollTop;
     const slide = () => Math.round(el.scrollTop / Math.max(1, el.clientHeight));
     // Moving forward by hand from the settled work tells the server it was passed over. Works flicked
     // through mid-scroll, failed ones and ones already reported are left alone; one attempt, no retry.
@@ -116,11 +125,22 @@ function ShortsReel({ items, feed, replay, fit, onFit, fitError, native, quality
         session.reported.add(leaving.key);
         markShortSkipped(leaving.key).catch(() => {});
       }
+      if (next !== from && el.children[next]?.querySelector("video[data-standby]") &&
+        Math.abs(el.scrollTop - next * el.clientHeight) <= 2) setShownKey(itemsRef.current[next]?.key ?? null);
       setActive(next);
     };
     const onScroll = () => {
+      if (el.scrollTop < lastTop - 2) standby.cancel();
+      lastTop = el.scrollTop;
       window.clearTimeout(timer);
       timer = window.setTimeout(settleAt, SETTLE_MS);
+    };
+    // Where the browser reports the end of a scroll (snap and momentum included), a slide-aligned stop is
+    // final at once; the quiet timer above stays for browsers without the event and for unaligned stops.
+    const onScrollEnd = () => {
+      if (Math.abs(el.scrollTop - slide() * el.clientHeight) > 2) return;
+      window.clearTimeout(timer);
+      settleAt();
     };
     const onInput = (event: Event) => {
       const touches = (event as TouchEvent).touches?.length ?? 0;
@@ -139,27 +159,39 @@ function ShortsReel({ items, feed, replay, fit, onFit, fitError, native, quality
     };
     const onResize = () => { intent.current = null; el.scrollTo({ top: activeRef.current * el.clientHeight }); };
     el.addEventListener("scroll", onScroll, { passive: true });
+    el.addEventListener("scrollend", onScrollEnd);
     for (const name of ["touchstart", "wheel"] as const) el.addEventListener(name, onInput, { passive: true });
     for (const name of ["touchend", "touchcancel"] as const) el.addEventListener(name, onTouchEnd, { passive: true });
     window.addEventListener("resize", onResize);
     document.addEventListener("visibilitychange", onVisibility);
     window.addEventListener("pagehide", onHide);
     window.addEventListener("pageshow", onVisibility);
-    return () => { window.clearTimeout(timer); el.removeEventListener("scroll", onScroll); el.removeEventListener("touchstart", onInput); el.removeEventListener("wheel", onInput); el.removeEventListener("touchend", onTouchEnd); el.removeEventListener("touchcancel", onTouchEnd); window.removeEventListener("resize", onResize); document.removeEventListener("visibilitychange", onVisibility); window.removeEventListener("pagehide", onHide); window.removeEventListener("pageshow", onVisibility); };
+    return () => { window.clearTimeout(timer); el.removeEventListener("scroll", onScroll); el.removeEventListener("scrollend", onScrollEnd); el.removeEventListener("touchstart", onInput); el.removeEventListener("wheel", onInput); el.removeEventListener("touchend", onTouchEnd); el.removeEventListener("touchcancel", onTouchEnd); window.removeEventListener("resize", onResize); document.removeEventListener("visibilitychange", onVisibility); window.removeEventListener("pagehide", onHide); window.removeEventListener("pageshow", onVisibility); };
   }, [markIntent]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // The prepared next work belongs to this feed while it is visible and in direct mode only.
   useEffect(() => { if (!visible || !native) pool.current?.release(); }, [visible, native]);
   useEffect(() => { pool.current?.open(); return () => pool.current?.dispose(); }, []);
+  useEffect(() => () => lists.current?.dispose(), []);
+
+  const firstKey = items[0]?.key;
+  useEffect(() => {
+    if (!native || !firstKey || activeRef.current !== 0) return;
+    let live = true;
+    queueMicrotask(() => { if (live && document.visibilityState === "visible") pool.current?.prime(firstKey, aheadOf(0)); });
+    return () => { live = false; };
+  }, [firstKey, native]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Mid-scroll the player goes as soon as its stage is half off screen, before the slide itself is.
   useEffect(() => {
     const stage = scroller.current?.querySelector(".shorts-slide.is-active .shorts-stage");
-    setShownKey(null);
-    if (!stage || !activeKey) return;
-    const observer = new IntersectionObserver(([entry]) => setShownKey(entry.intersectionRatio > .5 ? activeKey : null), { root: scroller.current, threshold: [.5, .51] });
+    if (!stage || !activeKey) { setShownKey(null); return; }
+    let live = true;
+    const observer = new IntersectionObserver(([entry]) => {
+      if (live && activeRef.current === active) setShownKey(entry.intersectionRatio > .5 ? activeKey : null);
+    }, { root: scroller.current, threshold: [.5, .51] });
     observer.observe(stage);
-    return () => observer.disconnect();
+    return () => { live = false; observer.disconnect(); };
   }, [active, activeKey]);
 
   // Remote mode claims arrows first and offers them here; otherwise plain keys.
@@ -194,11 +226,11 @@ function ShortsReel({ items, feed, replay, fit, onFit, fitError, native, quality
       inWatchlist={Boolean(item.mediaId && watchlist.data?.includes(item.mediaId))}
       blocked={index === active && blocked} onPlay={() => control.current?.play()} native={native && !embedded.has(item.key)}
       onStep={step} onSound={() => setMuted(old => !old)}>
-      {index === active && shownKey === item.key && visible && (native && !embedded.has(item.key)
-        ? <ShortsNativePlayer itemKey={item.key} title={item.title} session={session} pool={pool.current!} ahead={aheadOf(index)} quality={quality} control={control} muted={muted} fit={fit} onFit={onFit} onMuted={setMuted} onBlocked={setBlocked}
-            onPlaying={() => setAutoSkips(0)} onStarted={() => pool.current?.prefetch(aheadOf(index))} onEnded={() => goTo(index + 1, true)} onEmbed={() => setEmbedded(old => new Set(old).add(item.key))} />
-        : <ShortsPlayer itemKey={item.key} title={item.title} session={session} control={control} muted={muted} onMuted={setMuted} onBlocked={setBlocked}
-        onPlaying={() => setAutoSkips(0)} onEnded={() => goTo(index + 1, true)}
+      {visible && ((index === active && shownKey === item.key) || (index === active + 1 && standby.ticket?.key === item.key)) && (native && !embedded.has(item.key)
+        ? <ShortsNativePlayer itemKey={item.key} title={item.title} standbyTicket={index === active ? undefined : standby.ticket} onStandbyFailure={standby.cancel} session={session} pool={pool.current!} ahead={aheadOf(index)} quality={quality} control={control} muted={muted} fit={fit} onFit={onFit} onMuted={setMuted} onBlocked={setBlocked}
+            onPlaying={() => setAutoSkips(0)} onStarted={() => { pool.current?.prefetch(aheadOf(index)); standby.started(item.key); }} onEnded={() => goTo(index + 1, true)} onEmbed={() => setEmbedded(old => new Set(old).add(item.key))} />
+        : <ShortsPlayer itemKey={item.key} title={item.title} session={session} lists={lists.current!} control={control} muted={muted} onMuted={setMuted} onBlocked={setBlocked}
+        onPlaying={() => { setAutoSkips(0); lists.current?.prefetch(embedAhead(index)); }} onEnded={() => goTo(index + 1, true)}
         autoNext={autoSkips < AUTO_SKIP_LIMIT} onAutoNext={() => { setAutoSkips(old => old + 1); goTo(index + 1, true); }} />)}
     </ShortsSlide>)}
     <section className="shorts-slide shorts-end" aria-label="끝">

@@ -1,4 +1,5 @@
 import type { FastifyInstance, FastifyRequest } from 'fastify';
+import type { Settings } from '@moa/shared';
 import type { Store } from '../db.js';
 import { object, params, profile, query } from '../http.js';
 import type { ProfilePins } from '../profiles/pin.js';
@@ -8,6 +9,11 @@ import { ApiFailure } from '../util.js';
 import type { NativeShorts } from './native.js';
 import type { Shorts } from './service.js';
 
+function homePolicy(s:Settings){
+  return JSON.stringify([s.shortsEnabled,s.shortsPlayback,s.shortsQuality??'auto',s.shortsMode??'mixed',s.shortsCategories,
+    s.shortsRepeatDays??7,s.shortsHideWatched!==false]);
+}
+
 export function registerShortsRoutes(app: FastifyInstance, { db, shorts, nativeShorts, sources, pins, translations }: {
   db: Store; shorts: Shorts; nativeShorts: NativeShorts; sources: Sources; pins: ProfilePins; translations: Translations;
 }) {
@@ -16,9 +22,11 @@ export function registerShortsRoutes(app: FastifyInstance, { db, shorts, nativeS
   const shortsKey = object({key:{type:'string',pattern:'^(tv|movie):[1-9][0-9]{0,14}$'}},['key']);
   app.get('/api/shorts/:key/trailers', {schema:{params:shortsKey}}, async (req,reply) =>
     reply.header('Cache-Control','private, no-store').send(await shorts.trailers(profile(req),(req.params as {key:string}).key)));
-  app.get('/api/shorts/native',async (_req,reply)=>reply.header('Cache-Control','private, no-store').send({available:nativeShorts.available}));
-  app.post('/api/shorts/:key/native',{schema:{params:shortsKey,body:object({})}},async(req,reply)=>{
+  app.get('/api/shorts/native',async (_req,reply)=>reply.header('Cache-Control','private, no-store').send({available:nativeShorts.available,...(nativeShorts.available?{homePrewarm:true}:{})}));
+  app.post('/api/shorts/:key/native',{schema:{params:shortsKey,body:object({ahead:{type:'boolean'},home:{type:'boolean'}})}},async(req,reply)=>{
     const owner=profile(req),abort=new AbortController();
+    const {ahead,home}=req.body as {ahead?:boolean;home?:boolean};
+    const policy=home?homePolicy(db.settings(owner)):undefined;
     if(!req.moaAccount.permissions.includes('video.watch'))throw new ApiFailure(403,'permission-denied');
     if(db.settings(owner).shortsPlayback!=='native')throw new ApiFailure(403,'shorts-native-disabled');
     if(!nativeShorts.available)throw new ApiFailure(503,'shorts-native-unconfigured');
@@ -26,12 +34,23 @@ export function registerShortsRoutes(app: FastifyInstance, { db, shorts, nativeS
     req.raw.once('aborted',disconnect);reply.raw.once('close',disconnect);
     let lease:string|undefined;
     try{
+      if(home){
+        if(!nativeShorts.canReserveHome(owner))throw new ApiFailure(503,'shorts-native-deferred');
+        const feed=await shorts.feed(owner);
+        if(feed.status!=='ready'||feed.items[0]?.key!==params(req).key)throw new ApiFailure(409,'shorts-home-changed');
+        abort.signal.throwIfAborted();
+      }
       const {trailers}=await shorts.trailers(owner,params(req).key);
       abort.signal.throwIfAborted();
-      const prepared=await nativeShorts.prepare(owner,trailers,abort.signal,sources.proxy());lease=prepared.sessionId;
+      const prepared=await nativeShorts.prepare(owner,trailers,abort.signal,sources.proxy(),Boolean(ahead||home),db.settings(owner).shortsQuality);lease=prepared.sessionId;
       const row=db.get('SELECT kids,account_id FROM profiles WHERE id=?',owner),settings=db.settings(owner);
       if(!row||row.kids||row.account_id!==req.moaAccount.id||!settings.shortsEnabled||settings.shortsPlayback!=='native')throw new ApiFailure(403,'shorts-native-disabled');
       pins.assert(owner,req);abort.signal.throwIfAborted();
+      if(policy){
+        if(policy!==homePolicy(settings))throw new ApiFailure(409,'shorts-home-changed');
+        const keepForMs=nativeShorts.reserveHome(lease,owner,params(req).key,policy);
+        return reply.header('Cache-Control','private, no-store').send({...prepared,keepForMs});
+      }
       return reply.header('Cache-Control','private, no-store').send(prepared);
     }catch(error){if(lease)nativeShorts.release(lease);throw error;}
     finally{req.raw.off('aborted',disconnect);reply.raw.off('close',disconnect);}
@@ -45,6 +64,18 @@ export function registerShortsRoutes(app: FastifyInstance, { db, shorts, nativeS
     if(!row||row.kids||!settings.shortsEnabled||settings.shortsPlayback!=='native'){nativeShorts.release(id);throw new ApiFailure(403,'shorts-native-disabled');}
     return owner;
   };
+  app.post('/api/shorts/native/:sessionId/claim',{schema:{body:shortsKey}},async(req,reply)=>{
+    const id=params(req).sessionId,owner=assertNativeShort(req,id);
+    const key=(req.body as {key:string}).key;
+    const feed=await shorts.feed(owner);
+    // Feed ordering and exclusions, account ownership and PIN may change while preparing on Home.
+    const row=db.get('SELECT account_id FROM profiles WHERE id=?',owner);
+    if(row?.account_id!==req.moaAccount.id)throw new ApiFailure(403,'session-profile-mismatch');
+    pins.assert(owner,req);assertNativeShort(req,id);
+    const firstKey=feed.status==='ready'?feed.items[0]?.key:undefined;
+    nativeShorts.claimHome(id,owner,key,firstKey,homePolicy(db.settings(owner)),sources.proxy());
+    return reply.header('Cache-Control','private, no-store').send({ok:true});
+  });
   app.post('/api/shorts/native/:sessionId/warm',{schema:{body:object({})}},async(req,reply)=>{
     const id=params(req).sessionId,owner=assertNativeShort(req,id),abort=new AbortController();
     const disconnect=()=>{if(!reply.raw.writableEnded)abort.abort();};reply.raw.once('close',disconnect);

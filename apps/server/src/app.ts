@@ -84,7 +84,7 @@ export async function buildApp(overrides: Partial<Config> = {}, logger = true, s
   const cacheStatsTimer = setInterval(()=>app.log.info({event:'cache-stats',...sources.stats.snapshot()}),5*60_000); cacheStatsTimer.unref();
   const tmdb = new Tmdb(db, value => app.log.info(value), services.tmdb);
   const youtube = new YouTubeTrailers(db, services.youtube);
-  const nativeShorts = new NativeShorts(cfg.shortsExtractor ? ytDlpExtractor(cfg.shortsExtractor) : undefined);
+  const nativeShorts = new NativeShorts(cfg.shortsExtractor ? ytDlpExtractor(cfg.shortsExtractor, {mode: cfg.shortsExtractorMode}) : undefined);
   catalog.metadata = tmdb.enabled;
   const anilist = new AniListClient(services.reviews?.fetch);
   const recommendations = new Recommendations(db, tmdb, Date.now, new AniListRecommendations(q=>tmdb.search(q),undefined,Date.now,anilist));

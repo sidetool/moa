@@ -26,7 +26,7 @@ export class ApiError extends Error {
 
 type Json = Record<string, unknown> | unknown[];
 
-type ApiInit = { method?: string; body?: Json; signal?: AbortSignal; keepalive?: boolean };
+type ApiInit = { method?: string; body?: Json; signal?: AbortSignal; keepalive?: boolean; profileId?: string };
 export const api = <T>(path: string, init: ApiInit = {}) => request<T>(`/api${path}`, init, false);
 export const authApi = <T>(path: string, init: ApiInit = {}) => request<T>(`/__moa/api${path}`, init, true);
 
@@ -77,7 +77,7 @@ export function finishLogout() {
 
 async function request<T>(path: string, init: ApiInit, auth: boolean): Promise<T> {
   const headers: Record<string, string> = { Accept: "application/json", 'X-Moa-Device': deviceId() };
-  const profile = currentProfileId();
+  const profile = init.profileId ?? currentProfileId();
   if (profile && !auth) headers[PROFILE_HEADER] = profile;
   const mutation = !['GET', 'HEAD'].includes(init.method ?? 'GET');
   if (auth) headers['X-Moa-Request'] = '1';

@@ -33,6 +33,12 @@ ADD --checksum=sha256:c7211cfc0729d213219be9b67d774e375d75ae53bbf18b6af1967f0691
 WORKDIR /src
 RUN tar -xzf /tmp/byedpi.tar.gz --strip-components=1 && make -j2 LDFLAGS=-static && strip ciadpi
 
+# Only pure Python packages are copied to the runtime, including their license notices.
+FROM --platform=$BUILDPLATFORM python:3.11-slim-bookworm AS shorts-deps
+COPY deploy/shorts-native/requirements.txt /tmp/requirements.txt
+RUN python -m pip install --no-cache-dir --no-compile --only-binary=:all: --platform any \
+    --require-hashes --target /shorts-deps -r /tmp/requirements.txt
+
 FROM docker:28-cli AS docker-cli
 
 FROM node:22-bookworm-slim AS runtime
@@ -44,8 +50,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
     && mkdir -p /data && chown node:node /data \
     && rm -rf /var/lib/apt/lists/*
 # Platform-independent zipapp includes the matching EJS component; no runtime downloads.
-RUN curl -fsSL --retry 2 --max-time 120 https://github.com/yt-dlp/yt-dlp/releases/download/2026.08.19/yt-dlp -o /usr/local/bin/yt-dlp \
-    && echo '1fa6733c37ea6fb51c99ad8fe785e7b7e5f3246c9b980230329d4fb72ed8d4d6  /usr/local/bin/yt-dlp' | sha256sum -c - \
+RUN curl -fsSL --retry 2 --max-time 120 https://github.com/yt-dlp/yt-dlp/releases/download/2026.11.23/yt-dlp -o /usr/local/bin/yt-dlp \
+    && echo 'e8665ed64d6b9172773e812f891fb707a0cb1ee8d9ef4fc1acb00cabee4c5256  /usr/local/bin/yt-dlp' | sha256sum -c - \
     && chmod 755 /usr/local/bin/yt-dlp && /usr/local/bin/yt-dlp --ignore-config --version
 COPY --from=byedpi-build /src/ciadpi /usr/local/bin/ciadpi
 COPY --from=byedpi-build /src/LICENSE /usr/local/share/licenses/byedpi/LICENSE
@@ -56,6 +62,7 @@ COPY scripts/container-updater.mjs scripts/release.mjs scripts/update-files.mjs 
 COPY deploy/release-trust.json ./deploy/release-trust.json
 COPY --from=runtime-deps /app/ ./
 COPY --from=build /app/apps/server/dist ./apps/server/dist
+COPY --from=shorts-deps /shorts-deps ./apps/server/dist/shorts/python-deps
 # Ship only the public manifests and entry scripts of the official plugins.
 COPY plugins/anime-schedule/manifest.json plugins/anime-schedule/plugin.js ./plugins/anime-schedule/
 COPY plugins/release-calendar/manifest.json plugins/release-calendar/plugin.js ./plugins/release-calendar/
@@ -75,6 +82,8 @@ EXPOSE 8795
 # Seed ownership for a fresh anonymous/named download volume.
 RUN mkdir -p /downloads && chown node:node /downloads
 USER node
+# Verify the worker imports the pinned zipapp and its connection pool without a network request.
+RUN test "$(python3 -I -B apps/server/dist/shorts/extractor-worker.py /usr/local/bin/yt-dlp --ignore-config --no-plugin-dirs </dev/null)" = READY
 # Exercise native sharp and resolve every server/workspace dependency on this CPU.
 RUN cd apps/server && node --input-type=module -e "import sharp from 'sharp'; await sharp({create:{width:1,height:1,channels:3,background:'#000'}}).png().toBuffer(); await import('./dist/app.js'); console.log('Runtime modules verified on ' + process.arch)"
 # Metadata changes must not invalidate package installation or runtime checks.
