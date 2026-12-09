@@ -10,9 +10,16 @@ const LIMIT = 40;
 const scenes = new Map<string, string>();
 const pending = new Map<string, Promise<string>>();
 let generation = 0;
+let reads = new AbortController();
+
+/** A read dropped because the session, profile or stored scenes changed while it ran. */
+export class StaleResumeScene extends Error { constructor() { super("stale-resume-scene"); } }
 
 function clear() {
   generation++;
+  // Reads of the old generation stop too, so a fresh read never overlaps one that will be thrown away.
+  reads.abort(new StaleResumeScene());
+  reads = new AbortController();
   for (const url of scenes.values()) URL.revokeObjectURL(url);
   scenes.clear();
   pending.clear();
@@ -38,8 +45,8 @@ export function loadResumeScene(key: string, path: string, profile: string): Pro
   if (running) return running;
   const started = generation;
   // Not tied to one card: a swipe or quick navigation keeps the read so the next mount can use it.
-  const work = fetchResumeScene(path, profile, AbortSignal.timeout(20_000)).then(blob => {
-    if (started !== generation || sceneSessionState() !== "current" || currentProfileId() !== profile) throw new Error("stale-resume-scene");
+  const work = fetchResumeScene(path, profile, AbortSignal.any([reads.signal, AbortSignal.timeout(20_000)])).then(blob => {
+    if (started !== generation || sceneSessionState() !== "current" || currentProfileId() !== profile) throw new StaleResumeScene();
     const url = URL.createObjectURL(blob);
     scenes.set(key, url);
     while (scenes.size > LIMIT) {
@@ -48,7 +55,8 @@ export function loadResumeScene(key: string, path: string, profile: string): Pro
       URL.revokeObjectURL(old);
     }
     return url;
-  }).finally(() => { if (pending.get(key) === work) pending.delete(key); });
+  }, error => { throw started !== generation ? new StaleResumeScene() : error; })
+    .finally(() => { if (pending.get(key) === work) pending.delete(key); });
   pending.set(key, work);
   return work;
 }
