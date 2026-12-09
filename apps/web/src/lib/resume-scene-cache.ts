@@ -1,5 +1,6 @@
 import { PROFILE_CHANGED, currentProfileId, fetchResumeScene } from "./api";
-import { sceneSessionState, subscribeResumeScenes } from "../player/playback/resume-scene";
+import { PROFILE_KEY } from "./current-profile";
+import { RESUME_SCENES_CHANGED, sceneSessionState } from "../player/playback/resume-scene";
 
 /**
  * Continue Watching scenes are private (no-store), so the browser cache cannot keep them.
@@ -24,12 +25,33 @@ function clear() {
   scenes.clear();
   pending.clear();
 }
-// Sign-out, forgetting scenes and profile switches (this tab or another) drop what this tab holds.
-// Another tab removing history also rewrites its stored scene keys.
+// Another tab removing history rewrites its stored scene keys: drop the images held here, but let reads
+// for cards still on screen finish; they belong to this profile and session.
+function forgetImages() {
+  for (const url of scenes.values()) URL.revokeObjectURL(url);
+  scenes.clear();
+}
+// Sign-out, forgetting scenes and profile switches (this tab or another) drop everything, reads included.
+// A sign-out in this tab also lands here as a scene change; reads that finish afterwards fail the
+// session check and are not kept.
 if (typeof window !== "undefined") {
-  subscribeResumeScenes(clear);
+  window.addEventListener(RESUME_SCENES_CHANGED, forgetImages);
   window.addEventListener(PROFILE_CHANGED, clear);
-  window.addEventListener("storage", event => { if (event.key?.startsWith("moa.resumeScene")) clear(); });
+  window.addEventListener("storage", event => {
+    if (event.key?.startsWith("moa.resumeScene:")) forgetImages();
+    else if (event.key === null || event.key === "moa.resumeSceneLogout" || event.key === PROFILE_KEY) clear();
+  });
+}
+
+/** The generation's cancel signal with a 20 s limit, also where `AbortSignal.any` is missing. */
+function readSignal() {
+  const timeout = AbortSignal.timeout(20_000);
+  if (typeof AbortSignal.any === "function") return AbortSignal.any([reads.signal, timeout]);
+  const joined = new AbortController(), current = reads.signal;
+  const stop = (source: AbortSignal) => () => joined.abort(source.reason);
+  if (current.aborted) joined.abort(current.reason);
+  else { current.addEventListener("abort", stop(current), { once: true }); timeout.addEventListener("abort", stop(timeout), { once: true }); }
+  return joined.signal;
 }
 
 export function cachedResumeScene(key: string) {
@@ -45,7 +67,7 @@ export function loadResumeScene(key: string, path: string, profile: string): Pro
   if (running) return running;
   const started = generation;
   // Not tied to one card: a swipe or quick navigation keeps the read so the next mount can use it.
-  const work = fetchResumeScene(path, profile, AbortSignal.any([reads.signal, AbortSignal.timeout(20_000)])).then(blob => {
+  const work = fetchResumeScene(path, profile, readSignal()).then(blob => {
     if (started !== generation || sceneSessionState() !== "current" || currentProfileId() !== profile) throw new StaleResumeScene();
     const url = URL.createObjectURL(blob);
     scenes.set(key, url);
