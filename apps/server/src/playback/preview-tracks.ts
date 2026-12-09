@@ -10,7 +10,8 @@ export interface PreviewTrack {
   width?: number;
   height?: number;
 }
-type Mapper = (url: string, role?: PreviewAsset) => string;
+export type HlsResource = 'variant' | 'auxiliary';
+type Mapper = (url: string, role?: PreviewAsset, resource?: HlsResource) => string;
 
 function positive(value?: string) {
   if (!value || !/^\d{1,15}$/.test(value)) return undefined;
@@ -73,14 +74,17 @@ function previewDeclaration(line: string, base: string, map: Mapper, kind: Previ
 export function rewritePlaylist(body: string, base: string, map: Mapper, role?: PreviewAsset, tracks?: PreviewTrack[]) {
   if (!body.trimStart().startsWith('#EXTM3U')) throw new ApiFailure(502, 'invalid-playlist');
   if (/#EXT-X-DEFINE|\{\$/.test(body)) throw new ApiFailure(502, 'unsupported-playlist-variables');
+  const variants = /^#EXT-X-STREAM-INF:/m.test(body);
   const imageSegments = role === 'image-list' || /^#EXT-X-(?:IMAGES-ONLY\s*$|TILES:)/m.test(body);
   const frameSegments = (role === 'iframe-list' || /^#EXT-X-I-FRAMES-ONLY[ \t]*$/m.test(body)) && !/^#EXT-X-MAP:/m.test(body);
   return body.split(/\r?\n/).map(line => {
     if (!line.trim()) return line;
-    if (!line.startsWith('#')) return map(new URL(line.trim(), base).href, imageSegments ? 'image' : frameSegments ? 'iframe-segment' : undefined);
+    if (!line.startsWith('#')) return map(new URL(line.trim(), base).href, imageSegments ? 'image' : frameSegments ? 'iframe-segment' : undefined, variants ? 'variant' : undefined);
     if (line.startsWith('#EXT-X-I-FRAME-STREAM-INF:')) return previewDeclaration(line, base, map, 'iframe', tracks);
     if (line.startsWith('#EXT-X-IMAGE-STREAM-INF:')) return previewDeclaration(line, base, map, 'image', tracks);
-    return line.replace(/\bURI="([^"]+)"/g, (_all, uri) => `URI="${map(new URL(uri, base).href)}"`);
+    // Keys, initialization maps and alternate rendition URIs can arrive before a video segment.
+    const part = line.startsWith('#EXT-X-PART:') || (line.startsWith('#EXT-X-PRELOAD-HINT:') && /[:,]TYPE=PART(?:,|$)/.test(line));
+    return line.replace(/\bURI="([^"]+)"/g, (_all, uri) => `URI="${map(new URL(uri, base).href, undefined, part ? undefined : 'auxiliary')}"`);
   }).join('\n');
 }
 

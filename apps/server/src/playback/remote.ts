@@ -1,5 +1,5 @@
 import { crossOriginHeaders } from '../sources/extensions/stream.js';
-import { isPreviewImage, readPreviewImage, rewritePlaylist, type PreviewAsset, type PreviewTrack } from './preview-tracks.js';
+import { isPreviewImage, readPreviewImage, rewritePlaylist, type HlsResource, type PreviewAsset, type PreviewTrack } from './preview-tracks.js';
 export { rewritePlaylist } from './preview-tracks.js';
 import { StreamPool } from '../sources/extensions/stream-pool.js';
 import { candidateUrlDeadline, PlaybackPreparations } from './preparations.js';
@@ -21,7 +21,7 @@ import type { OnlineSubtitles } from '../subtitles/online.js';
 import { ApiFailure } from '../util.js';
 
 const token = () => randomBytes(24).toString('base64url');
-interface Asset { role?: PreviewAsset; crossedOrigin?: boolean; url: string; headers: Record<string,string>; subtitle?: 'ass' | 'vtt'; playlist?: string; subtitleText?: string; binary?: Buffer }
+interface Asset { hlsResource?: HlsResource; role?: PreviewAsset; crossedOrigin?: boolean; url: string; headers: Record<string,string>; subtitle?: 'ass' | 'vtt'; playlist?: string; subtitleText?: string; binary?: Buffer }
 type RemoteEpisode = NonNullable<ReturnType<Sources['remoteEpisode']>>;
 interface SwitchContext { account: string; device?: string; location?: string; previousSessionId?: string; refreshRejectedCandidate?: boolean }
 interface CandidateList { videos: ExtractedVideos; key: string; until: number }
@@ -102,9 +102,9 @@ export class RemotePlayback {
       keys.set(url, `/api/playback/${id}/remote/${key}`);
     }
     // Inline playlists have no network base; every remote URI was required to be absolute HTTPS.
-    const body = rewritePlaylist(parsed.body, 'https://inline.invalid/', url => {
+    const body = rewritePlaylist(parsed.body, 'https://inline.invalid/', (url, _role, hlsResource) => {
       const key = keys.get(url); if (key) return key;
-      return this.asset(id,s,sourceChild(item, url));
+      return this.asset(id,s,{ ...sourceChild(item, url), hlsResource });
     });
     const key = token(); s.assets.set(key, { url: '', headers: {}, playlist: body });
     return `/api/playback/${id}/remote/${key}`;
@@ -115,7 +115,9 @@ export class RemotePlayback {
       return `/api/playback/${id}/remote/${key}`;
     };
     if (streams[0].type === 'audio' || streams.slice(1).some(t => t.type !== 'audio')) throw new ApiFailure(502, 'unsupported-edl-streams');
-    const media = (stream: ReturnType<typeof parseEdl>[number]) => playlist(edlPlaylist(stream, url => this.asset(id,s,sourceChild(item, url, streams[0].segments[0].url))));
+    const media = (stream: ReturnType<typeof parseEdl>[number]) => playlist(edlPlaylist(stream, url => this.asset(id,s,{
+      ...sourceChild(item, url, streams[0].segments[0].url), hlsResource: stream === streams[0] ? undefined : 'auxiliary'
+    })));
     const audio = streams.slice(1).map((stream,i) => ({ url: media(stream), label: `Audio ${i+1}` }));
     for (const track of (item.audios || []).slice(0,16)) {
       if (!track.file.startsWith('edl://')) throw new ApiFailure(502, 'unsupported-edl-audio');
@@ -264,15 +266,14 @@ export class RemotePlayback {
     if (!asset) throw new ApiFailure(404,'asset-not-found');
     if(asset.subtitleText!==undefined)return reply.header('Cache-Control','private, no-store').header('X-Content-Type-Options','nosniff').type(asset.subtitle==='ass'?'text/x-ssa; charset=utf-8':'text/vtt; charset=utf-8').send(asset.subtitleText);
     if (asset.binary) return reply.header('Cache-Control','private, no-store').header('X-Content-Type-Options','nosniff').type('application/octet-stream').send(asset.binary);
-    const rootPlaylist = s.response.url === `/api/playback/${id}/remote/${assetId}`;
-    if (asset.playlist && rootPlaylist) s.previewTracks = [];
+    const rootAsset = s.response.url === `/api/playback/${id}/remote/${assetId}`;
+    if (asset.playlist && rootAsset) s.previewTracks = [];
     if (asset.playlist) return reply.header('Cache-Control','private, no-store').type('application/vnd.apple.mpegurl').send(asset.playlist);
     if (req.headers.range && !/^bytes=\d*-\d*$/.test(req.headers.range)) return reply.code(416).send();
     const abort = new AbortController(), signal = AbortSignal.any([s.abort.signal,abort.signal]);
     const close = () => { if (!reply.raw.writableEnded) abort.abort(); };
     reply.raw.once('close',close);
-    const firstMedia = s.firstMedia === 'pending' && !asset.subtitle && !asset.role;
-    if (firstMedia) s.firstMedia = undefined;
+    const playbackGet = req.method === 'GET' && !asset.subtitle && !asset.role;
     let upstream: Awaited<ReturnType<typeof publicStream>>;
     try {
       const headers = { ...asset.headers, ...(req.headers.range ? { Range: req.headers.range } : {}) };
@@ -286,14 +287,16 @@ export class RemotePlayback {
     }
     const { response, url } = upstream, status = response.statusCode || 502;
     if (![200,206].includes(status)) {
-      if (firstMedia && !signal.aborted && (status === 403 || status === 410)) s.firstMedia = 'rejected';
+      if (playbackGet && !signal.aborted && s.firstMedia === 'pending') {
+        if (status === 403 || status === 410) s.firstMedia = 'rejected';
+        else if (status !== 416) s.firstMedia = undefined;
+      }
       if (status !== 416) s.candidates = undefined;
       response.destroy(); reply.raw.off('close',close);
       return reply.code(status === 416 ? 416 : 502).send({ error: 'stream-unavailable' });
     }
-    if (!asset.subtitle && !asset.role && s.firstMedia === 'rejected') s.firstMedia = undefined;
     const type = String(response.headers['content-type'] || '');
-    const playlist = asset.role === 'image-list' || asset.role === 'iframe-list' || /mpegurl/i.test(type) || /\.m3u8(?:\?|$)/i.test(url);
+    const playlist = asset.hlsResource === 'variant' || asset.role === 'image-list' || asset.role === 'iframe-list' || /mpegurl/i.test(type) || /\.m3u8(?:\?|$)/i.test(url);
     reply.header('Cache-Control','private, no-store').header('X-Content-Type-Options','nosniff');
     if (isPreviewImage(asset.role, url, type)) {
       try {
@@ -310,17 +313,18 @@ export class RemotePlayback {
         const buffer = Buffer.concat(chunks);
         let body = asset.subtitle ? decodeSubtitleBuffer(buffer, type.match(/charset=["']?([^\s;"']+)/i)?.[1]) : buffer.toString('utf8');
         if (playlist) {
-          const tracks: PreviewTrack[] | undefined = rootPlaylist ? [] : undefined;
+          const tracks: PreviewTrack[] | undefined = rootAsset ? [] : undefined;
           const origin = new URL(url).origin;
           const crossedBefore = asset.crossedOrigin || upstream.credentialsStripped || new URL(asset.url).origin !== origin;
           const playbackHeaders = crossOriginHeaders(asset.headers, 'playback');
           const previewHeaders = crossOriginHeaders(asset.headers, 'preview');
-          body = rewritePlaylist(body,url,(target, childRole) => {
+          body = rewritePlaylist(body,url,(target, childRole, resource) => {
             // Keys, maps and ordinary segment lines inherit the preview redirect policy too.
             const role = childRole ?? (asset.role ? 'preview-resource' : undefined);
             const crossedOrigin = crossedBefore || new URL(target).origin !== origin;
             const headers = crossedOrigin ? (role ? previewHeaders : playbackHeaders) : asset.headers;
-            return this.asset(id,s,{ url: target, headers, role, ...(crossedOrigin && { crossedOrigin }) });
+            const hlsResource = asset.hlsResource === 'auxiliary' ? 'auxiliary' : resource;
+            return this.asset(id,s,{ url: target, headers, role, hlsResource, ...(crossedOrigin && { crossedOrigin }) });
           }, asset.role, tracks);
           if (tracks) s.previewTracks = tracks;
         } else if (asset.subtitle === 'vtt' && !body.trimStart().startsWith('WEBVTT')) {
@@ -332,6 +336,12 @@ export class RemotePlayback {
     for (const name of ['content-length','content-range','accept-ranges']) if (response.headers[name]) reply.header(name,response.headers[name]);
     // Do not serve provider HTML/script under MOA's origin.
     reply.type(/^(video|audio)\//.test(type) ? type : 'application/octet-stream');
+    // Playlist, key, init and preview successes cannot establish that the chosen stream plays.
+    if (playbackGet && !asset.hlsResource && s.firstMedia && !signal.aborted && response.headers['content-length'] !== '0') {
+      // A direct file GET can span the entire episode. Keep its existing first-response boundary.
+      if (rootAsset) s.firstMedia = undefined;
+      else response.once('end', () => { if (!signal.aborted) s.firstMedia = undefined; });
+    }
     response.once('close',() => reply.raw.off('close',close));
     return reply.code(status).send(response);
   }
