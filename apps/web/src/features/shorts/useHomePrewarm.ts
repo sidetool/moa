@@ -1,4 +1,4 @@
-import { useEffect } from "react";
+import { useEffect, useRef } from "react";
 import type { Profile, Settings } from "@moa/shared";
 import { shortsFeedKey, useShortsNative } from "../../api/shorts";
 import { useMe } from "../../api/queries";
@@ -16,19 +16,21 @@ export function useHomePrewarm(path: string, profile: Profile | undefined, setti
   const cap = useShortsNative(Boolean(path === "/" && allowed && allowsHomePrewarm(navigator)));
   const scope = allowed && account ? JSON.stringify([account.id, shortsFeedKey(settings, false), settings.shortsQuality ?? "auto"]) : null;
   const profileId = profile?.id;
+  // Once Home has settled or the viewer reached for Shorts, later capability answers start at once.
+  const settledRef = useRef(false);
   useEffect(() => {
-    let live = true, settled = false, timer = 0, idle = 0;
+    let live = true, timer = 0, idle = 0;
     const device = navigator as PrewarmDevice;
     const sync = () => {
       if (!live) return;
       if (!profileId || profileId !== currentProfileId() || !scope || document.visibilityState !== "visible" || !allowsHomePrewarm(device)) return homePrewarm.clear();
       if (path === "/shorts") return homePrewarm.keep(scope);
-      if (path === "/" && cap.data?.available && cap.data.homePrewarm) return settled ? homePrewarm.start(profileId, scope) : undefined;
+      if (path === "/" && cap.data?.available && cap.data.homePrewarm) return settledRef.current ? homePrewarm.start(profileId, scope) : undefined;
       homePrewarm.clear();
     };
-    const settle = () => { if (!live || settled) return; settled = true; sync(); };
+    const settle = () => { if (!live) return; settledRef.current = true; sync(); };
     const wait = Math.max(0, SETTLE_MS - performance.now());
-    timer = window.setTimeout(() => {
+    if (!settledRef.current) timer = window.setTimeout(() => {
       if (typeof requestIdleCallback === "function") idle = requestIdleCallback(settle, { timeout: 2000 });
       else settle();
     }, wait);

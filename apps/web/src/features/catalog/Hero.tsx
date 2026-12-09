@@ -84,6 +84,8 @@ export function Hero({ items }: { items: MediaCard[] }) {
         </div>
       </div>
 
+      {/* The dot row keeps its height with one slide, so later slides don't push the content below. */}
+      {count <= 1 && <div className="hero-dots is-empty" aria-hidden="true" />}
       {count > 1 && (
         <div className="hero-dots" role="tablist" aria-label="추천 작품 선택" data-remote-skip>
           {items.map((item, i) => (

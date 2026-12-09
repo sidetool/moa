@@ -48,7 +48,7 @@ export function HomePage({ localOnly = false }: { localOnly?: boolean }) {
         {!providers.length && !rows.length && !home.isPending && !error && <EmptyState icon={<Settings2 size={40} />} title="이 탭에 표시할 소스가 없어요" body="영상 소스나 로컬 라이브러리를 이 탭에 연결해 주세요." action={<ButtonLink variant="primary" to={`/settings/tabs?edit=${encodeURIComponent(tab.id)}`}>탭 편집</ButtonLink>} />}
         {home.isPending && !rows.length && <RowSkeleton />}
         {rows.map((row, i) => <Row key={row.id} row={row} index={i} onContinueAction={row.kind === 'continue' ? continueAction : undefined} showResumeScene={row.kind === 'continue' ? resumeSceneEnabled(settings) : undefined} resumeAccountId={row.kind === 'continue' ? account?.id : undefined} />)}
-        {!localOnly && tabId === 'home' && <RecommendationRow />}
+        {!localOnly && tabId === 'home' && <RecommendationRow ready={!home.isPending} />}
         {!!installed.length && <TabFeed feed={feed} startIndex={rows.length} />}
         {tab.includeLocal && !installed.length && !home.isPending && !home.isError && !rows.length && <EmptyState title="로컬 라이브러리가 비어 있어요" body={admin ? "영상 폴더를 추가하면 자동으로 정리해 줍니다." : "관리자가 영상 폴더를 추가하면 여기에 보여요."} action={admin ? <ButtonLink variant="primary" to="/library">영상 폴더 추가</ButtonLink> : undefined} />}
         {admin && tab.includeLocal && rows.length > 0 && <p className="feed-note"><Link to="/library">로컬 영상 폴더 관리</Link></p>}

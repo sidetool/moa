@@ -221,6 +221,7 @@
 .hero-actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 22px; }
 .hero-dots { position: absolute; right: var(--gutter); bottom: clamp(56px, 9vh, 110px); display: flex; gap: 6px; }
 .hero-dot { width: 28px; height: 20px; display: grid; align-items: center; }
+.hero-dots.is-empty { height: 20px; visibility: hidden; pointer-events: none; }
 .hero-dot i { display: block; height: 3px; border-radius: 2px; background: rgba(255, 255, 255, .3); overflow: hidden; position: relative; }
 .hero-dot.is-active i::after { content: ""; position: absolute; inset: 0; background: #fff; transform-origin: left; animation: dot-fill var(--hero-interval) linear both; }
 .hero-dot.is-active.is-paused i::after { animation-play-state: paused; }
