@@ -382,7 +382,7 @@ test('captured masters prime just matching track playlists in parallel and expir
   const raw=data([{...format,protocol:'m3u8_native',acodec:'none',manifest_url:url}]);
   const choose=(doc:string,source=url)=>selectNativeTrailer({...raw,[capturedMasters]:{[source]:doc}},id);
   for(const invalid of [body.replace('audio.m3u8','https://foreign.invalid/audio.m3u8'),body+'#EXT-X-SESSION-KEY:METHOD=AES-128',body+'x'.repeat(512*1024)])
-    assert.equal(choose(invalid).snapshot,undefined);
+    assert.throws(()=>choose(invalid),{statusCode:422});
   assert.equal(choose(body,url+'?other').snapshot,undefined);
   const selected=choose(body),calls:string[]=[];
   let now=1_000_000,unblock!:()=>void;

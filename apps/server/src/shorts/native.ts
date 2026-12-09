@@ -54,7 +54,7 @@ export function selectNativeTrailer(value:any,id:string):NativeTrailer {
   const formats: any[] = Array.isArray(value.formats) ? value.formats : [];
   const audioByMaster = new Map<string, Map<string,number>>();
   for (const f of formats) {
-    if (!f || f.has_drm || f.vcodec !== 'none' || !f.manifest_url || typeof f.url !== 'string'
+    if (!f || f.has_drm || f.vcodec !== 'none' || (f.acodec && !/^(?:mp4a(?:\.|$)|aac$)/i.test(f.acodec)) || !f.manifest_url || typeof f.url !== 'string'
       || !['m3u8_native','m3u8'].includes(f.protocol)) continue;
     const hints = audioByMaster.get(f.manifest_url) ?? new Map<string,number>();
     hints.set(f.url, formatAudioPriority(f));
@@ -78,7 +78,9 @@ export function selectNativeTrailer(value:any,id:string):NativeTrailer {
       const url = trailerMediaUrl(f.manifest_url);
       masters.add(f.manifest_url);
       const hints = audioByMaster.get(f.manifest_url);
-      const snapshot = masterSnapshot(url,value[capturedMasters]?.[url],hints);
+      const raw = value[capturedMasters]?.[url];
+      const snapshot = raw === undefined ? undefined : masterSnapshot(url,raw,hints);
+      // Only an unseen master can provisionally compete on rendition hints.
       const priority = snapshot?.priority ?? (hints ? Math.max(0,...hints.values()) : 0);
       choices.push({format:f, url, master:true, priority, hints, snapshot:snapshot?.asset});
     } catch { /* another playable format may exist */ }
@@ -165,18 +167,17 @@ function signedReuseUntil(value:string){
   return Math.min(Infinity,...stamps.filter(stamp=>/^\d+$/.test(stamp)).map(stamp=>Number(stamp)*1000-30_000));
 }
 
-function masterSnapshot(url:string,raw:unknown,hints?:AudioHints):{asset:CachedAsset;priority:number}|undefined {
-  if(typeof raw!=='string'||Buffer.byteLength(raw)>512*1024||/#EXT-X-(?:(?:SESSION-)?KEY:|DEFINE:)|\{\$/.test(raw))return;
-  try{
-    const {body:filtered,priority}=rankedMaster(raw,url,hints);
-    let until=signedReuseUntil(url);
-    rewritePlaylist(filtered,url,child=>{
-      until=Math.min(until,signedReuseUntil(trailerMediaUrl(child)));
-      return child;
-    });
-    const body=Buffer.from(filtered);
-    return {priority,asset:{body,type:'application/vnd.apple.mpegurl',url,start:0,total:body.length,until}};
-  }catch{return undefined;}
+const PLAYLIST_LIMIT = 512*1024;
+function masterSnapshot(url:string,raw:unknown,hints?:AudioHints) {
+  if(typeof raw!=='string'||Buffer.byteLength(raw)>PLAYLIST_LIMIT||/#EXT-X-(?:(?:SESSION-)?KEY:|DEFINE:)|\{\$/.test(raw))throw fail();
+  const {body:filtered,priority}=rankedMaster(raw,url,hints);
+  let until=signedReuseUntil(url);
+  rewritePlaylist(filtered,url,child=>{
+    until=Math.min(until,signedReuseUntil(trailerMediaUrl(child)));
+    return child;
+  });
+  const body=Buffer.from(filtered);
+  return {priority,asset:{body,type:'application/vnd.apple.mpegurl',url,start:0,total:body.length,until}};
 }
 
 type Quality='auto'|'360p'|'480p'|'720p';
@@ -402,7 +403,7 @@ export class NativeShorts {
           if(![200,206].includes(response.statusCode||0)||!/^(video\/|audio\/|application\/(?:octet-stream|[^;]*mpegurl))/i.test(type))throw fail();
           const chunks:Buffer[]=[];let bytes=0;
           for await(const chunk of response){bytes+=chunk.length;received+=chunk.length;s.bytes+=chunk.length;
-            if(bytes>(asset.playlist?512*1024:2*1024*1024)||received>8*1024*1024||s.bytes>BYTE_LIMIT)throw fail();
+            if(bytes>(asset.playlist?PLAYLIST_LIMIT:2*1024*1024)||received>8*1024*1024||s.bytes>BYTE_LIMIT)throw fail();
             chunks.push(Buffer.from(chunk));
           }
           combined.throwIfAborted();
@@ -499,7 +500,7 @@ export class NativeShorts {
       if(asset.playlist||/mpegurl/i.test(type)){
         try{
           let size=0;const chunks:Buffer[]=[];
-          for await(const chunk of response){size+=chunk.length;if(size>512*1024)throw fail();chunks.push(Buffer.from(chunk));}
+          for await(const chunk of response){size+=chunk.length;if(size>PLAYLIST_LIMIT)throw fail();chunks.push(Buffer.from(chunk));}
           let body=Buffer.concat(chunks).toString('utf8');
           if(/#EXT-X-(?:SESSION-)?KEY:[^\n]*METHOD=(?!NONE)/.test(body))throw fail(422,'shorts-native-unsupported');
           if(asset.master)body=selectTrailerMaster(body,upstream.url,asset.audioHints);
